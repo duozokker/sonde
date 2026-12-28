@@ -22,7 +22,7 @@ const POPULAR: &str = "29239994739034889";
 /// Longer lists end here, so that a part arrives before the caller gives up.
 const PATIENCE: Duration = Duration::from_secs(12);
 /// An account can pin this many posts above the newest ones.
-const PINS: usize = 3;
+pub(crate) const PINS: usize = 3;
 /// Posts of a profile when nobody said how many.
 const FEW: usize = 6;
 
@@ -75,9 +75,25 @@ fn media_id(code: &str) -> Option<u64> {
 }
 
 async fn ask(http: &dyn Fetcher, query: &str, variables: Value) -> SondeResult<Value> {
+    graphql(
+        http,
+        "https://www.instagram.com/api/graphql",
+        query,
+        variables,
+    )
+    .await
+}
+
+/// The answer to a stored query, which Threads keeps the same way.
+pub(crate) async fn graphql(
+    http: &dyn Fetcher,
+    site: &str,
+    query: &str,
+    variables: Value,
+) -> SondeResult<Value> {
     let pairs = [("doc_id", query), ("variables", &variables.to_string())];
     let form = web::with_query("https://form.invalid", &pairs)?;
-    let mut req = FetchRequest::new(web::url("https://www.instagram.com/api/graphql")?);
+    let mut req = FetchRequest::new(web::url(site)?);
     req.method = HttpMethod::Post;
     req.only_asks = true;
     req.timeout_ms = 8_000;
@@ -94,7 +110,7 @@ async fn ask(http: &dyn Fetcher, query: &str, variables: Value) -> SondeResult<V
     let mut got = web::json(http, req).await?;
     match got["data"].take() {
         data @ Value::Object(_) => Ok(data),
-        _ => Err(upstream("Instagram no longer knows this query")),
+        _ => Err(upstream("the site did not answer this query")),
     }
 }
 
@@ -239,7 +255,7 @@ async fn thread(http: &dyn Fetcher, id: &str, limit: Option<usize>) -> SondeResu
 
 /// The first posts may be pinned ones from years ago. Each moves to where its date belongs, or
 /// out when that is beyond what was read; `all` says that nothing is.
-fn newest_first(mut posts: Vec<Record>, all: bool) -> Vec<Record> {
+pub(crate) fn newest_first(mut posts: Vec<Record>, all: bool) -> Vec<Record> {
     let rest = posts.split_off(posts.len().min(PINS));
     let oldest = rest.iter().map(|p| p.published_date.clone()).min();
     posts.retain(|p| all || oldest.as_ref().is_none_or(|o| p.published_date >= *o));

@@ -23,8 +23,8 @@ refused the direct request, or where the last column says so.
 | TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.6 s | Page data |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.8 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |
-| Threads | profile | Biography, followers, about 5 posts | 3 of 3 | 3 of 3 | 1.2 s | Page data |
-| Threads | post | Text, likes, number of replies | 3 of 3 | 3 of 3 | 1.0 s | Page data |
+| Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 3 of 3 | 1.5 s | Page data, then public JSON |
+| Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.4 s | Page data |
 | Bluesky | profile, post | 20 posts, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
 | Mastodon | profile, any server | 20 posts | 3 of 3 | 3 of 3 | 1.0 s | Public API |
 | Telegram | public channel, post | 20 posts with views | 3 of 3 | 3 of 3 | 0.2 s | Web preview |
@@ -67,8 +67,8 @@ signed in, or hand a session to a person who signs in. `refused` means that the 
 away the address of the server.
 
 Needs a login: X replies and search, LinkedIn search for people, private profiles
-everywhere, the texts of TikTok comments, the latest posts of an Instagram hashtag, Facebook
-groups and older posts. TikTok lists the latest videos of a hashtag only after a captcha.
+everywhere, some public Threads profiles, the texts of TikTok comments, the latest posts of an
+Instagram hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only after a captcha.
 
 ## Terms and personal data
 
