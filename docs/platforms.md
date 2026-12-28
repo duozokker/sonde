@@ -16,10 +16,10 @@ refused the direct request, or where the last column says so.
 | LinkedIn | company | Address, size, industry, website, followers, up to 10 posts | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | person | Role, employers, education, followers | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | post | Text, author, date, likes, number of comments | 3 of 3 | 3 of 3 | 0.7 s | Page data |
-| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts | Public JSON of its pages |
+| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts, 11 s for 50 | Public JSON of its pages |
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
 | Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
-| TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.7 s for 20 videos | Page data and public JSON |
+| TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
 | TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.7 s | Page data |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |

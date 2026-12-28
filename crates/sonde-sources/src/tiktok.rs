@@ -143,6 +143,15 @@ fn account(info: &Value) -> Option<Record> {
     })
 }
 
+/// A video published on the full second ends one page and starts the next.
+fn add(out: &mut Vec<Record>, items: &[Value]) {
+    for new in items.iter().filter_map(video) {
+        if out.iter().all(|old| old.url != new.url) {
+            out.push(new);
+        }
+    }
+}
+
 /// The account, then its videos, newest first. Pinned ones stay where their date belongs.
 async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
     let started = Instant::now();
@@ -170,7 +179,7 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
             }
         };
         let items = list["itemList"].as_array().map_or(&[][..], Vec::as_slice);
-        out.extend(items.iter().filter_map(video));
+        add(&mut out, items);
         let last = items.last().and_then(|i| i["createTime"].as_i64());
         match last.map(|seconds| seconds * 1000) {
             Some(last) if last < before && list["hasMorePrevious"] == true => before = last,
@@ -382,6 +391,19 @@ mod tests {
         assert_eq!(got.fields["website"], "https://a.example");
         assert!(got.text.starts_with("Hi\n\nThis account is private"));
         assert!(account(&json!({})).is_none());
+    }
+
+    #[test]
+    fn pages_may_overlap() {
+        let item = |id: &str| json!({"id": id, "createTime": 1, "author": {"uniqueId": "ada"}});
+        let mut out = Vec::new();
+        add(&mut out, &[item("3"), item("2")]);
+        add(&mut out, &[item("2"), item("1")]);
+        let ids: Vec<_> = out
+            .iter()
+            .filter_map(|r| r.url.split('/').next_back())
+            .collect();
+        assert_eq!(ids, ["3", "2", "1"]);
     }
 
     #[test]
