@@ -363,6 +363,8 @@ fn page_value(got: &ScrapeResponse, formats: &[ExtractFormat]) -> Value {
         v["hint"] = match got.challenge.kind {
             ChallengeKind::RateLimited => "The site is rate limiting. Wait before retrying, or use another source.",
             ChallengeKind::EmptySpaShell => "Scripts fill this page in and did not run. Retry with render \"always\".",
+            ChallengeKind::LoginRequired => "This is the site's login, not the page. Open a browser session with a saved profile that is logged in, or hand a new session to the user for the login.",
+            ChallengeKind::Refused => "The site refuses this address, so this is not the page. Rendering will not help. Use another source.",
             _ => "This is a bot wall, not the page. Retry with render \"always\", or open a browser session and hand it to the user.",
         }
         .into();

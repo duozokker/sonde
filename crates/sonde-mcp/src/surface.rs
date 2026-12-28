@@ -152,7 +152,7 @@ fn search_schema() -> Value {
     object(
         json!({
             "query": string("What to search for."),
-"max_results": int(1, 1000, "Default 5. Web topics stop at 20."),
+        "max_results": int(1, 1000, "Default 5. Web topics stop at 20."),
             "search_depth": one_of(&["basic", "advanced"], "advanced reads the best pages and quotes what they say about the query. Slower."),
             "topic": one_of(&["general", "news", "finance", "company", "person", "job", "place", "post", "product", "ad"], "Default general. From company on, results come from registers and platforms and carry fields."),
             "location": string("Town, region or country."),

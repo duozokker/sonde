@@ -17,12 +17,20 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A keyword, for SEO | `sonde search "heat pump" --suggest --rank-of example.com` | Longer keywords, questions people ask, and the domain's place on Google |
 | One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
 | A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
+| A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript |
+| A topic people post about | `sonde search "heat pump noise" --topic post` | Posts from Bluesky, Hacker News, Mastodon, Threads and YouTube |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |
 | A section of a site | `sonde crawl https://example.com/docs --json` | Many pages as Markdown. Without `--json`: an overview |
 | A site you crawled before | `sonde crawl https://example.com/docs --incremental` | What is new, changed or gone |
 | A page that needs clicks or a login | `sonde session create`, then `sonde session act <id> …` | A live browser that keeps its state |
 
 `sonde <command> --help` lists the flags. Map first and crawl only the paths you need. Scrape falls back to Chromium by itself when a page needs it, so open a session only to interact. Sessions live in the server: start `sonde serve` and set `SONDE_URL=http://127.0.0.1:7317`, or use MCP. Over MCP, large output arrives as `{ file, bytes, preview }`: read the parts of `file` you need. Close each session you opened.
+
+### When a platform refuses
+
+- `login_required`: only an account sees this page. Create a session with a saved profile that is signed in, or hand a new session to the user. Scraping again changes nothing.
+- `refused`: the site turns away this server's address, often Reddit. Use another source, or tell the user that the server has no residential proxy.
+- Reddit posts come back with title and author only. Say so instead of guessing what the thread says.
 
 ## Hand over to a person
 

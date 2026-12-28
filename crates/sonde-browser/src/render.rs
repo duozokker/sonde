@@ -274,17 +274,25 @@ async fn in_context(
         std::future::pending::<()>().await
     };
     let work = async {
-        let loader = tab.navigate(&req.url).await?["loaderId"].clone();
+        let mut loader = tab.navigate(&req.url).await?["loaderId"].clone();
         // Leave a fifth of the time for reading the page.
         let settle = (started + limit.mul_f32(0.8)).min(Instant::now() + IDLE_MAX);
-        let _ = timeout_at(settle, network_idle(&mut lifecycle, &frame, loader)).await;
-        let _ = timeout_at(settle, tab.library("quiet(200, 2000)")).await;
-        if req.wait_ms > 0 {
-            sleep(Duration::from_millis(req.wait_ms)).await;
-        }
-        let mut page = tab.library("html()").await?;
         let mut documents = Documents::default();
-        documents.read(&mut network, &frame);
+        let mut page = loop {
+            let _ = timeout_at(settle, network_idle(&mut lifecycle, &frame, &mut loader)).await;
+            let _ = timeout_at(settle, tab.library("quiet(200, 2000)")).await;
+            if req.wait_ms > 0 {
+                sleep(Duration::from_millis(req.wait_ms)).await;
+            }
+            let page = tab.library("html()").await?;
+            documents.read(&mut network, &frame);
+            // A bot check that lets us through loads the page again: this is then the check
+            // itself, or the first half of the page behind it.
+            let moved = replaced(&mut lifecycle, &frame, &mut loader) || documents.last.is_none();
+            if !moved || Instant::now() >= settle {
+                break page;
+            }
+        };
         if req.solve_challenges {
             // Leave a tenth of the time for the page behind the captcha.
             let deadline = started + limit.mul_f32(0.9);
@@ -342,18 +350,36 @@ async fn in_context(
 }
 
 /// Until at most two connections were open for half a second, following redirects by script.
-async fn network_idle(events: &mut EventReceiver, frame: &str, mut loader: Value) {
+async fn network_idle(events: &mut EventReceiver, frame: &str, loader: &mut Value) {
     while let Some(ev) = events.recv().await {
         let p = &ev.params;
         if p["frameId"] != frame {
             continue;
         }
         if p["name"] == "init" {
-            loader = p["loaderId"].clone();
-        } else if p["name"] == "networkAlmostIdle" && p["loaderId"] == loader {
+            *loader = p["loaderId"].clone();
+        } else if p["name"] == "networkAlmostIdle" && p["loaderId"] == *loader {
             return;
         }
     }
+}
+
+/// Whether another document has begun to load since.
+fn replaced(events: &mut EventReceiver, frame: &str, loader: &mut Value) -> bool {
+    let mut replaced = false;
+    while let Ok(ev) = events.try_recv() {
+        let p = &ev.params;
+        if p["frameId"] != frame {
+            continue;
+        }
+        if p["name"] == "init" {
+            *loader = p["loaderId"].clone();
+            replaced = true;
+        } else if p["name"] == "networkAlmostIdle" && p["loaderId"] == *loader {
+            replaced = false;
+        }
+    }
+    replaced
 }
 
 /// Cookies and user agent have their own commands. Returns the headers left to add.

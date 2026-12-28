@@ -595,6 +595,12 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     assert_eq!(proxy.seen().len(), paid, "a form is never sent twice");
     post.only_asks = true;
     assert_eq!(fetch(post).await.body, "via proxy");
+
+    let asked = direct.seen().len();
+    let mut open = get("wall.test", "/open");
+    open.via_fallback = true;
+    assert_eq!(fetch(open).await.body, "via proxy");
+    assert_eq!(direct.seen().len(), asked, "goes to the proxy at once");
 }
 
 #[tokio::test]

@@ -5,16 +5,29 @@
 
 mod arbeitsagentur;
 mod ats;
+mod bluesky;
 mod company;
+mod embedded;
+mod facebook;
 mod google_ads;
 mod google_maps;
+mod hackernews;
 mod idealo;
+mod instagram;
+mod linkedin;
 mod linkedin_jobs;
+mod mastodon;
+mod oembed;
 mod openstreetmap;
 mod place;
 mod shopify;
 pub mod structured;
+mod telegram;
+mod threads;
+mod tiktok;
+mod trustpilot;
 mod web;
+mod youtube;
 
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -50,22 +63,44 @@ impl Sources {
             Box::new(google_ads::GoogleAds),
             Box::new(idealo::Idealo),
             Box::new(shopify::Shopify),
+            Box::new(bluesky::Bluesky),
+            Box::new(facebook::Facebook),
+            Box::new(hackernews::HackerNews),
+            Box::new(instagram::Instagram),
+            Box::new(linkedin::LinkedIn),
+            Box::new(oembed::Reddit),
+            Box::new(oembed::X),
+            Box::new(telegram::Telegram),
+            Box::new(threads::Threads),
+            Box::new(tiktok::TikTok),
+            Box::new(trustpilot::Trustpilot),
+            Box::new(youtube::YouTube),
+            // Takes `/@name` on any host, so after the sites that use it too.
+            Box::new(mastodon::Mastodon),
         ];
         list.extend(company::sources());
         Self { list, http, web }
     }
 
-    /// `None` when no source knows the site or the one that does failed.
-    pub async fn read(&self, url: &Url) -> Option<Vec<Record>> {
+    /// The name of the source and what it found. `None` when no source knows the site or
+    /// the one that does failed.
+    pub async fn read(&self, url: &Url) -> Option<(&'static str, Vec<Record>)> {
         let source = self.list.iter().find(|s| s.reads(url))?;
         match timeout(PATIENCE, source.read(url, &*self.http)).await {
-            Ok(Ok(records)) if !records.is_empty() => Some(records),
+            Ok(Ok(records)) if !records.is_empty() => Some((source.name(), records)),
             Ok(Err(e)) => {
                 tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
                 None
             }
             _ => None,
         }
+    }
+
+    /// The same from the HTML of a page that was loaded the normal way.
+    pub fn parse(&self, url: &Url, html: &[u8]) -> Option<(&'static str, Vec<Record>)> {
+        let source = self.list.iter().find(|s| s.reads(url))?;
+        let records = source.parse(url, &String::from_utf8_lossy(html));
+        (!records.is_empty()).then(|| (source.name(), records))
     }
 
     async fn find(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {

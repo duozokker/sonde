@@ -198,12 +198,14 @@ impl WreqFetcher {
         let eligible = req.proxy.is_none()
             && default.is_none()
             && req.trust == EgressTrust::Untrusted
-            && (req.only_asks || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
+            && (req.only_asks
+                || req.via_fallback
+                || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
         let Some(fallback) = self.fallback_proxy.as_ref().filter(|_| eligible) else {
             return self.run(req, default).await;
         };
         let host = req.url.host_str().unwrap_or_default().to_owned();
-        if self.is_walled(&host) {
+        if req.via_fallback || self.is_walled(&host) {
             return self.run(req, Some(fallback)).await;
         }
         let direct = self.run(req.clone(), None).await?;

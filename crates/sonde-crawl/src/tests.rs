@@ -361,6 +361,62 @@ async fn scrape_escalates_on_spa_shell_and_cloudflare() {
 }
 
 #[tokio::test]
+async fn a_login_is_reported_and_not_rendered() {
+    let web = Web::new([
+        (
+            "https://a.test/profile",
+            Reply {
+                challenge: ChallengeKind::EmptySpaShell,
+                final_url: Some("https://a.test/accounts/login/?next=profile".into()),
+                ..reply("shell")
+            },
+        ),
+        (
+            "https://a.test/login",
+            reply("<title>Sign in</title><form><input type=password></form>"),
+        ),
+    ]);
+    let chromium = Chromium::new(Ok("rendered"));
+    let c = builder(&web).browser(chromium.clone()).build().unwrap();
+    for (path, kind) in [
+        ("profile", ChallengeKind::LoginRequired),
+        ("login", ChallengeKind::None),
+    ] {
+        let page = url(&format!("https://a.test/{path}"));
+        let got = c.scrape(ScrapeRequest::new(page)).await.unwrap();
+        assert_eq!(got.challenge.kind, kind, "{path}");
+    }
+    assert_eq!(chromium.renders(), 0);
+}
+
+#[tokio::test]
+async fn a_source_reads_what_the_browser_got() {
+    let page = "https://www.trustpilot.com/review/example.com";
+    let wall = Reply {
+        challenge: ChallengeKind::AwsWaf,
+        ..status(403)
+    };
+    let web = Web::new([(page, wall)]);
+    let html = include_str!("../../sonde-sources/fixtures/trustpilot.html");
+    let chromium = Chromium::new(Ok(html));
+    let sources = sonde_sources::Sources::new(web.clone(), MockRuntime::default().search());
+    let c = builder(&web)
+        .browser(chromium.clone())
+        .sources(Arc::new(sources))
+        .build()
+        .unwrap();
+    let got = c.scrape(ScrapeRequest::new(url(page))).await.unwrap();
+    assert!(got.rendered);
+    assert_eq!(got.page.metadata["source"], "trustpilot");
+    let (first, markdown) = (&got.page.records[0], got.page.markdown.unwrap());
+    let start = format!("# {}\n\n{} · rating: ", first.title, first.url);
+    assert!(markdown.starts_with(&start), "{markdown}");
+    assert!(!markdown.contains("\n\n\n"));
+    // Such a check lets a browser through, so the paid proxy is not the first try.
+    assert!(!chromium.renders.lock().unwrap()[0].via_fallback);
+}
+
+#[tokio::test]
 async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     let web = Web::new([
         ("https://a.test/", reply("plain")),

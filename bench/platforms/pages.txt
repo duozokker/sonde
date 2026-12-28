@@ -1,0 +1,76 @@
+# platform  page  URL  what a browser shows there without a login (extended regex)
+youtube     video     https://www.youtube.com/watch?v=jNQXAC9IVRw      in front of the elephants
+youtube     video     https://www.youtube.com/watch?v=aircAruvnKk      What are the neurons
+youtube     video     https://youtu.be/dQw4w9WgXcQ                     never gonna
+youtube     channel   https://www.youtube.com/@3blue1brown             followers: [0-9]{7}.*
+youtube     channel   https://www.youtube.com/@Google                  followers: [0-9]{7}.*
+youtube     channel   https://www.youtube.com/@NASA                    followers: [0-9]{7}.*
+reddit      title     https://www.reddit.com/r/IAmA/comments/z1c9z/i_am_barack_obama_president_of_the_united_states/  I am Barack Obama
+reddit      title     https://www.reddit.com/r/AskReddit/comments/6nxkwc/  Trump
+reddit      title     https://www.reddit.com/r/rust/comments/1c8k8z3/  terrance
+reddit      subreddit https://www.reddit.com/r/rust/                   comments
+reddit      subreddit https://www.reddit.com/r/programming/            comments
+reddit      subreddit https://www.reddit.com/r/de/                     comments
+x           post      https://x.com/jack/status/20                     just setting up my twttr
+x           post      https://x.com/elonmusk/status/1585841080431321088  the bird is freed
+x           post      https://x.com/BarackObama/status/266031293945503744  Four more years
+x           profile   https://x.com/NASA                               ’s posts
+x           profile   https://x.com/BarackObama                        ’s posts
+x           profile   https://x.com/github                             ’s posts
+linkedin    company   https://www.linkedin.com/company/microsoft       followers: [0-9]{8}
+linkedin    company   https://www.linkedin.com/company/siemens         city: Munich
+linkedin    company   https://www.linkedin.com/company/bmw-group       city: M
+linkedin    person    https://www.linkedin.com/in/williamhgates        Co-chair
+linkedin    person    https://www.linkedin.com/in/satyanadella         Microsoft
+linkedin    person    https://www.linkedin.com/in/jeffweiner08         Next Play
+linkedin    post      https://www.linkedin.com/posts/siemens_datacenters-ai-activity-7542574946422579201-EVE-  dynamo-electric
+linkedin    post      https://www.linkedin.com/posts/microsoft_december-2026-a-helping-hand-activity-7539373865462857728-mQ0N  helping hand
+linkedin    post      https://www.linkedin.com/posts/siemens_ces-2027-is-just-around-the-corner-four-activity-7540038229333368832-TgVH  CES
+instagram   profile   https://www.instagram.com/nasa/                  followers: [0-9]{8}
+instagram   profile   https://www.instagram.com/instagram/             followers: [0-9]{8}
+instagram   profile   https://www.instagram.com/natgeo/                followers: [0-9]{8}
+instagram   post      https://www.instagram.com/p/BsOGulcndj-/         world record
+instagram   post      https://www.instagram.com/p/DhGk5h5NZun/         worth the wait
+instagram   post      https://www.instagram.com/p/DhGO54zOslY/         alright, alright
+tiktok      profile   https://www.tiktok.com/@nasa                     followers: [0-9]{6}
+tiktok      profile   https://www.tiktok.com/@tiktok                   followers: [0-9]{6}
+tiktok      profile   https://www.tiktok.com/@duolingo                 followers: [0-9]{6}
+tiktok      video     https://www.tiktok.com/@scout2015/video/6718335390845095173  Scramble up
+tiktok      video     https://www.tiktok.com/@tiktok/video/7106594312292453675  how many frogs
+tiktok      video     https://www.tiktok.com/@nasa/video/7710369465740872974  week of exploration
+facebook    page      https://www.facebook.com/NASA                    followers: [0-9]{8}
+facebook    page      https://www.facebook.com/siemens                 followers: [0-9]{7}
+facebook    page      https://www.facebook.com/Microsoft               followers: [0-9]{7}
+threads     profile   https://www.threads.com/@zuck                    followers: [0-9]{7}
+threads     profile   https://www.threads.com/@nasa                    followers: [0-9]{7}
+threads     profile   https://www.threads.com/@instagram               followers: [0-9]{7}
+threads     post      https://www.threads.com/@instagram/post/DhQ3zrQkgP1  going in circles
+threads     post      https://www.threads.com/@instagram/post/DhQkjYlIWn2  aura looks like
+threads     post      https://www.threads.com/@zuck/post/DhD-7YKEjlC   baby Leo
+bluesky     profile   https://bsky.app/profile/bsky.app                followers: [0-9]{7}
+bluesky     profile   https://bsky.app/profile/nytimes.com             followers: [0-9]{6}
+bluesky     post      https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l  open social network
+mastodon    profile   https://mastodon.social/@Mastodon                followers: [0-9]{6}
+mastodon    profile   https://mastodon.social/@Gargron                 followers: [0-9]{6}
+mastodon    profile   https://fosstodon.org/@fosstodon                 followers: [0-9]{5}
+telegram    channel   https://t.me/durov                               followers: [0-9]{7}
+telegram    channel   https://t.me/telegram                            followers: [0-9]{7}
+telegram    post      https://t.me/durov/300                           visited Uzbekistan
+hackernews  post      https://news.ycombinator.com/item?id=8863        Throw away your USB drive
+hackernews  post      https://news.ycombinator.com/item?id=121003      Arc Effect
+hackernews  post      https://news.ycombinator.com/item?id=1           Y Combinator
+github      page      https://github.com/rust-lang/rust                Rust
+github      page      https://github.com/tokio-rs/tokio/issues/1       spelling mistake
+github      page      https://github.com/BurntSushi                    Andrew Gallant
+maps        place     https://www.google.com/maps/place/Brandenburg+Gate/  Pariser Platz
+maps        place     https://www.google.com/maps?cid=10281119596374313554  Pirrama
+maps        place     https://maps.app.goo.gl/2nWdWPR2gTpXpxqx6        Baskin Engineering
+trustpilot  company   https://www.trustpilot.com/review/www.amazon.com  rating: [1-5]
+trustpilot  company   https://de.trustpilot.com/review/zalando.de      rating: [1-5]
+trustpilot  company   https://www.trustpilot.com/review/github.com     rating: [1-5]
+kununu      company   https://www.kununu.com/de/sap                    kununu Score von
+kununu      company   https://www.kununu.com/de/siemens                kununu Score von
+kununu      company   https://www.kununu.com/de/bmwgroup               kununu Score von
+xing        company   https://www.xing.com/pages/sap                   employees|Mitarbeiter
+xing        company   https://www.xing.com/pages/deutschebahn          employees|Mitarbeiter
+xing        company   https://www.xing.com/pages/bmwgroup              employees|Mitarbeiter

@@ -4,8 +4,8 @@ use crate::web;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sonde_proto::{
-    ErrorCode, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url,
-    async_trait,
+    ErrorCode, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult,
+    Source, Url, async_trait,
 };
 
 const PER_PAGE: usize = 20;
@@ -115,26 +115,75 @@ impl Source for GoogleMaps {
         }
     }
     fn reads(&self, url: &Url) -> bool {
-        shown(url).is_some()
+        is_shared(url) || number(url).is_some() || shown(url).is_some()
     }
     async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let query = shown(url).ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
-        self.find(&SearchRequest::new(query), http).await
+        let landed = if is_shared(url) {
+            http.fetch(FetchRequest::new(url.clone())).await?.final_url
+        } else {
+            url.clone()
+        };
+        let number = number(&landed);
+        let query = match &number {
+            Some(number) => {
+                let map = [("cid", number.as_str()), ("hl", "en"), ("output", "embed")];
+                let map = web::with_query("https://www.google.com/maps", &map)?;
+                embedded(&String::from_utf8_lossy(&web::page(http, map).await?.body))
+            }
+            None => shown(&landed),
+        };
+        let query = query.ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
+        let mut found = self.find(&SearchRequest::new(query), http).await?;
+        // A search for the name also finds its neighbours.
+        if number.is_some() || landed.path().starts_with("/maps/place") {
+            found.truncate(1);
+        }
+        Ok(found)
     }
 }
 
-/// What `/maps/search/<query>` and `/maps/place/<name>` show.
+/// From the share button. Says nothing about the place until it is followed.
+fn is_shared(url: &Url) -> bool {
+    match url.host_str() {
+        Some("maps.app.goo.gl") => true,
+        Some("goo.gl") => url.path().starts_with("/maps/"),
+        _ => false,
+    }
+}
+
+fn is_google(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches("www.");
+    host.starts_with("maps.google.")
+        || host.starts_with("google.") && url.path().starts_with("/maps")
+}
+
+/// The place in `maps?cid=1`, as search results link to it.
+fn number(url: &Url) -> Option<String> {
+    let (_, number) = url.query_pairs().find(|(k, _)| k == "cid")?;
+    let ours = is_google(url) && number.bytes().all(|b| b.is_ascii_digit());
+    ours.then(|| number.into_owned())
+}
+
+/// Name and address in the small map for other sites.
+fn embedded(html: &str) -> Option<String> {
+    let map = web::between(html, "initEmbed(", ");\n")?;
+    let map = web::parse(map.as_bytes()).ok()?;
+    Some(map.pointer("/21/3/0/1")?.as_str()?.to_owned())
+}
+
+/// What `/maps/search/<query>`, `/maps/place/<name>` and `/maps?q=<query>` show.
 fn shown(url: &Url) -> Option<String> {
-    let google = url
-        .host_str()?
-        .trim_start_matches("www.")
-        .starts_with("google.");
-    let mut path = url.path_segments()?;
-    let ours = google && path.next() == Some("maps") && matches!(path.next()?, "search" | "place");
-    let query = path.next().filter(|q| ours && !q.is_empty())?;
-    // `+` is a space here, and the query parser undoes both that and the escapes.
-    let plain = Url::parse(&format!("https://google.com/?q={query}")).ok()?;
-    plain.query_pairs().next().map(|(_, q)| q.into_owned())
+    let google = is_google(url).then_some(url)?;
+    let path: Vec<_> = google.path_segments()?.filter(|p| !p.is_empty()).collect();
+    if let ["maps", "search" | "place", query, ..] = path[..] {
+        // `+` is a space here, and the query parser undoes both that and the escapes.
+        let plain = Url::parse(&format!("https://google.com/?q={query}")).ok()?;
+        return plain.query_pairs().next().map(|(_, q)| q.into_owned());
+    }
+    let mut pairs = google.query_pairs();
+    let query = pairs.find(|(k, _)| k == "q" || k == "query")?.1;
+    Some(query.into_owned()).filter(|q| !q.is_empty())
 }
 
 #[cfg(test)]
@@ -175,7 +224,32 @@ mod tests {
             shown("https://www.google.de/maps/search/Caf%C3%A9+Bonn/@50.7,7.1,13z").as_deref(),
             Some("Café Bonn")
         );
-        assert_eq!(shown("https://www.google.com/maps?cid=255"), None);
+        assert_eq!(
+            shown("https://www.google.com/maps/search/?api=1&query=a%20b").as_deref(),
+            Some("a b")
+        );
+        assert_eq!(shown("https://maps.google.com/?q=x").as_deref(), Some("x"));
+        assert_eq!(shown("https://www.google.com/search?q=x"), None);
         assert_eq!(shown("https://maps.example/maps/search/x"), None);
+    }
+
+    #[test]
+    fn links_to_one_place() {
+        for (link, reads) in [
+            ("https://maps.app.goo.gl/2nWdWPR2gTpXpxqx6", true),
+            ("https://www.google.com/maps?cid=255", true),
+            ("https://maps.google.com/?cid=255", true),
+            ("https://www.google.com/maps?cid=x", false),
+            ("https://goo.gl/abc", false),
+        ] {
+            assert_eq!(
+                GoogleMaps.reads(&Url::parse(link).unwrap()),
+                reads,
+                "{link}"
+            );
+        }
+        let place = r#"[["1", "Muster GmbH, Ring 1"], "Muster GmbH"]"#;
+        let html = format!("initEmbed([{}[0,0,0,{place}]]);\n", "0,".repeat(21));
+        assert_eq!(embedded(&html).as_deref(), Some("Muster GmbH, Ring 1"));
     }
 }
