@@ -8,7 +8,7 @@ use futures_util::{StreamExt, TryStreamExt, join, stream};
 use serde_json::{Deserializer, Value, json};
 use sonde_proto::{
     FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic, Sensitive, SondeError,
-    SondeResult, Source, Url, Utc, async_trait,
+    SondeResult, Source, Url, async_trait,
 };
 use std::time::{Duration, Instant};
 
@@ -492,13 +492,9 @@ impl Source for Instagram {
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let query = req.query.trim().to_lowercase();
         let tag = query.strip_prefix('#').filter(|t| is_tag(t));
-        let since = req.time_range.map(|range| {
-            let start = Utc::now().timestamp() - i64::from(web::days(range)) * 86_400;
-            unix(&start.into())
-        });
+        let since = req.time_range.and_then(web::since);
         let keep = |r: &Record| {
-            tag.is_none_or(|t| tagged(&r.text, t))
-                && since.as_ref().is_none_or(|s| r.published_date >= *s)
+            tag.is_none_or(|t| tagged(&r.text, t)) && (since.is_none() || r.published_date >= since)
         };
         popular(http, &query.replace('#', ""), req.max_results, keep).await
     }

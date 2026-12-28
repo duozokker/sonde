@@ -331,14 +331,11 @@ impl Source for TikTok {
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let kept = |c: &char| c.is_alphanumeric() || *c == '_';
         let tag: String = req.query.to_lowercase().chars().filter(kept).collect();
-        let since = req.time_range.map(|range| {
-            let start = Utc::now().timestamp() - i64::from(web::days(range)) * 86_400;
-            unix(&start.into())
-        });
+        let since = req.time_range.and_then(web::since);
         // Those of the last days may be any of them.
         let wanted = since.as_ref().map_or(req.max_results, |_| usize::MAX);
         let (_, mut found) = popular(http, &tag, wanted).await?;
-        found.retain(|r| since.as_ref().is_none_or(|s| r.published_date >= *s));
+        found.retain(|r| since.is_none() || r.published_date >= since);
         Ok(found)
     }
     fn reads(&self, url: &Url) -> bool {
