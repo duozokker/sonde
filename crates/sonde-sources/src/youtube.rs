@@ -15,11 +15,17 @@ use sonde_proto::{
     BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest,
     SearchTopic, Sensitive, SondeError, SondeResult, Source, TimeRange, Url, Utc, async_trait,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout_at};
 
 const SITE: &str = "https://www.youtube.com";
 /// Requests at once for the details of the videos in a list.
 const AT_ONCE: usize = 8;
+/// How long a list may ask the player for exact times.
+const PLAYERS: Duration = Duration::from_secs(6);
 
 /// The parts of an answer we read. The whole is a hundred times larger.
 const WATCH: &str = "contents.twoColumnWatchNextResults.results.results.contents(\
@@ -559,6 +565,8 @@ async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
 
 /// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
 async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
+    // A proxy that stalls costs the exact time of the rest, not the whole list.
+    let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
         let timed = record.published_date.is_some();
@@ -568,8 +576,9 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 if timed {
                     return (Value::Null, None);
                 }
-                let player = ask(http, "player", DETAILS, about.clone()).await;
-                let player = player.unwrap_or_default();
+                let player = ask(http, "player", DETAILS, about.clone());
+                let player = timeout_at(until, player).await;
+                let player = player.ok().and_then(Result::ok).unwrap_or_default();
                 if player["microformat"].is_object() {
                     return (player, None);
                 }

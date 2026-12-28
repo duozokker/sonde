@@ -197,6 +197,34 @@ async fn a_video_without_a_proxy() {
     );
 }
 
+/// The proxy takes requests and never answers.
+struct Stalled(Site);
+
+#[async_trait]
+impl Fetcher for Stalled {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        if req.via_fallback {
+            tokio::time::sleep(Duration::from_millis(req.timeout_ms)).await;
+            return Err(SondeError::timeout("fetch", req.timeout_ms));
+        }
+        self.0.fetch(req).await
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_proxy_costs_seconds_and_the_exact_time() {
+    let site = Stalled(Site { proxy: true });
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let started = Instant::now();
+    let got = YouTube.read(&url, Some(3), &site).await.unwrap();
+    assert!(started.elapsed() <= PLAYERS + Duration::from_millis(10));
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[3].published_date.as_deref(), Some("2017-10-05"));
+}
+
 #[tokio::test]
 async fn a_channel_and_its_videos() {
     let got = read("https://www.youtube.com/@example", None, true).await;
