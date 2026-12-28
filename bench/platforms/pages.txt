@@ -6,17 +6,17 @@ youtube     channel   https://www.youtube.com/@3blue1brown             followers
 youtube     channel   https://www.youtube.com/@Google                  followers: [0-9]{7}.*
 youtube     channel   https://www.youtube.com/@NASA                    followers: [0-9]{7}.*
 reddit      title     https://www.reddit.com/r/IAmA/comments/z1c9z/i_am_barack_obama_president_of_the_united_states/  I am Barack Obama
-reddit      title     https://www.reddit.com/r/AskReddit/comments/6nxkwc/  Trump
-reddit      title     https://www.reddit.com/r/rust/comments/1c8k8z3/  terrance
-reddit      subreddit https://www.reddit.com/r/rust/                   comments
-reddit      subreddit https://www.reddit.com/r/programming/            comments
-reddit      subreddit https://www.reddit.com/r/de/                     comments
+reddit      title     https://www.reddit.com/r/announcements/comments/3fx2au/  Content Policy Update
+reddit      title     https://www.reddit.com/r/announcements/comments/5q4qmg/  Out with 2016
+reddit      subreddit https://www.reddit.com/r/rust/                   comments: [0-9]
+reddit      subreddit https://www.reddit.com/r/programming/            comments: [0-9]
+reddit      subreddit https://www.reddit.com/r/de/                     comments: [0-9]
 x           post      https://x.com/jack/status/20                     just setting up my twttr
 x           post      https://x.com/elonmusk/status/1585841080431321088  the bird is freed
 x           post      https://x.com/BarackObama/status/266031293945503744  Four more years
-x           profile   https://x.com/NASA                               ’s posts
-x           profile   https://x.com/BarackObama                        ’s posts
-x           profile   https://x.com/github                             ’s posts
+x           profile   https://x.com/NASA                               followers: [0-9]{8}
+x           profile   https://x.com/BarackObama                        followers: [0-9]{8}
+x           profile   https://x.com/github                             followers: [0-9]{7}
 linkedin    company   https://www.linkedin.com/company/microsoft       followers: [0-9]{8}
 linkedin    company   https://www.linkedin.com/company/siemens         city: Munich
 linkedin    company   https://www.linkedin.com/company/bmw-group       city: M

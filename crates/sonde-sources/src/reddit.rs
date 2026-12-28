@@ -11,8 +11,8 @@ use crate::web::{api as json, between, fields, text as str_at, with_query as lin
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
 use sonde_proto::{
-    DateTime, ErrorCode, FetchRequest, Fetcher, Record, SearchTopic, SondeError, SondeResult,
-    Source, Url, Utc, async_trait,
+    BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, Record, SearchTopic, SondeError,
+    SondeResult, Source, Url, Utc, async_trait,
 };
 
 pub(crate) struct Reddit;
@@ -21,7 +21,7 @@ const DAY: i64 = 86_400;
 /// Answers with Reddit's own field names, in `data`. Looks at every post again after a day and
 /// a half, so its counts are from then.
 const ARCTIC: &str = "https://arctic-shift.photon-reddit.com/api/";
-/// The latest copy, as it was. Allows about 15 pages a minute.
+/// The latest copy, as it was. Allows about 15 requests a minute, which is three communities.
 const COPY: &str = "https://web.archive.org/web/2id_/https://";
 
 enum Page<'a> {
@@ -271,7 +271,7 @@ async fn thread(id: &str, limit: Option<usize>, http: &dyn Fetcher) -> SondeResu
     }
     .ok_or_else(|| upstream("neither Reddit nor an archive answers"))?;
     let known = asked.fields.get("comments").and_then(Value::as_u64);
-    asked.cut = known.is_none_or(|n| n > said.len() as u64);
+    asked.cut = known.is_some_and(|n| n > said.len() as u64);
     let comments = comments(&said, &asked.url);
     Ok(std::iter::once(asked).chain(comments).collect())
 }
@@ -371,8 +371,9 @@ fn copied(html: &str, seen: &Value) -> (Value, Vec<Value>) {
 
 async fn copy(site: &str, name: &str, http: &dyn Fetcher) -> SondeResult<(Value, Vec<Value>)> {
     let mut req = FetchRequest::new(crate::web::url(&format!("{COPY}{site}/r/{name}/"))?);
-    // One of the two often hangs.
-    req.timeout_ms = 15_000;
+    // It lets those wait who only claim to be a browser.
+    req.profile = BrowserProfile::Raw;
+    req.timeout_ms = 8_000;
     let got = crate::web::good(http.fetch(req).await?)?;
     // `/web/20261203112307id_/https://…`
     let time = got.final_url.path().get(5..19).unwrap_or_default();
@@ -420,7 +421,6 @@ async fn community(
         .map(|t| t.format("%Y-%m-%d"))
         .filter(|_| last.is_some_and(|t| (Utc::now() - t).num_seconds() > DAY));
     if facts["copied"] == true {
-        about.cut = true;
         about.text += "\n\nThese posts were on the front page when the Internet Archive copied it. \
                        Others were newer even then.";
     }
