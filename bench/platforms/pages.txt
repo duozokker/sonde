@@ -11,7 +11,6 @@ youtube     posts      50 https://www.youtube.com/@NASA                       .
 youtube     posts      50 https://www.youtube.com/@Google                     YearInSearch
 youtube     posts      50 https://www.youtube.com/@GoogleDevelopers           .
 youtube     posts      20 https://www.youtube.com/@NASA/shorts                kind: short
-youtube     posts      10 https://www.youtube.com/hashtag/jwst                .
 youtube     post       0  https://www.youtube.com/watch?v=jNQXAC9IVRw         Me at the zoo
 youtube     post       0  https://www.youtube.com/watch?v=aircAruvnKk         But what is a neural network
 youtube     post       0  https://youtu.be/dQw4w9WgXcQ                        Never Gonna Give You Up

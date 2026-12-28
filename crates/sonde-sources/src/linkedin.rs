@@ -501,7 +501,14 @@ async fn more(html: &str, limit: usize, known: &mut Vec<Record>, http: &dyn Fetc
     let base = format!("{SITE}/organization-guest/api/feedUpdates/{}", text(next));
     let load = |page: usize| {
         let url = format!("{base}&paginationStart={}", page * PER_PAGE);
-        async move { self::page(http, web::url(&url)?).await }
+        async move {
+            let url = web::url(&url)?;
+            // One page that got lost must not end the list.
+            match self::page(http, url.clone()).await {
+                Err(_) => self::page(http, url).await,
+                found => found,
+            }
+        }
     };
     let owner = (known[0].title.clone(), known[0].url.clone());
     let mut seen: HashSet<String> = known.iter().map(|r| r.url.clone()).collect();
