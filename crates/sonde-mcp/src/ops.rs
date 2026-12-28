@@ -274,6 +274,21 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
         );
     }
     let mut value = json!({ "query": req.query, "results": results });
+    for (name, words) in [
+        ("suggestions", &found.suggestions),
+        ("questions", &found.questions),
+    ] {
+        if !words.is_empty() {
+            let _ = writeln!(body, "{name}: {}", words.join("; "));
+            value[name] = json!(words);
+        }
+    }
+    if let Some(rank) = &found.rank {
+        let _ = writeln!(body, "{rank}");
+        value["rank"] = json!(rank);
+    } else if req.rank_of.is_some() {
+        body.push_str("The rank could not be determined. Try again later.\n");
+    }
     if !found.engines_failed.is_empty() {
         let failed: Vec<_> = found
             .engines_failed

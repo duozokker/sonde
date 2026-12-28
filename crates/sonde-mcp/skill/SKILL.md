@@ -9,6 +9,7 @@ Pick the cheapest step that answers the question.
 
 1. Know the URL: scrape it.
 2. Do not know the URL: search, then scrape the best one or two results.
+   `search_depth: "advanced"` quotes the matching passages of the best pages, which often saves the scrape. Words in quotes must be on the page: `"client portal" accountant leeds`.
 3. Need many pages of one site: map it, choose URLs, then scrape them. Crawl only when you need everything.
 4. Page needs clicks, a login or a form: use a browser session.
 

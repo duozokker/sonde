@@ -464,6 +464,7 @@ impl SearchEngine for MockEngine {
             engines_used: vec!["mock".into()],
             engines_failed: Vec::new(),
             response_time_ms: 1,
+            ..SearchResponse::default()
         })
     }
 }
