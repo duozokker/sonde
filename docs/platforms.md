@@ -38,10 +38,12 @@ refused the direct request, or where the last column says so.
 | Reddit | post | **Title and author only** | 3 of 3 | 3 of 3 | 0.1 s | Official embed endpoint |
 | Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
 
-YouTube, LinkedIn, Instagram, TikTok and Threads were read twice, half an hour apart, with the
-same result, and compared with what the page or another reader shows, such as yt-dlp and
-LinkedIn's embed pages. Three pages per row, as for the others, are few, and platforms change
-without notice. Measure again with
+Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
+compared with what the page or another reader shows. YouTube and LinkedIn were read twice too and
+compared with yt-dlp and LinkedIn's embed pages; the table has the second round. In the first a
+stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the day, and 2 of 10 people
+were refused after many reads. Three pages per row, as for the others, are few, and platforms
+change without notice. Measure again with
 `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`, which asks for profile, posts, post,
 comments, search, transcript and reviews of each platform in about a minute. The pages are in
 [bench/platforms/pages.txt](../bench/platforms/pages.txt).
