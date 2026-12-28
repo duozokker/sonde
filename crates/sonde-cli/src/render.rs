@@ -182,6 +182,12 @@ pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
                 if !hit.snippet.is_empty() {
                     let _ = writeln!(body, "   {}", line(&hit.snippet));
                 }
+                for (name, value) in &hit.fields {
+                    let text = value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned);
+                    let _ = writeln!(body, "   {}: {}", line(name), line(&text));
+                }
             }
             out = if r.results.is_empty() {
                 "No results.\n".into()

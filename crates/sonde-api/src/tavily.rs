@@ -48,6 +48,8 @@ pub struct TavilySearchRequest {
     pub include_domains: Option<Vec<String>>,
     pub exclude_domains: Option<Vec<String>>,
     pub include_raw_content: Option<RawContent>,
+    /// Sonde extension, for topics other than general, news and finance.
+    pub location: Option<String>,
     /// Sonde extension.
     pub engines: Option<Vec<String>>,
 }
@@ -154,6 +156,7 @@ impl TavilySearchRequest {
             out.search_depth = SearchDepth::Advanced;
         }
         out.topic = self.topic.unwrap_or_default();
+        out.location.clone_from(&self.location);
         let window = self.window(today)?;
         out.time_range = match self.time_range.as_deref() {
             Some("day" | "d") => Some(TimeRange::Day),

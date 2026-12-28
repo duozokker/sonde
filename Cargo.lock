@@ -2983,6 +2983,7 @@ dependencies = [
  "sonde-mcp",
  "sonde-proto",
  "sonde-search",
+ "sonde-sources",
  "sonde-takeover",
  "tempfile",
  "tokio",
@@ -3009,6 +3010,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sonde-proto",
+ "sonde-sources",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3131,6 +3133,19 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "sonde-sources"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "proptest",
+ "serde_json",
+ "sonde-proto",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

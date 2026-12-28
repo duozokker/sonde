@@ -1,0 +1,106 @@
+use super::*;
+use proptest::prelude::*;
+use sonde_proto::{SearchTopic, SondeRuntime, mock::MockRuntime};
+
+struct Fixed(&'static str, Result<Vec<Record>, ErrorCode>);
+
+#[async_trait]
+impl Source for Fixed {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn topics(&self) -> &'static [SearchTopic] {
+        &[SearchTopic::Company]
+    }
+    async fn find(&self, _: &SearchRequest, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        self.1.clone().map_err(|code| SondeError::new(code, "down"))
+    }
+    fn reads(&self, url: &Url) -> bool {
+        url.host_str() == Some(self.0)
+    }
+    async fn read(&self, _: &Url, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        self.1.clone().map_err(|code| SondeError::new(code, "down"))
+    }
+}
+
+fn record(url: &str, field: (&str, &str)) -> Record {
+    Record {
+        url: url.into(),
+        title: url.into(),
+        fields: [(field.0.to_owned(), field.1.into())].into_iter().collect(),
+        ..Record::default()
+    }
+}
+
+fn sources(list: Vec<Fixed>) -> Sources {
+    let rt = MockRuntime::default();
+    let mut s = Sources::new(rt.fetcher(), rt.search());
+    s.list = list.into_iter().map(|f| Box::new(f) as _).collect();
+    s
+}
+
+fn company() -> SearchRequest {
+    let mut req = SearchRequest::new("example");
+    req.topic = SearchTopic::Company;
+    req
+}
+
+#[tokio::test]
+async fn sources_complete_each_other_and_one_failure_is_reported() {
+    let a = Fixed(
+        "a",
+        Ok(vec![
+            record("x", ("city", "Bonn")),
+            record("y", ("city", "Ulm")),
+        ]),
+    );
+    let b = Fixed("b", Ok(vec![record("x", ("vat_id", "DE1"))]));
+    let c = Fixed("c", Err(ErrorCode::UpstreamFailed));
+    let found = sources(vec![a, b, c]).search(&company()).await.unwrap();
+    assert_eq!(found.results.len(), 2);
+    assert_eq!(found.results[0].fields["city"], "Bonn");
+    assert_eq!(found.results[0].fields["vat_id"], "DE1");
+    assert_eq!(found.engines_used, ["a", "b"]);
+    assert_eq!(found.engines_failed[0].engine, "c");
+}
+
+#[tokio::test]
+async fn web_topics_go_to_the_web_and_empty_topics_say_so() {
+    let s = sources(vec![Fixed("a", Err(ErrorCode::UpstreamFailed))]);
+    let web = s.search(&SearchRequest::new("rust")).await.unwrap();
+    assert_eq!(web.engines_used, ["mock"]);
+    let mut job = company();
+    assert_eq!(
+        s.search(&job).await.unwrap_err().code,
+        ErrorCode::UpstreamFailed
+    );
+    job.topic = SearchTopic::Job;
+    assert_eq!(
+        s.search(&job).await.unwrap_err().code,
+        ErrorCode::NotConfigured
+    );
+}
+
+#[tokio::test]
+async fn a_failed_or_unknown_site_falls_back_to_the_page() {
+    let url = |host: &str| Url::parse(&format!("https://{host}/1")).unwrap();
+    let ok = Fixed("a.example", Ok(vec![record("x", ("author", "Kim"))]));
+    let s = sources(vec![ok, Fixed("b.example", Err(ErrorCode::UpstreamFailed))]);
+    assert!(s.read(&url("a.example")).await.is_some());
+    assert!(s.read(&url("b.example")).await.is_none());
+    assert!(s.read(&url("c.example")).await.is_none());
+}
+
+proptest! {
+    #[test]
+    fn merging_keeps_every_url_once(lists in prop::collection::vec(prop::collection::vec("[a-e]", 0..6), 0..5)) {
+        let mut urls: Vec<_> = lists.iter().flatten().cloned().collect();
+        urls.sort();
+        urls.dedup();
+        let records = |l: &Vec<String>| l.iter().map(|u| record(u, ("k", u))).collect();
+        let mut got: Vec<_> = merged(lists.iter().map(|l| ("s", records(l))).collect())
+            .into_iter().map(|h| h.url).collect();
+        got.sort();
+        prop_assert_eq!(got, urls);
+    }
+}

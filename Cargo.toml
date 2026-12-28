@@ -17,6 +17,7 @@ sonde-egress = { path = "crates/sonde-egress" }
 sonde-fetch = { path = "crates/sonde-fetch" }
 sonde-extract = { path = "crates/sonde-extract" }
 sonde-crawl = { path = "crates/sonde-crawl" }
+sonde-sources = { path = "crates/sonde-sources" }
 sonde-search = { path = "crates/sonde-search" }
 sonde-browser = { path = "crates/sonde-browser" }
 sonde-takeover = { path = "crates/sonde-takeover" }

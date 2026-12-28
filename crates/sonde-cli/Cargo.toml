@@ -30,6 +30,7 @@ sonde-fetch.workspace = true
 sonde-mcp.workspace = true
 sonde-proto.workspace = true
 sonde-search.workspace = true
+sonde-sources.workspace = true
 sonde-takeover.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

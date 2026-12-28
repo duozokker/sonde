@@ -2,8 +2,8 @@
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sonde_proto::{
-    ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, Secret, SondeConfig,
-    SondeError, SondeResult, Url,
+    ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, SearchTopic, Secret,
+    SondeConfig, SondeError, SondeResult, Url,
 };
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -127,6 +127,12 @@ pub struct SearchArgs {
     pub max: usize,
     #[arg(long, value_enum, default_value_t = Depth::Basic)]
     pub depth: Depth,
+    /// general, news, finance, company, person, job, place, post, product or ad.
+    #[arg(long, default_value = "general", value_parser = topic)]
+    pub topic: SearchTopic,
+    /// Town, region or country, for topics from company on.
+    #[arg(long)]
+    pub location: Option<String>,
     /// Keep only this domain and its subdomains; repeatable.
     #[arg(long, value_name = "DOMAIN", action = ArgAction::Append)]
     pub include_domain: Vec<String>,
@@ -315,6 +321,10 @@ pub enum AgentChoice {
     Cursor,
     Gemini,
     All,
+}
+
+fn topic(name: &str) -> Result<SearchTopic, String> {
+    serde_json::from_value(name.into()).map_err(|_| "unknown topic".into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
