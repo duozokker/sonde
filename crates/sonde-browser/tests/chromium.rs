@@ -13,7 +13,7 @@ use sonde_browser::{
 use sonde_proto::*;
 use std::{
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -593,7 +593,7 @@ mod isolation {
     use std::io::{Read, Write};
 
     /// Processes with `dir` on their command line.
-    fn pids(dir: &Path) -> Vec<PathBuf> {
+    fn pids(dir: &Path) -> Vec<std::path::PathBuf> {
         let needle = dir.to_str().unwrap();
         let all = std::fs::read_dir("/proc").unwrap().flatten();
         all.map(|e| e.path())
