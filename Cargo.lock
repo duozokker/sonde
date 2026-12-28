@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-browser"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-crawl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3130,7 +3130,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-egress"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-extract"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-fetch"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-search"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "chrono",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-sources"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "sonde-takeover"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",

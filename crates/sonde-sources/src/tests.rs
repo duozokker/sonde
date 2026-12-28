@@ -268,7 +268,48 @@ fn only_the_sites_asked_for_are_asked() {
     }
 }
 
+#[test]
+fn the_town_is_no_part_of_the_trade() {
+    let ask = |query: &str, town: Option<&str>| {
+        let mut req = SearchRequest::new(query);
+        req.topic = SearchTopic::Company;
+        req.location = town.map(str::to_owned);
+        let got = town_apart(&req);
+        (got.query, got.location.unwrap_or_default())
+    };
+    let is = |a: (String, String), b: (&str, &str)| assert_eq!((&*a.0, &*a.1), b);
+    is(ask("plumber bonn", Some("Bonn")), ("plumber", "Bonn"));
+    is(ask("plumber in Bonn", Some("Bonn")), ("plumber", "Bonn"));
+    is(
+        ask("plumber in Bad Homburg", None),
+        ("plumber", "Bad Homburg"),
+    );
+    is(ask("Bonn", Some("Bonn")), ("Bonn", "Bonn"));
+    is(
+        ask("Made in Germany GmbH", Some("Bonn")),
+        ("Made in Germany GmbH", "Bonn"),
+    );
+    is(
+        ask("Made in Germany GmbH", None),
+        ("Made in Germany GmbH", ""),
+    );
+    is(
+        ask("Plumbers Bonn GmbH", Some("Bonn")),
+        ("Plumbers Bonn GmbH", "Bonn"),
+    );
+    is(ask("example.de", None), ("example.de", ""));
+    is(ask("plumber in", None), ("plumber in", ""));
+}
+
 proptest! {
+    #[test]
+    fn any_question_survives(query in "(in|bonn|[a-z ,.]){0,6}", town in proptest::option::of("[a-z ]{0,8}")) {
+        let mut req = SearchRequest::new(&query);
+        req.topic = SearchTopic::Place;
+        req.location = town;
+        prop_assert!(query.trim().is_empty() || !town_apart(&req).query.trim().is_empty());
+    }
+
     #[test]
     fn merging_keeps_every_url_once(lists in prop::collection::vec(prop::collection::vec("[a-e]", 0..6), 0..5)) {
         let mut urls: Vec<_> = lists.iter().flatten().cloned().collect();

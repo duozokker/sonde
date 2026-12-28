@@ -17,6 +17,8 @@ const THIN_TEXT: usize = 600;
 const SHELL_TEXT: usize = 120;
 /// Not a status of HTTP. LinkedIn sends it to addresses it does not like.
 const LINKEDIN_REFUSAL: u16 = 999;
+/// No answer to a request for a page either. t-online explains its captcha at length with it.
+const CREATED: u16 = 201;
 
 /// Classify a completed response, or browser-rendered HTML passed with its status.
 pub fn classify(status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
@@ -50,7 +52,8 @@ fn inspect(status: u16, headers: &HeaderList, body: &[u8], unrendered: bool) -> 
     } else {
         0
     };
-    if !refused && (!html || text >= THIN_TEXT) {
+    let explained = status == CREATED && html && text >= THIN_TEXT;
+    if !refused && !explained && (!html || text >= THIN_TEXT) {
         return ChallengeVerdict::default();
     }
 
@@ -62,6 +65,9 @@ fn inspect(status: u16, headers: &HeaderList, body: &[u8], unrendered: bool) -> 
         text,
         html,
     };
+    if explained {
+        return page.widget().unwrap_or_default();
+    }
     page.cloudflare()
         .or_else(|| page.datadome())
         .or_else(|| page.anubis())
@@ -585,6 +591,14 @@ mod tests {
         // The header alone is conclusive, even on a 429.
         let got = with_headers(429, &[("CF-Mitigated", "challenge")], "");
         assert_eq!((got.kind, got.confidence), (CloudflareInterstitial, 1.0));
+    }
+
+    #[test]
+    fn a_captcha_with_a_long_explanation() {
+        let wall = article("<div class=\"cf-turnstile\" data-sitekey=\"0x4AAA\"></div>");
+        assert_eq!(html(201, &wall).kind, ChallengeKind::CloudflareTurnstile);
+        assert_eq!(html(200, &wall).kind, ChallengeKind::None, "a comment form");
+        assert_eq!(html(201, &article("")).kind, ChallengeKind::None);
     }
 
     #[test]
