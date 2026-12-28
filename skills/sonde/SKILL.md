@@ -35,6 +35,8 @@ description: Web search, page scraping, site crawls and real browser sessions th
 
 For "which firms in X use Y": list them with `--topic company`, pass their websites to `--signal`, then look up only the hits. Say how many were unclear and how many had no website.
 
+Registers often leave out the website. Search the firm's name and town, take the first result whose host contains the name, and keep it only when `sonde search <host> --topic company` shows the same postal code. Namesakes in other towns are common.
+
 ### When a platform refuses
 
 - `login_required`: only an account sees this page. Create a session with a saved profile that is signed in, or hand a new session to the user. Scraping again changes nothing.

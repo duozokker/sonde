@@ -2776,6 +2776,19 @@ async fn a_list_has_an_answer_for_every_site_and_trouble_is_never_a_no() {
 }
 
 #[tokio::test]
+async fn a_dead_link_to_a_living_site_asks_its_front_page() {
+    let web = Web::new([
+        ("https://a.test/kontakt?id=1", status(404)),
+        ("https://a.test/", words("Acme")),
+    ]);
+    let mut req = ScrapeRequest::new(url("https://a.test/kontakt?id=1"));
+    req.options.signals = acme();
+    let page = crawler(&web).scrape(req).await.unwrap().page;
+    assert_eq!(page.signals[0].answer, Answer::Yes);
+    assert_eq!(page.signals[0].url.as_deref(), Some("https://a.test/"));
+}
+
+#[tokio::test]
 async fn technology_comes_with_a_scrape_that_asks_for_it() {
     let body = r#"<meta name="generator" content="WordPress 6.4.2">"#;
     let web = Web::new([("https://a.test/", reply(body))]);

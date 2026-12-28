@@ -42,7 +42,9 @@ return await sonde.crawl({ urls, signals: [{ name: "Acme", look_for: ["acme*", "
 - Continue the crawl with `job_id` and `cursor` until there is no `next_cursor`.
 - `look_for` takes words, hosts and `logo:<image url>`. Prefer a host or an exact product name: common words prove nothing.
 - `unclear` is not `no`. Report both numbers, and how many companies had no website.
+- No website in the list? Search the firm's name and town, take the first result whose host contains the name, and keep it only when its imprint has the same postal code. Namesakes are common.
 - For a hit, `sonde.search("its-domain.de", { topic: "company" })` reads the imprint: register number, managers, contact.
+- Then `sonde.search("who runs its-domain.de", { topic: "person" })` names the people, and `sonde.email` checks an address. Mail servers limit how fast you may ask: check the few you need.
 
 ## Browser sessions
 
