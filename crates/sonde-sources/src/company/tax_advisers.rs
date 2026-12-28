@@ -2,7 +2,9 @@
 //! everyone who may call themselves one, so its lists are complete. Its robots.txt keeps the
 //! detail pages for people; they are linked, never fetched.
 
-use super::{Ask, ask, company, decoded, form, link, place, re, text, trade, words};
+use super::{
+    Ask, ask, company, decoded, form, gather, link, openstreetmap, place, re, text, trade, words,
+};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use regex::Regex;
 use sonde_proto::{
@@ -92,6 +94,7 @@ fn practices(entries: Vec<Entry>) -> Vec<Record> {
             .cloned()
             .unwrap_or_default();
         let above = entry.address[..entry.address.len().saturating_sub(2)].join(" ");
+        let above = above.trim_start_matches("c/o ").to_owned();
         let person = !entry.profession.is_empty();
         let firm = if !person {
             entry.name.clone()
@@ -114,7 +117,7 @@ fn practices(entries: Vec<Entry>) -> Vec<Record> {
                         ("postal_code", code.into()),
                         ("city", city.into()),
                         ("country", "DE".into()),
-                        ("industry", "Steuerberatung".into()),
+                        ("industry", "tax advisor".into()),
                     ],
                 );
                 found.push((key, code.to_owned(), record, Vec::new()));
@@ -175,26 +178,34 @@ impl Source for TaxAdvisers {
         } else {
             (&*place.name, "")
         };
-        let mut first = page(http, "", city, code).await?;
-        if first.entries.is_empty() && !first.too_many {
-            // No town but a district or a state.
-            first.postcodes = super::openstreetmap::postcodes(http, &place).await?;
-        } else if !first.too_many {
+        let first = page(http, "", city, code).await?;
+        if !first.too_many && !first.entries.is_empty() {
             return Ok(practices(first.entries));
         }
-        // A whole state would be thousands of requests: stop at what was asked for.
-        let town = if first.too_many { city } else { "" };
-        let pages = stream::iter(first.postcodes)
-            .map(|code| async move { page(http, "", town, &code).await });
-        let mut pages = pages.buffered(4);
-        let mut found = Vec::new();
-        while let Some(page) = pages.try_next().await? {
-            found.extend(practices(page.entries));
-            if found.len() >= req.max_results {
-                break;
-            }
-        }
-        Ok(found)
+        // Too many for one page, or no town but a district or a state.
+        let (codes, region) = if first.too_many {
+            (first.postcodes, None)
+        } else {
+            let region = openstreetmap::region(http, &place).await?;
+            (region.postcodes.clone(), Some(region))
+        };
+        let town = if region.is_some() { "" } else { city };
+        let inside = |r: &Record| {
+            let town = r
+                .fields
+                .get("city")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default();
+            region.as_ref().is_none_or(|region| region.has(town))
+        };
+        let load =
+            |code: String| async move { Ok(practices(page(http, "", town, &code).await?.entries)) };
+        let pages = stream::iter(codes).map(load).buffered(4);
+        let pages = pages.map_ok(|mut found| {
+            found.retain(inside);
+            found
+        });
+        gather(pages, Vec::new(), req.max_results).await
     }
 }
 

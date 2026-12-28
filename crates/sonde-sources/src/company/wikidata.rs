@@ -1,10 +1,12 @@
 //! Wikidata: the better known company behind a website anywhere in the world, with size,
-//! industry and head office.
+//! industry and head office. Asked through the open QLever service of the University of
+//! Freiburg, because Wikimedia's own turns away clients that name no contact.
 
-use super::{Ask, Value, api, ask, company, json, link, str_at};
+use super::{Ask, Value, ask, company, json, link, sparql, str_at};
 use sonde_proto::{
     Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, Url, async_trait,
 };
+use std::collections::BTreeMap;
 
 pub(super) struct Wikidata;
 
@@ -14,63 +16,70 @@ fn query(site: &Url) -> String {
         .unwrap_or_default()
         .trim_start_matches("www.");
     let mut urls = String::new();
-    for scheme in ["https", "http"] {
-        for www in ["www.", ""] {
-            for end in ["/", ""] {
-                urls += &format!("<{scheme}://{www}{host}{end}> ");
-            }
-        }
+    for start in ["https://www.", "https://", "http://www.", "http://"] {
+        urls += &format!("<{start}{host}/> <{start}{host}> ");
     }
-    let several = [("industry", "P452"), ("ceo", "P169")];
-    let one = [("hq", "P159"), ("country", "P17"), ("form", "P1454")];
-    let labels = |list: &[(&str, &str)]| {
-        let part = |(name, id): &(&str, &str)| {
-            format!(
-                "OPTIONAL {{ ?c wdt:{id}/rdfs:label ?{name}. FILTER(LANG(?{name}) = \"en\") }} "
-            )
-        };
-        list.iter().map(part).collect::<String>()
-    };
     format!(
-        "SELECT ?c (SAMPLE(?n) AS ?name) (GROUP_CONCAT(DISTINCT ?industry; separator=\", \") AS ?industries) \
-(GROUP_CONCAT(DISTINCT ?ceo; separator=\"|\") AS ?ceos) (SAMPLE(?hq) AS ?city) (SAMPLE(?country) AS ?land) (SAMPLE(?form) AS ?legal) \
-(MAX(?e) AS ?employees) (MIN(?f) AS ?founded) (SAMPLE(?l) AS ?lei) WHERE {{ VALUES ?u {{ {urls}}} ?c wdt:P856 ?u. \
-?c rdfs:label ?n. FILTER(LANG(?n) IN (\"en\", \"mul\")) {}{}\
-OPTIONAL {{ ?c wdt:P1128 ?e }} OPTIONAL {{ ?c wdt:P571 ?f }} OPTIONAL {{ ?c wdt:P1278 ?l }} \
-FILTER(BOUND(?e) || BOUND(?l) || BOUND(?hq)) }} GROUP BY ?c ORDER BY DESC(?employees) LIMIT 3",
-        labels(&several),
-        labels(&one),
+        r#"PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?c ?p ?v ?en ?mul WHERE {{ VALUES ?u {{ {urls}}} ?c wdt:P856 ?u.
+VALUES ?p {{ rdfs:label wdt:P159 wdt:P17 wdt:P1454 wdt:P452 wdt:P169 wdt:P1128 wdt:P571 wdt:P1278 }} ?c ?p ?v.
+OPTIONAL {{ ?v @en@rdfs:label ?en }} OPTIONAL {{ ?v @mul@rdfs:label ?mul }}
+FILTER(!isLiteral(?v) || LANG(?v) IN ("", "en", "mul")) }} LIMIT 300"#
     )
 }
 
-fn parse(found: &Value, site: &Url) -> Vec<Record> {
-    let rows = found["results"]["bindings"]
+/// Rows are single statements. Of several entries for one website, such as a product or
+/// a department store, the one that says most is the company.
+fn parse(found: &Value, site: &Url) -> Option<Record> {
+    let mut entries: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for row in found["results"]["bindings"]
         .as_array()
         .into_iter()
-        .flatten();
-    rows.map(|row| {
+        .flatten()
+    {
         let at = |name: &str| str_at(&row[name], "/value");
-        let ceos: Vec<_> = at("ceos").split('|').filter(|c| !c.is_empty()).collect();
-        company(
-            at("name"),
-            &at("c").replace(
-                "http://www.wikidata.org/entity/",
-                "https://www.wikidata.org/wiki/",
+        let value = ["en", "mul", "v"]
+            .into_iter()
+            .map(at)
+            .find(|v| !v.is_empty())?;
+        let property = at("p").rsplit(['/', '#']).next()?;
+        let values = entries
+            .entry(at("c"))
+            .or_default()
+            .entry(property)
+            .or_default();
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    let (entry, facts) = entries.into_iter().max_by_key(|(_, facts)| facts.len())?;
+    let all = |property: &str| facts.get(property).cloned().unwrap_or_default();
+    let one = |property: &str| all(property).first().copied();
+    // A name and a founding date have many things; these only organisations.
+    ["P159", "P1128", "P1278", "P1454"]
+        .iter()
+        .find(|p| facts.contains_key(*p))?;
+    Some(company(
+        one("label")?,
+        &entry.replace(
+            "http://www.wikidata.org/entity/",
+            "https://www.wikidata.org/wiki/",
+        ),
+        &[
+            ("website", site.origin().ascii_serialization().into()),
+            ("legal_form", one("P1454").into()),
+            ("city", one("P159").into()),
+            ("country", one("P17").into()),
+            ("industry", all("P452").join(", ").into()),
+            ("managers", all("P169").into()),
+            (
+                "employees",
+                one("P1128").map(|n| n.trim_end_matches(".0")).into(),
             ),
-            &[
-                ("website", site.origin().ascii_serialization().into()),
-                ("legal_form", at("legal").into()),
-                ("city", at("city").into()),
-                ("country", at("land").into()),
-                ("industry", at("industries").into()),
-                ("managers", ceos.into()),
-                ("employees", at("employees").into()),
-                ("founded", at("founded").get(..10).into()),
-                ("lei", at("lei").into()),
-            ],
-        )
-    })
-    .collect()
+            ("founded", one("P571").and_then(|d| d.get(..10)).into()),
+            ("lei", one("P1278").into()),
+        ],
+    ))
 }
 
 #[async_trait]
@@ -85,9 +94,10 @@ impl Source for Wikidata {
         let Ask::Site(site) = ask(req) else {
             return Ok(Vec::new());
         };
-        let mut url = link("https://query.wikidata.org/sparql?format=json")?;
+        let mut url = link("https://qlever.dev/api/wikidata")?;
         url.query_pairs_mut().append_pair("query", &query(&site));
-        Ok(parse(&json(http, api(url)).await?, &site))
+        let found = json(http, sparql(url)).await?;
+        Ok(parse(&found, &site).into_iter().collect())
     }
 }
 
@@ -96,17 +106,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asks_for_every_spelling_and_reads_the_answer() {
+    fn asks_for_every_spelling_and_takes_the_company() {
         let site = Url::parse("https://www.muster.example/").unwrap();
         assert!(query(&site).contains("<http://muster.example>"));
-        let got = parse(
-            &serde_json::json!({"results": {"bindings": [{"c": {"value": "http://www.wikidata.org/entity/Q1"},
-            "name": {"value": "Muster"}, "ceos": {"value": "Erika Muster|Max Beispiel"}, "employees": {"value": "130"},
-            "founded": {"value": "1976-04-01T00:00:00Z"}}]}}),
-            &site,
+        let row = |c: &str, p: &str, v: &str, en: &str| serde_json::json!({"c": {"value": format!("http://www.wikidata.org/entity/{c}")}, "p": {"value": p}, "v": {"value": v}, "en": {"value": en}});
+        let wdt = |p: &str| format!("http://www.wikidata.org/prop/direct/{p}");
+        let rows = [
+            row(
+                "Q2",
+                "http://www.w3.org/2000/01/rdf-schema#label",
+                "Muster Player",
+                "",
+            ),
+            row(
+                "Q1",
+                "http://www.w3.org/2000/01/rdf-schema#label",
+                "Muster Inc.",
+                "",
+            ),
+            row("Q1", &wdt("P1128"), "130.0", ""),
+            row(
+                "Q1",
+                &wdt("P159"),
+                "http://www.wikidata.org/entity/Q9",
+                "Musterstadt",
+            ),
+        ];
+        let got = parse(&serde_json::json!({"results": {"bindings": rows}}), &site).unwrap();
+        assert_eq!(
+            (&*got.title, &*got.url),
+            ("Muster Inc.", "https://www.wikidata.org/wiki/Q1")
         );
-        assert_eq!(got[0].url, "https://www.wikidata.org/wiki/Q1");
-        assert_eq!(got[0].fields["managers"].as_array().unwrap().len(), 2);
-        assert_eq!(got[0].fields["founded"], "1976-04-01");
+        assert_eq!(got.fields["employees"], "130");
+        assert_eq!(got.fields["city"], "Musterstadt");
     }
 }

@@ -108,7 +108,11 @@ impl Source for Handelsregister {
         }
         self.admit(Instant::now())?;
         let url = super::link(SEARCH)?;
-        let start = send(http, FetchRequest::new(url.clone())).await?;
+        let mut start = FetchRequest::new(url.clone());
+        // Its results are in the language of the visitor.
+        start.headers.push("accept-language", "de");
+        let mut search = start.clone();
+        let start = send(http, start).await?;
         let cookies: Vec<_> = start
             .headers
             .get_all("set-cookie")
@@ -122,7 +126,6 @@ impl Source for Handelsregister {
         let state = decoded(
             &state.ok_or_else(|| SondeError::internal("the register changed its form"))?[1],
         );
-        let mut search = FetchRequest::new(url);
         search.headers.push("cookie", cookies);
         let fields = [
             ("form", "form"),

@@ -80,6 +80,9 @@ fn one_firm_under_two_addresses_is_one_hit() {
         firm("b/2", "Ohne Ort", ""),
     ];
     let c = vec![firm("c/1", "Muster & Co. GmbH", "10115")];
+    let one = |name: &str| super::firm(&firm("", name, "68159"));
+    assert_eq!(one("Dr. Erika Muster"), one("Muster Erika Steuerberaterin"));
+    assert_ne!(one("Muster Steuerberater"), one("Muster Rechtsanwälte"));
     let got = merged(vec![("a", a), ("b", b), ("c", c)]);
     let urls: Vec<_> = got.iter().map(|h| h.url.as_str()).collect();
     assert_eq!(urls, ["a/1", "c/1", "a/2", "b/2"]);

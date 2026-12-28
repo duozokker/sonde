@@ -42,9 +42,9 @@ fn parse(found: &Value) -> Vec<Record> {
         .collect()
 }
 
-/// The identifier of the company with this register number, if the name agrees: every
+/// The record of the company with this register number, if the name agrees: every
 /// court counts its own numbers.
-pub(super) async fn by_register(http: &dyn Fetcher, name: &str, register: &str) -> Option<String> {
+pub(super) async fn by_register(http: &dyn Fetcher, name: &str, register: &str) -> Option<Record> {
     let start = ["HRB", "HRA", "GnR", "PR", "VR", "FN"]
         .iter()
         .find_map(|k| register.find(k))?;
@@ -53,10 +53,9 @@ pub(super) async fn by_register(http: &dyn Fetcher, name: &str, register: &str) 
     url.query_pairs_mut()
         .append_pair("filter[entity.registeredAs]", number);
     let found = parse(&json(http, api(url)).await.ok()?);
-    let same = found
+    found
         .into_iter()
-        .find(|r| words(&r.title).first() == words(name).first())?;
-    Some(same.fields.get("lei")?.as_str()?.to_owned())
+        .find(|r| words(&r.title).first() == words(name).first())
 }
 
 #[async_trait]

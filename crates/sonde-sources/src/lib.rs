@@ -158,21 +158,42 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     hits
 }
 
-/// Name and postal code of a company or place, the same however a directory spells it.
-/// `None` when either is missing.
+/// Name and postal code of a company or place, the same however a directory spells it:
+/// "Albrecht Lutz Steuerberater" is "Dr. Lutz Albrecht". `None` when either is missing.
 fn firm(record: &Record) -> Option<String> {
-    let about = record.topic;
+    const TITLES: [&str; 9] = [
+        "dr",
+        "prof",
+        "dipl",
+        "kfm",
+        "volksw",
+        "betriebsw",
+        "mag",
+        "und",
+        "u",
+    ];
+    const TRADES: [&str; 6] = [
+        "steuerb",
+        "steuerk",
+        "wirtschaftspr",
+        "rechtsanw",
+        "zahnarzt",
+        "zahnaerzt",
+    ];
+    let topic = record.topic;
     let code = record.fields.get("postal_code")?.as_str()?;
-    let name: String = record
-        .title
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    let fits = matches!(about, SearchTopic::Company | SearchTopic::Place)
+    let mut name = company::words(&record.title);
+    name.retain(|w| !TITLES.contains(&&**w));
+    let plain = |w: &&String| !TRADES.iter().any(|t| w.starts_with(t));
+    // "Muster Steuerberater" alone could be any Muster.
+    if name.iter().filter(plain).count() > 1 {
+        name.retain(|w| plain(&w));
+    }
+    name.sort();
+    let fits = matches!(topic, SearchTopic::Company | SearchTopic::Place)
         && !name.is_empty()
         && !code.is_empty();
-    fits.then(|| format!("{about:?} {name} {code}"))
+    fits.then(|| format!("{topic:?} {} {code}", name.join(" ")))
 }
 
 #[async_trait]

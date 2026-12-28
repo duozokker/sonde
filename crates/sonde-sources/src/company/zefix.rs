@@ -1,7 +1,7 @@
 //! Every company in the Swiss commercial register, from the federal open data service
 //! LINDAS. Its purpose clause makes trades searchable.
 
-use super::{Ask, Value, api, ask, company, form, json, link, place, str_at, words};
+use super::{Ask, Value, ask, company, form, json, link, names, place, sparql, str_at, words};
 use sonde_proto::{Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait};
 
 pub(super) struct Zefix;
@@ -27,6 +27,7 @@ fn query(what: &str, town: Option<&str>, limit: usize) -> String {
             .collect();
         format!(r#"FILTER(?town = "{t}")"#)
     });
+    let named = has("?name");
     let wanted = if town.is_empty() {
         has("?name")
     } else {
@@ -41,7 +42,7 @@ OPTIONAL {{ ?a s:streetAddress ?street }} OPTIONAL {{ ?a s:postalCode ?code }} O
 OPTIONAL {{ ?c s:identifier ?i. ?i s:name "CompanyUID"; s:value ?uid }}
 FILTER({wanted}) }}
 OPTIONAL {{ ?c s:additionalType/s:name ?f FILTER(LANG(?f) = "de") }}
-}} GROUP BY ?c ?name ?purpose ?street ?code ?town ?uid ORDER BY STRLEN(?name) LIMIT {limit}"#
+}} GROUP BY ?c ?name ?purpose ?street ?code ?town ?uid ORDER BY DESC({named}) STRLEN(?name) LIMIT {limit}"#
     )
 }
 
@@ -101,14 +102,16 @@ impl Source for Zefix {
             None => &what,
         };
         let query = query(what, town, req.max_results.min(1000));
-        let mut req = form(
-            api(link("https://lindas.admin.ch/query")?),
+        let req = form(
+            sparql(link("https://lindas.admin.ch/query")?),
             [("query", &*query)],
         );
-        req.headers.0.retain(|(k, _)| k != "accept");
-        req.headers
-            .push("accept", "application/sparql-results+json");
-        Ok(parse(&json(http, req).await?))
+        let mut found = parse(&json(http, req).await?);
+        if place.is_none() {
+            // "Kappler" is no answer to "Apple".
+            found.retain(|r| names(what, &r.title));
+        }
+        Ok(found)
     }
 }
 

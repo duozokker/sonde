@@ -28,7 +28,7 @@ patterns! {
     HEADING = r"(?i)^(?:impressum|imprint|legal notice|anbieter|angaben gem|information(?:en)? (?:gem|nach)|(?:diensteanbieter|herausgeber|medieninhaber|verantwortlich|betreiber)\b)";
     TOWN = r"(?:^|[\s,|·•–-])((?:[A-Z]{1,2}[- ]{1,3})?)(\d{4,5}) ([\p{Lu}][\p{L}.\-/() ]{1,40})";
     STREET = r"^(?:[\p{L}\d][\p{L}\d.,'’\-/& ]*\s\d+\s?[a-zA-Z]?(?:\s?[-–/+]\s?\d+\s?[a-zA-Z]?)?|[A-Z] ?\d{1,2}[, ]+\d{1,2}(?:\s?[-–]\s?\d+)?)$";
-    REGISTER = r"\b(HR ?[AB]|GnR|PR|VR|GsR)(?:[-\s.:]|Nr\.?|Nummer|\((?:beim )?(?:Amtsgericht|AG) [^)\n]{2,30}\)){0,6}\s*(\d{1,6}(?: [A-Z]\b)?)";
+    REGISTER = r"\b(HR ?[AB]|GnR|GenReg|PR|VR|GsR)(?:[-\s.:]|Nr\.?|Nummer|\((?:beim )?(?:Amtsgericht|AG) [^)\n]{2,30}\)){0,6}\s*(\d{1,3} \d{3}\b|\d{1,6}(?: [A-Z]\b)?)";
     AUSTRIAN = r"\b(?:FN|Firmenbuch(?:nummer|-?Nr\.?)?)[\s:]*(?:FN\s*)?(\d{2,6} ?[a-z])\b";
     COURT = r"(?:Amtsgerichts?|Registergericht:?|\bAG|(?:Handels|Landes)gericht)[ :]+(?:Amtsgericht )?([\p{Lu}][\p{L}.\-]+(?: (?:am|an der|im|a\.|i\.|\(?[\p{Lu}])[\p{L}.)]*)*)";
     VAT = r"\b(DE ?\d(?:[ .]?\d){8}|ATU ?\d(?: ?\d){7}|CHE[- ]?\d{3}[. ]?\d{3}[. ]?\d{3})\b";
@@ -37,7 +37,7 @@ patterns! {
     AT = r"(?i)\s*[\[({<]\s*(?:at|ät|@)\s*[\])}>]\s*";
     DOT = r"(?i)\s*[\[({<]\s*(?:dot|punkt)\s*[\])}>]\s*";
     HIDDEN_MAIL = r#"data-cfemail="([0-9a-f]+)"[^>]*>[^<]*"#;
-    BOSS = r"(?i)(gesch[äa]e?ftsf[üu]e?hr\p{L}*|vorst[äa]nd\p{L}*|vertreten durch\p{L}*|vertretungsberechtigt\p{L}*|inhaber(?:in)?|managing directors?|board of directors|partner(?:in|innen)?:)\s*(?:gesellschafter\p{L}*|(?:die |den )?gesch[äa]e?ftsf[üu]e?hrer\p{L}*|(?:die |den )?vorstand)?";
+    BOSS = r"(?i)(gesch[äa]e?ftsf[üu]e?hr\p{L}*|vorst[äa]nd\p{L}*|vertreten durch\p{L}*|vertretungsberechtigt\p{L}*|inhaber(?:in)?|managing directors?|board of directors|management board|ceo\b|pers[öo]e?nlich haftende\p{L}* gesellschafter\p{L}*|partner(?:in|innen)?:)\s*(?:gesellschafter\p{L}*|(?:die |den )?gesch[äa]e?ftsf[üu]e?hrer\p{L}*|(?:die |den )?vorstand)?";
     NOT_BOSS = r"(?i)aufsichtsrat|supervisory|verantwortlich|redaktion|kammer|haftung";
     PERSON = r"^(?:[\p{Lu}][\p{L}'’.\-]*|von|van|der|de|zu|den|di|da|al)(?: (?:[\p{Lu}][\p{L}'’.\-]*|von|van|der|de|zu|den|di|da|al)){1,4}$";
     TITLE = r"(?i)^(?:(?:frau|herrn?|mr\.?|ms\.?|mrs\.?|dres|dr\.?(?:[- ]?ing\.?)?|prof\.?|h\.? ?c\.?|mult\.?|dipl\.?[- ]?\p{L}+\.?(?: ?\([^)]*\))?|mag\.?(?: ?\([^)]*\))?|rer\.?|nat\.?|pol\.?|jur\.?|med\.?|dent\.?|oec\.?|m\.?a\.?|mba|ll\.? ?m\.?|ing\.?|stb\.?|wp\.?|ra(?:in)?\.?|(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?)[\s/,]+)+";
@@ -110,10 +110,21 @@ fn register(text: &str) -> Option<String> {
             .captures_iter(&text[start..end])
             .filter_map(|c| c.get(1));
         near.min_by_key(|m| (start + m.start()).abs_diff(at))
-            .map(|m| m.as_str().trim().to_owned())
+            // "Stuttgart HRA 1" and "Ansbach - HRB 1"
+            .and_then(|m| m.as_str().split(" HR").next())
+            .map(|court| court.trim().to_owned())
     };
     if let Some(c) = REGISTER.captures(text) {
-        let number = format!("{} {}", c[1].replace(' ', ""), &c[2]);
+        let number = format!(
+            "{} {}",
+            c[1].replace(' ', "").replace("GenReg", "GnR"),
+            // "61 755", but "6089 B" keeps its letter.
+            if c[2].ends_with(|l: char| l.is_ascii_digit()) {
+                c[2].replace(' ', "")
+            } else {
+                c[2].to_owned()
+            }
+        );
         return Some(match court(c.get(0)?.start()) {
             Some(court) => format!("Amtsgericht {court} {number}"),
             None => number,
@@ -125,8 +136,15 @@ fn register(text: &str) -> Option<String> {
 }
 
 fn person(raw: &str) -> Option<String> {
+    let raw = raw.trim();
     let raw = raw
-        .split(['(', '†', '|'])
+        .strip_suffix(" und")
+        .or(raw.strip_suffix(" and"))
+        .unwrap_or(raw);
+    // The dagger marks the dead.
+    let raw = Some(raw).filter(|r| !r.contains('†'))?;
+    let raw = raw
+        .split(['(', '|'])
         .next()?
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
     let name = TITLE.replace(raw, "");
@@ -135,6 +153,9 @@ fn person(raw: &str) -> Option<String> {
     let fits = PERSON.is_match(name)
         && legal_form(name).is_none()
         && !NO_NAME.iter().any(|w| lower.contains(w))
+        // Degrees: "MBA LL.M."
+        && name.split(' ').all(|w| w.contains(char::is_lowercase) || w.ends_with('.') && w.chars().count() == 2)
+        && !name.split(' ').any(|w| ["MSc", "BSc"].contains(&w))
         && !BOSS.is_match(name);
     fits.then(|| name.to_owned())
 }
@@ -191,7 +212,19 @@ fn address(lines: &[&str], at: usize) -> Option<Address> {
     let whole = c.get(0)?;
     let before = lines[at][..whole.start()].trim_end_matches(|c: char| !c.is_alphanumeric());
     let city = c[3].split(" - ").next()?.split([',', '/', '(']).next()?;
-    let city = city.split(" Tel").next()?.trim().to_owned();
+    let end = [
+        " Tel",
+        " Deutschland",
+        " Germany",
+        " Österreich",
+        " Austria",
+        " Schweiz",
+        " Switzerland",
+    ];
+    let city = end
+        .iter()
+        .fold(city, |city, end| city.split(end).next().unwrap_or(city));
+    let city = city.trim().to_owned();
     let parts: Vec<_> = before
         .split([',', '|', '·', '•'])
         .map(str::trim)
@@ -251,11 +284,28 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
         .or_else(|| Some(&*found.before).filter(|b| !b.is_empty()))
         .or_else(|| above.iter().rev().copied().find(fits))
         .map(tidy)?;
+    let start = lines[..found.line]
+        .iter()
+        .rposition(|l| l.contains(&name))
+        .unwrap_or(found.line);
 
-    let after = lines[found.line..].join("\n");
+    let after = lines[start..].join("\n");
     let mail = DOT
         .replace_all(&AT.replace_all(&after, "@"), ".")
         .into_owned();
+    // Its own address before one of an authority or an agency.
+    let own = page.domain().unwrap_or_default().trim_start_matches("www.");
+    let own = own.split('.').next().unwrap_or_default();
+    let email = EMAIL
+        .find_iter(&mail)
+        .find(|m| {
+            m.as_str()
+                .split('@')
+                .next_back()
+                .is_some_and(|d| d.contains(own))
+        })
+        .or_else(|| EMAIL.find(&mail).filter(|m| m.start() < 600))
+        .map(|m| m.as_str().to_lowercase());
     let vat_id = vat(&text);
     let country = match (found.country, vat_id.as_deref().and_then(|v| v.get(..2))) {
         ("", Some("AT")) => "AT",
@@ -266,6 +316,10 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
             _ => "",
         },
         (country, _) => country,
+    };
+    let register = match &vat_id {
+        Some(uid) if country == "CH" => Some(uid.clone()),
+        _ => register(&after).or_else(|| register(&text)),
     };
     let origin = page.origin().ascii_serialization();
     let mut record = company(
@@ -282,16 +336,10 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
                 "phone",
                 PHONE.captures(&after).map(|c| c[1].to_owned()).into(),
             ),
-            (
-                "email",
-                EMAIL.find(&mail).map(|m| m.as_str().to_lowercase()).into(),
-            ),
-            (
-                "register",
-                register(&after).or_else(|| register(&text)).into(),
-            ),
+            ("email", email.into()),
+            ("register", register.into()),
             ("vat_id", vat_id.into()),
-            ("managers", managers(&lines[found.line..]).into()),
+            ("managers", managers(&lines[start..]).into()),
         ],
     );
     record.text = lines[found.line.saturating_sub(2)..].join("\n\n");
@@ -372,8 +420,14 @@ async fn verify(http: &dyn Fetcher, record: &mut Record) {
     if vies == Ok(Some(true)) {
         by.push("vies".into());
     }
-    if let Ok(Some(lei)) = known {
-        record.fields.insert("lei".into(), lei.into());
+    if let Ok(Some(known)) = known {
+        // The registered name, which a page may abbreviate.
+        record.title = known.title;
+        for name in ["lei", "legal_form"] {
+            if let Some(value) = known.fields.get(name) {
+                record.fields.insert(name.into(), value.clone());
+            }
+        }
         by.push("gleif".into());
     }
     if !by.is_empty() {

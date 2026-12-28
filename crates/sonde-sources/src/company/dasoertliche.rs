@@ -1,8 +1,10 @@
 //! Das Örtliche, the German phone directory: any trade or name in any town, from the
 //! JSON-LD of its result pages. 25 per page.
 
-use super::{Ask, Value, ask, company, or_empty, place, re, str_at, text, trade};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use super::{
+    Ask, Value, ask, company, gather, openstreetmap, or_empty, place, re, str_at, text, trade,
+};
+use futures_util::{StreamExt, TryStreamExt, future::ready, stream};
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
     Url, async_trait,
@@ -90,8 +92,8 @@ impl Source for DasOertliche {
             return Ok(Vec::new());
         };
         let what = trade::trade(&what).map_or(&*what, |t| t.german);
-        let load = |n: usize| {
-            let url = address(what, &place.name, n);
+        let load = |town: String, n: usize| {
+            let url = address(what, &town, n);
             async move {
                 or_empty(
                     text(http, FetchRequest::new(url?))
@@ -100,19 +102,33 @@ impl Source for DasOertliche {
                 )
             }
         };
-        let mut found = load(1).await?;
-        if found.len() == PER_PAGE {
-            let last = req.max_results.div_ceil(PER_PAGE).min(40);
-            let mut pages = stream::iter(2..=last).map(load).buffered(4);
-            while let Some(page) = pages.try_next().await? {
-                let done = page.is_empty();
-                found.extend(page);
-                if done {
-                    break;
-                }
-            }
+        let first = load(place.name.clone(), 1).await?;
+        if first.is_empty() {
+            // No town but a district or a state: the first page of each postal code.
+            let region = openstreetmap::region(http, &place).await?;
+            let pages = stream::iter(region.postcodes.clone()).map(|code| load(code, 1));
+            let pages = pages.buffered(4).map_ok(|mut found| {
+                found.retain(|r| {
+                    region.has(
+                        r.fields
+                            .get("city")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                });
+                found
+            });
+            return gather(pages, first, req.max_results).await;
         }
-        Ok(found)
+        if first.len() < PER_PAGE {
+            return Ok(first);
+        }
+        let last = req.max_results.div_ceil(PER_PAGE).min(40);
+        let pages = stream::iter(2..=last)
+            .map(|n| load(place.name.clone(), n))
+            .buffered(4);
+        let more = |page: &SondeResult<Vec<Record>>| ready(!page.as_ref().is_ok_and(Vec::is_empty));
+        gather(pages.take_while(more), first, req.max_results).await
     }
 }
 

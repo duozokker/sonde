@@ -1,7 +1,8 @@
-//! The business directory of the Austrian Economic Chambers. Membership is mandatory, so
-//! every trade is listed, with email and website. The first 50 of a town.
+//! The business directory of the Austrian Economic Chambers, with email and website.
+//! Membership is mandatory for trades and crafts; professions have chambers of their own.
+//! The first 50 of a town.
 
-use super::{Ask, ask, company, decoded, or_empty, place, re, text, trade};
+use super::{Ask, ask, company, decoded, place, re, text, trade};
 use regex::Regex;
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
@@ -82,7 +83,7 @@ impl Source for Wko {
         url.path_segments_mut()
             .map_err(|()| SondeError::internal("no path"))?
             .extend([&*what.to_lowercase(), &*place.name.to_lowercase(), ""]);
-        Ok(parse(&or_empty(text(http, FetchRequest::new(url)).await)?))
+        Ok(parse(&text(http, FetchRequest::new(url)).await?))
     }
 }
 

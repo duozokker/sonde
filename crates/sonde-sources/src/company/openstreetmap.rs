@@ -1,9 +1,10 @@
 //! OpenStreetMap through Overpass: businesses of a trade in any town or region of the
 //! world, often with website and email.
 
-use super::{Ask, Value, api, ask, company, form, json, link, place, place::Place, str_at, trade};
+use super::{
+    Ask, Value, api, ask, company, form, json, link, place, place::Place, str_at, trade, words,
+};
 use sonde_proto::{Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait};
-
 pub(super) struct OpenStreetMap;
 
 async fn overpass(http: &dyn Fetcher, query: &str) -> SondeResult<Value> {
@@ -11,13 +12,29 @@ async fn overpass(http: &dyn Fetcher, query: &str) -> SondeResult<Value> {
     json(http, form(api(url), [("data", query)])).await
 }
 
-/// Those that lie in the place or cross its border.
-pub(super) async fn postcodes(http: &dyn Fetcher, place: &Place) -> SondeResult<Vec<String>> {
+/// A district or state: its postal codes, some of which cross the border, and its towns.
+#[derive(Default)]
+pub(super) struct Region {
+    pub postcodes: Vec<String>,
+    towns: Vec<String>,
+}
+
+impl Region {
+    /// "Neustadt an der Weinstraße" and "Neustadt" are the same town here.
+    pub fn has(&self, town: &str) -> bool {
+        let town = words(town).join(" ") + " ";
+        self.towns
+            .iter()
+            .any(|t| town.starts_with(t) || t.starts_with(&town))
+    }
+}
+
+pub(super) async fn region(http: &dyn Fetcher, place: &Place) -> SondeResult<Region> {
     let Some(area) = place.area else {
-        return Ok(Vec::new());
+        return Ok(Region::default());
     };
     let query = format!(
-        "[out:json][timeout:15];area({area})->.a;rel[boundary=postal_code](area.a);out tags;"
+        "[out:json][timeout:15];area({area})->.a;(rel[boundary=postal_code](area.a);node[place~\"^(city|town|village|suburb)$\"](area.a););out tags;"
     );
     let found = overpass(http, &query).await?;
     let mut codes: Vec<_> = found["elements"]
@@ -29,7 +46,13 @@ pub(super) async fn postcodes(http: &dyn Fetcher, place: &Place) -> SondeResult<
         .collect();
     codes.sort();
     codes.dedup();
-    Ok(codes)
+    let towns = found["elements"].as_array().into_iter().flatten();
+    let towns = towns.filter(|e| str_at(e, "/type") == "node");
+    let towns = towns.map(|e| words(str_at(e, "/tags/name")).join(" ") + " ");
+    Ok(Region {
+        postcodes: codes,
+        towns: towns.collect(),
+    })
 }
 
 fn parse(found: &Value, trade: &str) -> Vec<Record> {
@@ -100,7 +123,12 @@ impl Source for OpenStreetMap {
         );
         Ok(parse(
             &overpass(http, &query).await?,
-            trade.osm.split('=').next_back().unwrap_or_default(),
+            &trade
+                .osm
+                .split('=')
+                .next_back()
+                .unwrap_or_default()
+                .replace('_', " "),
         ))
     }
 }

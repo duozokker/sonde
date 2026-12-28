@@ -6,6 +6,7 @@ mod edgar;
 mod gleif;
 mod handelsregister;
 mod imprint;
+mod ksw;
 mod openstreetmap;
 mod place;
 mod sirene;
@@ -15,18 +16,21 @@ mod wikidata;
 mod wko;
 mod zefix;
 
+use futures_util::{Stream, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use sonde_proto::{
     BrowserProfile, ChallengeVerdict, FetchRequest, FetchResponse, Fetcher, HttpMethod, Record,
     SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url,
 };
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
+use tokio::time::{Instant, timeout_at};
 
 pub(crate) fn sources() -> Vec<Box<dyn Source>> {
     vec![
         Box::new(imprint::Imprint),
         Box::new(tax_advisers::TaxAdvisers),
+        Box::new(ksw::Ksw),
         Box::new(wko::Wko),
         Box::new(zefix::Zefix),
         Box::new(sirene::Sirene),
@@ -93,10 +97,18 @@ fn link(url: &str) -> SondeResult<Url> {
 
 /// A JSON API, which gets an honest client name.
 fn api(url: Url) -> FetchRequest {
+    accepting(url, "application/json")
+}
+
+fn sparql(url: Url) -> FetchRequest {
+    accepting(url, "application/sparql-results+json")
+}
+
+fn accepting(url: Url, kind: &str) -> FetchRequest {
     let mut req = FetchRequest::new(url);
     req.profile = BrowserProfile::Raw;
     req.headers.push("user-agent", "sonde (self-hosted search)");
-    req.headers.push("accept", "application/json");
+    req.headers.push("accept", kind);
     req
 }
 
@@ -139,6 +151,29 @@ async fn text(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<String> {
 async fn json(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<Value> {
     let got = send(http, req).await?;
     serde_json::from_slice(&got.body).map_err(|_| SondeError::internal("the answer is not JSON"))
+}
+
+/// Collects pages until there are enough or time runs out: a long list cut short is worth
+/// more than none.
+async fn gather(
+    pages: impl Stream<Item = SondeResult<Vec<Record>>>,
+    mut found: Vec<Record>,
+    enough: usize,
+) -> SondeResult<Vec<Record>> {
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut pages = std::pin::pin!(pages);
+    while found.len() < enough {
+        match timeout_at(end, pages.next()).await {
+            Ok(Some(Ok(page))) => found.extend(page),
+            Ok(Some(Err(e))) if found.is_empty() => return Err(e),
+            Ok(None) => break,
+            _ => {
+                tracing::warn!(found = found.len(), "a list of companies is incomplete");
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// "Not found" is an answer: this source knows nothing.
@@ -247,7 +282,7 @@ fn decoded(text: &str) -> String {
 }
 
 /// Lowercase words without punctuation, umlauts spelled out.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let text = text.to_lowercase();
     let text = text
         .replace('ä', "ae")
