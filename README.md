@@ -44,6 +44,18 @@ cp docker/.env.example docker/.env            # set SONDE_API_TOKEN and COMPOSE_
 docker compose -f docker/docker-compose.yml up -d --build --wait
 ```
 
+## Measured
+
+One run on a GitHub runner with 4 cores and 16 GB, from
+[bench/results.json](bench/results.json). [bench/README.md](bench/README.md) says how.
+
+| | |
+|---|---|
+| 40 KB article to Markdown, median | 4.06 ms |
+| Browser sessions open at once, each with its own Chromium | 75 |
+| Memory of an idle server, without browsers | 20 MB |
+| Size of the binary | 43.6 MB |
+
 ## Interfaces
 
 | For | Use |

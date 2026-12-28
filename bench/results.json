@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "status": "measured",
+  "sonde_version": "0.1.0",
+  "os": "linux",
+  "arch": "x86_64",
+  "build": "release",
+  "measured_at": "2026-12-28T06:13:19.511636076+00:00",
+  "commit": "602e59daf29e75c9890ee1ef849986337fe884e4",
+  "command": "SONDE_MAX_SESSIONS=75 sonde bench",
+  "machine": {
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "cores": 4,
+    "memory_gb": 17.0,
+    "os": "Ubuntu 24.04.5 LTS",
+    "chromium": "Chromium 158.0.8127.0"
+  },
+  "measurements": {
+    "binary_mb": {
+      "value": 43.6,
+      "unit": "MB",
+      "samples": 1
+    },
+    "extract_ms_p50": {
+      "value": 4.31,
+      "unit": "ms",
+      "samples": 200
+    },
+    "html_to_md_p50": {
+      "value": 4.06,
+      "unit": "ms",
+      "samples": 200
+    },
+    "idle_ram_mb": {
+      "value": 20.3,
+      "unit": "MB",
+      "samples": 1
+    },
+    "search_cache_ms_p50": {
+      "value": 0.0363,
+      "unit": "ms",
+      "samples": 20
+    },
+    "sessions": {
+      "value": 75,
+      "unit": "count",
+      "samples": 75
+    }
+  }
+}
