@@ -1,41 +1,84 @@
-//! YouTube videos with their transcript, channels, and video search.
+//! YouTube videos with transcript and comments, channels, hashtags, playlists and video search.
 //!
-//! Everything but the captions comes from the data embedded in the page, which YouTube
-//! also sends to datacenter addresses. The list of captions it does not, so that one
-//! request takes the fallback proxy. Asking for it as the Android app is what
-//! youtube-transcript-api does; see THIRD_PARTY.md.
+//! All of it comes from the JSON that YouTube's own page asks for, and from the feeds of a
+//! channel. The player refuses datacenter addresses, so captions, and the exact time of videos
+//! too old for the feed, take the fallback proxy. How to ask is from youtube-transcript-api,
+//! youtube.js and yt-dlp; see THIRD_PARTY.md.
 
-use crate::embedded::{date, find, first, headline, host, json_after, number, page, path, send};
-use crate::web::{self, fields, plain, text as str_at, with_query as link};
+use crate::embedded::{date, find, first, headline, host, number, page, path, send, upstream};
+use crate::html;
+use crate::web::{self, between, fields, plain, text as str_at, with_query as link};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use sonde_proto::{
-    BrowserProfile, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic,
-    Sensitive, SondeError, SondeResult, Source, Url, async_trait,
+    BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest,
+    SearchTopic, Sensitive, SondeError, SondeResult, Source, TimeRange, Url, Utc, async_trait,
 };
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout_at};
+
+const SITE: &str = "https://www.youtube.com";
+/// Requests at once for the details of the videos in a list.
+const AT_ONCE: usize = 8;
+/// How long a list may ask the player for exact times.
+const PLAYERS: Duration = Duration::from_secs(6);
+
+/// The parts of an answer we read. The whole is a hundred times larger.
+const WATCH: &str = "contents.twoColumnWatchNextResults.results.results.contents(\
+    videoPrimaryInfoRenderer(title,viewCount,dateText,videoActions.menuRenderer.topLevelButtons.\
+    segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.\
+    toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.\
+    accessibilityText),videoSecondaryInfoRenderer(owner.videoOwnerRenderer(title,\
+    navigationEndpoint.browseEndpoint,subscriberCountText),attributedDescription.content)),\
+    engagementPanels.engagementPanelSectionListRenderer.content.macroMarkersListRenderer.contents.\
+    macroMarkersListItemRenderer(title,timeDescription)";
+const COMMENTS: &str = "onResponseReceivedEndpoints(reloadContinuationItemsCommand.\
+    continuationItems(commentsHeaderRenderer.countText,continuationItemRenderer.\
+    continuationEndpoint.continuationCommand.token),appendContinuationItemsAction.\
+    continuationItems.continuationItemRenderer.continuationEndpoint.continuationCommand.token),\
+    frameworkUpdates.entityBatchUpdate.mutations.payload.commentEntityPayload(properties(\
+    commentId,content.content,publishedTime),author.displayName,toolbar(likeCountNotliked,\
+    replyCount))";
+const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItemsCommand.\
+    continuationItems.commentsHeaderRenderer.countText";
+const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
+    isShortsEligible,ownerProfileUrl),videoDetails(title,author,shortDescription,lengthSeconds,\
+    isLiveContent)";
+const CAPTIONS: &str = "playabilityStatus(status,reason),\
+    captions.playerCaptionsTracklistRenderer.captionTracks(baseUrl,languageCode,kind)";
 
 pub(crate) struct YouTube;
 
 enum Target {
     Video(String),
-    Channel(String),
+    /// A channel, and which of its tabs.
+    Channel(&'static str),
+    Hashtag,
+    Playlist(String),
 }
 
 fn target(url: &Url) -> Option<Target> {
     let path = path(url);
     let video = |id: &str| Some(Target::Video(id.to_owned()));
+    let query = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v);
+    let tab = |rest: &[&str]| match rest.first() {
+        None | Some(&("videos" | "featured" | "about")) => Some(Target::Channel("videos")),
+        Some(&"shorts") => Some(Target::Channel("shorts")),
+        Some(&("streams" | "live")) => Some(Target::Channel("streams")),
+        _ => None,
+    };
     match (host(url), &path[..]) {
         ("youtu.be", [id, ..]) => video(id),
-        ("youtube.com", ["watch"]) => url
-            .query_pairs()
-            .find(|(k, _)| k == "v")
-            .and_then(|(_, id)| video(&id)),
+        ("youtube.com", ["watch"]) => query("v").and_then(|id| video(&id)),
         ("youtube.com", ["shorts" | "live" | "embed", id, ..]) => video(id),
-        ("youtube.com", [name, ..]) if name.starts_with('@') => {
-            Some(Target::Channel((*name).to_owned()))
-        }
-        ("youtube.com", [kind @ ("channel" | "c" | "user"), name, ..]) => {
-            Some(Target::Channel(format!("{kind}/{name}")))
-        }
+        ("youtube.com", ["playlist"]) => query("list").map(|id| Target::Playlist(id.into())),
+        ("youtube.com", ["hashtag", _]) => Some(Target::Hashtag),
+        ("youtube.com", ["channel" | "c" | "user", _, rest @ ..]) => tab(rest),
+        ("youtube.com", [name, rest @ ..]) if name.starts_with('@') => tab(rest),
         _ => None,
     }
 }
@@ -47,114 +90,198 @@ fn label(value: &Value) -> String {
     plain + &runs.map(|run| str_at(run, "/text")).collect::<String>()
 }
 
-fn initial(html: &str) -> SondeResult<Value> {
-    json_after(html, "ytInitialData")
-        .into_iter()
-        .next()
-        .ok_or_else(|| crate::embedded::upstream("the page carries no data"))
+fn absolute(path: &str) -> String {
+    match path {
+        "" => String::new(),
+        path => format!("{SITE}{path}"),
+    }
 }
 
-fn video(id: &str, data: &Value, description: &str) -> SondeResult<Record> {
+fn watch(id: &str) -> String {
+    format!("{SITE}/watch?v={id}")
+}
+
+/// `/@name` or `https://www.youtube.com/@name`
+fn handle(home: &str) -> Option<&str> {
+    let (_, name) = home.rsplit_once("/@")?;
+    Some(name).filter(|n| !n.is_empty())
+}
+
+/// What to ask YouTube's own interface. `parts` names the fields to answer, "" for all.
+async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> SondeResult<Value> {
+    let app = parts == CAPTIONS;
+    // The page's own player does not get captions without running its script.
+    let client = if app {
+        json!({ "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" })
+    } else {
+        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": "en", "gl": "US" })
+    };
+    body["context"] = json!({ "client": client });
+    let url = format!("{SITE}/youtubei/v1/{what}");
+    let mut req = FetchRequest::new(link(&url, &[("prettyPrint", "false")])?);
+    req.method = HttpMethod::Post;
+    req.headers.push("Content-Type", "application/json");
+    if !parts.is_empty() {
+        req.headers.push("X-Goog-FieldMask", parts);
+    }
+    if app {
+        req.profile = BrowserProfile::Raw;
+    }
+    req.body = Some(Sensitive::new(body.to_string()));
+    req.timeout_ms = 8_000;
+    req.only_asks = true;
+    if what == "player" {
+        // Answers in a quarter of a second, or its tunnel is dead.
+        req.via_fallback = true;
+        req.timeout_ms = 1_500;
+        for _ in 0..2 {
+            match send(http, req.clone()).await {
+                Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::ProxyFailed) => {}
+                answer => return Ok(serde_json::from_str(&answer?)?),
+            }
+        }
+        req.timeout_ms = 3_000;
+    }
+    Ok(serde_json::from_str(&send(http, req).await?)?)
+}
+
+/// `2017-10-05T08:11:25-07:00` in UTC.
+fn utc(time: &str) -> Option<String> {
+    let time = DateTime::parse_from_rfc3339(time).ok()?;
+    let time = time.with_timezone(&Utc);
+    Some(time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// `4:54` or `1:02:03` in seconds.
+fn seconds(clock: &str) -> Option<u64> {
+    let mut parts = clock.trim().split(':');
+    let sum = parts.try_fold(0u64, |sum, p| {
+        Some(sum.checked_mul(60)? + p.parse::<u64>().ok()?)
+    });
+    sum.filter(|_| clock.contains(':'))
+}
+
+/// What the player says about a video, laid over what a list or the page said.
+fn detail(record: &mut Record, player: &Value) {
+    let page = &player["microformat"]["playerMicroformatRenderer"];
+    let about = &player["videoDetails"];
+    let count = |v: &Value| number(v.as_str()?);
+    if let Some(time) = utc(str_at(page, "/publishDate")) {
+        record.published_date = Some(time);
+        record.fields.remove("age");
+    }
+    // As the owner wrote them. The other places translate, and shorten the links.
+    for (from, to) in [
+        ("/title", &mut record.title),
+        ("/shortDescription", &mut record.text),
+    ] {
+        let said = str_at(about, from);
+        if !said.is_empty() {
+            said.clone_into(to);
+        }
+    }
+    let home = str_at(page, "/ownerProfileUrl").replace("http://", "https://");
+    let live = about["isLiveContent"] == true;
+    let short = page["isShortsEligible"] == true;
+    let kind = [(live, "live"), (short, "short")];
+    let kind = kind.into_iter().find(|(is, _)| *is).map(|(_, kind)| kind);
+    // The channel's own name, where the page gave it, is newer than the player's.
+    let name = record.fields.remove("author");
+    let name = name.unwrap_or_else(|| about["author"].clone());
+    record.fields.extend(fields([
+        ("kind", kind.into()),
+        ("author", name),
+        ("handle", handle(&home).into()),
+        ("author_url", home.into()),
+        ("likes", count(&page["likeCount"]).into()),
+        ("views", count(&page["viewCount"]).into()),
+        // Of a stream that never ended it is no length.
+        (
+            "duration_s",
+            count(&about["lengthSeconds"])
+                .filter(|s| *s > 0 && !live)
+                .into(),
+        ),
+    ]));
+}
+
+fn video(id: &str, data: &Value) -> SondeResult<Record> {
     let main = first(data, "videoPrimaryInfoRenderer");
     let title = label(&main["title"]);
     if title.is_empty() {
         return Err(SondeError::not_found("video", id));
     }
     let owner = first(data, "videoOwnerRenderer");
-    let facts = first(data, "videoDescriptionHeaderRenderer");
-    let fact = |name: &str| {
-        let all = find(facts, "factoidRenderer");
-        let fact = all.iter().find(|f| label(&f["label"]) == name)?;
-        number(str_at(fact, "/accessibilityText"))
-    };
-    let mut text = match description {
-        "" => label(first(data, "attributedDescription")),
-        full => full.to_owned(),
-    };
-    let mut chapters: Vec<String> = Vec::new();
-    for chapter in find(data, "macroMarkersListItemRenderer") {
-        let line = format!(
-            "- {} {}",
-            label(&chapter["timeDescription"]),
-            label(&chapter["title"])
-        );
-        if !chapters.contains(&line) {
-            chapters.push(line);
-        }
-    }
-    if !chapters.is_empty() {
-        text += &format!("\n\n## Chapters\n\n{}", chapters.join("\n"));
-    }
+    // "like this video along with 576,445 other people"
+    let likes = first(&main["videoActions"], "accessibilityText");
+    let likes = likes
+        .as_str()
+        .and_then(|l| number(l.split_once("with ")?.1));
     let home = str_at(owner, "/navigationEndpoint/browseEndpoint/canonicalBaseUrl");
     Ok(Record {
         topic: SearchTopic::Post,
         title,
-        url: format!("https://www.youtube.com/watch?v={id}"),
-        text,
-        published_date: date(&label(&facts["publishDate"])),
+        url: watch(id),
+        text: label(first(data, "attributedDescription")),
+        published_date: date(&label(&main["dateText"])),
         fields: fields([
+            ("kind", "video".into()),
             ("author", label(&owner["title"]).into()),
             ("author_url", absolute(home).into()),
+            ("handle", handle(home).into()),
             (
                 "followers",
                 number(&label(&owner["subscriberCountText"])).into(),
             ),
             (
                 "views",
-                number(str_at(
-                    first(data, "videoViewCountRenderer"),
-                    "/originalViewCount",
-                ))
-                .into(),
+                number(&label(first(&main["viewCount"], "viewCount"))).into(),
             ),
-            ("likes", fact("Likes").into()),
+            ("likes", likes.into()),
         ]),
         ..Record::default()
     })
 }
 
-fn absolute(path: &str) -> String {
-    match path {
-        "" => String::new(),
-        path => format!("https://www.youtube.com{path}"),
-    }
-}
-
-/// What only the player says.
-struct Player {
-    /// The page shortens the links in it.
-    description: String,
-    /// Language and text, made by people if there are any.
-    captions: Option<(String, String)>,
-}
-
-async fn player(id: &str, http: &dyn Fetcher) -> SondeResult<Player> {
-    let client = json!({ "clientName": "ANDROID", "clientVersion": "20.10.38" });
-    let body = json!({ "context": { "client": client }, "videoId": id });
-    let mut req = FetchRequest::new(link(
-        "https://www.youtube.com/youtubei/v1/player",
-        &[("prettyPrint", "false")],
-    )?);
-    req.method = HttpMethod::Post;
-    req.profile = BrowserProfile::Raw;
-    req.headers.push("Content-Type", "application/json");
-    req.body = Some(Sensitive::new(body.to_string()));
-    req.via_fallback = true;
-    let answer: Value = serde_json::from_str(&send(http, req).await?)?;
-    if str_at(&answer, "/playabilityStatus/status") == "LOGIN_REQUIRED" {
-        return Err(crate::embedded::upstream("YouTube refuses this address"));
-    }
-    let captions = match pick(first(&answer, "captionTracks")) {
-        Some(track) => {
-            let text = page(http, web::url(str_at(track, "/baseUrl"))?).await?;
-            Some((str_at(track, "/languageCode").to_owned(), spoken(&text)))
+fn chapters(data: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for chapter in find(data, "macroMarkersListItemRenderer") {
+        let line = format!(
+            "- {} {}",
+            label(&chapter["timeDescription"]),
+            label(&chapter["title"])
+        );
+        if !lines.contains(&line) {
+            lines.push(line);
         }
-        None => None,
+    }
+    match lines.is_empty() {
+        true => String::new(),
+        false => format!("\n\n## Chapters\n\n{}", lines.join("\n")),
+    }
+}
+
+/// Language and text of what is said, made by people if there are any.
+async fn captions(id: &str, http: &dyn Fetcher) -> SondeResult<Option<(String, String)>> {
+    let answer = ask(http, "player", CAPTIONS, json!({ "videoId": id })).await?;
+    let Some(track) = pick(first(&answer, "captionTracks")) else {
+        return match str_at(&answer, "/playabilityStatus/status") {
+            "LOGIN_REQUIRED" => Err(upstream(
+                match str_at(&answer, "/playabilityStatus/reason") {
+                    bot if bot.contains("bot") => {
+                        "YouTube gives captions only to residential addresses"
+                    }
+                    reason => reason,
+                },
+            )),
+            _ => Ok(None),
+        };
     };
-    Ok(Player {
-        description: str_at(&answer, "/videoDetails/shortDescription").to_owned(),
-        captions,
-    })
+    let text = page(http, web::url(str_at(track, "/baseUrl"))?).await?;
+    Ok(Some((
+        str_at(track, "/languageCode").to_owned(),
+        spoken(&text),
+    )))
 }
 
 /// The automatic captions tell which language is spoken. People wrote better ones.
@@ -177,86 +304,514 @@ fn spoken(captions: &str) -> String {
     lines.collect::<Vec<_>>().join(" ")
 }
 
-fn channel(data: &Value) -> SondeResult<Vec<Record>> {
-    let about = first(data, "channelMetadataRenderer");
-    let name = str_at(about, "/title");
-    if name.is_empty() {
-        return Err(crate::embedded::upstream("the page describes no channel"));
+/// What asks for the first comments of a video, best first. The page hands out the same.
+fn first_comments(id: &str) -> String {
+    let id = id.as_bytes();
+    let what = [b"\"\x11\"\x0b", id, b"0\0x\x02B\x10comments-section"].concat();
+    let len = u8::try_from(what.len()).unwrap_or_default();
+    STANDARD.encode([b"\x12\x0d\x12\x0b", id, b"\x18\x062", &[len], &what[..]].concat())
+}
+
+/// How many comments there are, and `limit` of them.
+async fn comments(
+    id: &str,
+    limit: usize,
+    http: &dyn Fetcher,
+) -> SondeResult<(Option<u64>, Vec<Record>)> {
+    let parts = if limit == 0 { COMMENT_COUNT } else { COMMENTS };
+    let mut next = first_comments(id);
+    let (mut count, mut out) = (None, Vec::new());
+    loop {
+        let answer = match ask(http, "next", parts, json!({ "continuation": next })).await {
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => break,
+            Ok(answer) => answer,
+        };
+        count = count.or_else(|| number(&label(first(&answer, "countText"))));
+        let page = find(&answer, "commentEntityPayload");
+        let more = find(&answer, "token").last().and_then(|t| t.as_str());
+        out.extend(page.iter().map(|c| comment(id, c)));
+        match more {
+            Some(token) if out.len() < limit && !page.is_empty() => token.clone_into(&mut next),
+            _ => break,
+        }
     }
-    let url = str_at(about, "/vanityChannelUrl").replace("http://", "https://");
-    let header = &data["header"];
-    // "40.3 thousand subscribers, 265 videos"
-    let counts = find(header, "accessibilityLabel")
-        .into_iter()
-        .filter_map(Value::as_str)
-        .find(|l| l.contains("subscriber"))
-        .unwrap_or_default();
-    let videos = counts.rsplit_once(", ").map_or("", |(_, videos)| videos);
-    let mut out = vec![Record {
-        title: name.to_owned(),
-        url: url.clone(),
-        text: str_at(about, "/description").to_owned(),
+    Ok((count, out))
+}
+
+fn comment(video: &str, c: &Value) -> Record {
+    let said = str_at(c, "/properties/content/content");
+    let by = str_at(c, "/author/displayName");
+    let count = |key| number(str_at(&c["toolbar"], key)).unwrap_or(0);
+    Record {
+        topic: SearchTopic::Post,
+        title: format!("{by}: {}", headline(said)),
+        url: format!("{}&lc={}", watch(video), str_at(c, "/properties/commentId")),
+        text: said.to_owned(),
         fields: fields([
-            ("followers", number(counts).into()),
-            ("posts", number(videos).into()),
+            ("parent_url", watch(video).into()),
+            ("author", by.into()),
+            ("likes", count("/likeCountNotliked").into()),
+            ("replies", count("/replyCount").into()),
+            ("age", str_at(c, "/properties/publishedTime").into()),
         ]),
         ..Record::default()
-    }];
-    for item in find(data, "lockupViewModel") {
-        let id = str_at(item, "/contentId");
-        let about = &item["metadata"]["lockupMetadataViewModel"];
-        let title = label(&about["title"]);
-        if id.len() != 11 || title.is_empty() {
-            continue;
+    }
+}
+
+async fn read_video(id: &str, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    let about = json!({ "videoId": id });
+    let (page, player, comments, captions) = futures_util::join!(
+        ask(http, "next", WATCH, about.clone()),
+        ask(http, "player", DETAILS, about),
+        comments(id, limit, http),
+        captions(id, http)
+    );
+    let page = page?;
+    let mut record = video(id, &page)?;
+    detail(&mut record, &player.unwrap_or_default());
+    record.text += &chapters(&page);
+    match captions {
+        Ok(Some((language, words))) => {
+            record.text += &format!("\n\n## Transcript\n\n{words}");
+            record.fields.insert("transcript".into(), language.into());
         }
-        let labels = find(&about["metadata"], "accessibilityLabel");
-        let said = |word: &str| {
-            labels
-                .iter()
-                .filter_map(|l| l.as_str())
-                .find(|l| l.contains(word))
+        Ok(None) => {}
+        // The reader should not take a refusal for a silent video.
+        Err(e) => {
+            record.text += &format!("\n\n## Transcript\n\nNot loaded: {}.", e.message);
+        }
+    }
+    let (count, comments) = comments.unwrap_or_default();
+    record.fields.extend(fields([("comments", count.into())]));
+    // Ordered by what is liked, as on the page, YouTube leaves some out.
+    let replies = comments.iter().filter_map(|c| c.fields["replies"].as_u64());
+    let known = replies.sum::<u64>() + comments.len() as u64;
+    record.cut = limit > 0 && count.is_some_and(|all| all > known);
+    Ok(std::iter::once(record).chain(comments).collect())
+}
+
+/// The videos of a list in its order. A shelf in between shows something else.
+fn items<'a>(value: &'a Value, out: &mut Vec<(&'a str, &'a Value)>) {
+    match value {
+        Value::Object(map) => map.iter().for_each(|(key, inner)| match key.as_str() {
+            "lockupViewModel" | "shortsLockupViewModel" | "videoRenderer" => {
+                out.push((key, inner));
+            }
+            "gridShelfViewModel" | "reelShelfRenderer" | "richShelfRenderer" => {}
+            _ => items(inner, out),
+        }),
+        Value::Array(list) => list.iter().for_each(|inner| items(inner, out)),
+        _ => {}
+    }
+}
+
+fn listed(data: &Value) -> Vec<Record> {
+    let mut all = Vec::new();
+    items(data, &mut all);
+    let mut seen = HashSet::new();
+    let read = all.into_iter().map(|(way, item)| match way {
+        "lockupViewModel" => lockup(item),
+        "videoRenderer" => hit(item),
+        _ => {
+            let about = &item["overlayMetadata"];
+            entry(
+                str_at(item, "/onTap/innertubeCommand/reelWatchEndpoint/videoId"),
+                label(&about["primaryText"]),
+                "short",
+                [("views", number(&label(&about["secondaryText"])).into())],
+            )
+        }
+    });
+    read.filter(|r| !r.title.is_empty() && r.url.len() == watch("").len() + 11)
+        .filter(|r| seen.insert(r.url.clone()))
+        .collect()
+}
+
+/// A video on the page of a channel or playlist.
+fn lockup(item: &Value) -> Record {
+    let about = &item["metadata"]["lockupMetadataViewModel"];
+    let said: Vec<String> = find(&about["metadata"], "text")
+        .into_iter()
+        .map(label)
+        .collect();
+    let said = |word: &str| said.iter().find(|l| l.contains(word));
+    let badge = str_at(
+        first(&item["contentImage"], "thumbnailBadgeViewModel"),
+        "/text",
+    );
+    let age = said(" ago");
+    let live = badge == "LIVE" || age.is_some_and(|a| a.starts_with("Streamed"));
+    entry(
+        str_at(item, "/contentId"),
+        label(&about["title"]),
+        if live { "live" } else { "video" },
+        [
+            ("views", said("view").and_then(|v| number(v)).into()),
+            ("age", age.map(|a| a.trim_start_matches("Streamed ")).into()),
+            ("duration_s", seconds(badge).into()),
+        ],
+    )
+}
+
+/// A video in the results of a search or under a hashtag.
+fn hit(item: &Value) -> Record {
+    let owner = &item["ownerText"];
+    let home = "/runs/0/navigationEndpoint/browseEndpoint/canonicalBaseUrl";
+    let home = str_at(owner, home);
+    let to = first(&item["navigationEndpoint"], "url").as_str();
+    let live = find(&item["badges"], "style");
+    let kind = match to {
+        Some(to) if to.starts_with("/shorts/") => "short",
+        _ if live.iter().any(|s| *s == "BADGE_STYLE_TYPE_LIVE_NOW") => "live",
+        _ => "video",
+    };
+    let mut record = entry(
+        str_at(item, "/videoId"),
+        label(&item["title"]),
+        kind,
+        [
+            ("author", label(owner).into()),
+            ("author_url", absolute(home).into()),
+            ("handle", handle(home).into()),
+            ("views", number(&label(&item["viewCountText"])).into()),
+            ("age", label(&item["publishedTimeText"]).into()),
+            ("duration_s", seconds(&label(&item["lengthText"])).into()),
+        ],
+    );
+    record.text = label(first(&item["detailedMetadataSnippets"], "snippetText"));
+    record
+}
+
+fn entry<const N: usize>(id: &str, title: String, kind: &str, said: [(&str, Value); N]) -> Record {
+    let mut record = Record {
+        topic: SearchTopic::Post,
+        title,
+        url: watch(id),
+        fields: fields(said),
+        ..Record::default()
+    };
+    record.fields.insert("kind".into(), kind.into());
+    record
+}
+
+/// The next page of a list. Its token is the last one, after those that sort it.
+fn next(data: &Value) -> Option<String> {
+    let all = find(data, "continuationItemRenderer");
+    let token = all.last().map(|c| first(c, "token"))?;
+    token.as_str().map(str::to_owned)
+}
+
+/// A list page by page until it holds `limit` videos. Whether there would be more.
+async fn all(
+    what: &str,
+    start: &Value,
+    limit: usize,
+    http: &dyn Fetcher,
+) -> SondeResult<(Vec<Record>, bool)> {
+    let mut out = listed(start);
+    let mut token = next(start);
+    while out.len() < limit {
+        let Some(from) = token.take() else {
+            break;
         };
-        out.push(Record {
-            topic: SearchTopic::Post,
-            title,
-            url: format!("https://www.youtube.com/watch?v={id}"),
+        let Ok(page) = ask(http, what, "", json!({ "continuation": from })).await else {
+            return Ok((out, true));
+        };
+        let found = listed(&page);
+        if found.is_empty() {
+            break;
+        }
+        token = next(&page);
+        out.extend(found);
+    }
+    Ok((out, false))
+}
+
+/// The newest 15 of a list with exact times, the full description, likes and views.
+fn feed(xml: &str) -> HashMap<String, Record> {
+    let entries = xml.split("<entry>").skip(1).filter_map(|e| {
+        let id = between(e, "<yt:videoId>", "</yt:videoId>")?;
+        let count = |tag: &str| between(e, tag, "\"").and_then(number);
+        let record = Record {
+            title: html::text(between(e, "<title>", "</title>")?),
+            url: watch(id),
+            text: html::text(between(e, "<media:description>", "</").unwrap_or_default()),
+            published_date: utc(between(e, "<published>", "<")?),
             fields: fields([
-                ("author", name.into()),
-                ("author_url", url.clone().into()),
-                ("views", said("view").and_then(number).into()),
-                ("age", said(" ago").into()),
+                ("likes", count("<media:starRating count=\"").into()),
+                ("views", count("<media:statistics views=\"").into()),
             ]),
             ..Record::default()
-        });
+        };
+        Some((record.url.clone(), record))
+    });
+    entries.collect()
+}
+
+async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
+    let url = link(
+        &format!("{SITE}/feeds/videos.xml"),
+        &[("playlist_id", list)],
+    );
+    match url {
+        Ok(url) => page(http, url)
+            .await
+            .map(|xml| feed(&xml))
+            .unwrap_or_default(),
+        Err(_) => HashMap::new(),
     }
+}
+
+/// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
+async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
+    // A proxy that stalls costs the exact time of the rest, not the whole list.
+    let until = Instant::now() + PLAYERS;
+    let load = |record: &Record| {
+        let id = record.url[watch("").len()..].to_owned();
+        let timed = record.published_date.is_some();
+        async move {
+            let about = json!({ "videoId": id });
+            let details = async {
+                if timed {
+                    return (Value::Null, None);
+                }
+                let player = ask(http, "player", DETAILS, about.clone());
+                let player = timeout_at(until, player).await;
+                let player = player.ok().and_then(Result::ok).unwrap_or_default();
+                if player["microformat"].is_object() {
+                    return (player, None);
+                }
+                // Without a proxy at least the day, from the page.
+                let page = ask(http, "next", WATCH, about).await.unwrap_or_default();
+                (player, video(&id, &page).ok())
+            };
+            let count = async {
+                match counted {
+                    true => comments(&id, 0, http).await.unwrap_or_default().0,
+                    false => None,
+                }
+            };
+            futures_util::join!(details, count)
+        }
+    };
+    let loads: Vec<_> = records.iter().map(load).collect();
+    let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
+    for (record, ((player, page), count)) in records.iter_mut().zip(got) {
+        if let Some(mut page) = page {
+            // The list knows more about these.
+            for known in ["kind", "followers"] {
+                page.fields.remove(known);
+            }
+            if page.published_date.is_some() {
+                record.fields.remove("age");
+            }
+            record.published_date = page.published_date;
+            record.text = page.text;
+            record.fields.append(&mut page.fields);
+        }
+        detail(record, &player);
+        record.fields.extend(fields([("comments", count.into())]));
+    }
+}
+
+/// The tab that an answer shows, and the ones there are, by the end of their address.
+fn tabs(data: &Value) -> (Option<&str>, Vec<(&str, &str)>) {
+    let all = find(data, "tabRenderer").into_iter().filter_map(|tab| {
+        let url = str_at(tab, "/endpoint/commandMetadata/webCommandMetadata/url");
+        let params = str_at(tab, "/endpoint/browseEndpoint/params");
+        Some((url.rsplit_once('/')?.1, params, tab["selected"] == true))
+    });
+    let all: Vec<_> = all.collect();
+    let shown = all.iter().find(|(.., selected)| *selected).map(|t| t.0);
+    (shown, all.into_iter().map(|t| (t.0, t.1)).collect())
+}
+
+async fn read_channel(
+    url: &Url,
+    tab: &str,
+    limit: Option<usize>,
+    http: &dyn Fetcher,
+) -> SondeResult<Vec<Record>> {
+    // The page answers in the tab of the address; `videos` is asked for by name.
+    let named: Vec<_> = path(url)
+        .iter()
+        .take_while(|p| !matches!(**p, "featured" | "about" | "live"))
+        .copied()
+        .collect();
+    let mut address = format!("{SITE}/{}", named.join("/"));
+    if !address.ends_with(tab) {
+        address += &format!("/{tab}");
+    }
+    let found = ask(
+        http,
+        "navigation/resolve_url",
+        "",
+        json!({ "url": address }),
+    )
+    .await?;
+    let found = &found["endpoint"]["browseEndpoint"];
+    let id = str_at(found, "/browseId");
+    if !id.starts_with("UC") {
+        return Err(SondeError::not_found("channel", url.path()));
+    }
+    let list = |tab: &str| {
+        let kind = match tab {
+            "shorts" => "UUSH",
+            "streams" => "UULV",
+            _ => "UULF",
+        };
+        format!("{kind}{}", &id[2..])
+    };
+    let show = |params: &str| {
+        ask(
+            http,
+            "browse",
+            "",
+            json!({ "browseId": id, "params": params }),
+        )
+    };
+    let feed = list(tab);
+    let (data, mut fresh) =
+        futures_util::join!(show(str_at(found, "/params")), newest(&feed, http));
+    let mut data = data?;
+    // A channel without long videos may have shorts or streams.
+    let (shown, others) = tabs(&data);
+    if shown != Some(tab) {
+        let other = ["videos", "shorts", "streams"]
+            .into_iter()
+            .find_map(|name| {
+                let other = others.iter().find(|(tab, _)| *tab == name)?;
+                Some((name, other.1.to_owned()))
+            });
+        match other {
+            Some((name, params)) => {
+                let feed = list(name);
+                let (tab, feed) = futures_util::join!(show(&params), newest(&feed, http));
+                (data, fresh) = (tab?, feed);
+            }
+            None => fresh.clear(),
+        }
+    }
+    let about = find(&data["header"], "showEngagementPanelEndpoint");
+    let about = about.into_iter().find_map(|e| first(e, "token").as_str());
+    let about = async {
+        let ask = about.map(|token| ask(http, "browse", "", json!({ "continuation": token })));
+        match ask {
+            Some(ask) => ask.await.unwrap_or_default(),
+            None => Value::Null,
+        }
+    };
+    let grid = first(&data, "richGridRenderer");
+    let (about, videos) = futures_util::join!(about, all("browse", grid, limit.unwrap_or(0), http));
+    let (mut videos, cut) = videos?;
+    let mut out = vec![channel(&data, &about)?];
+    out[0].cut = cut;
+    for video in &mut videos {
+        if let Some(known) = fresh.remove(&video.url) {
+            video.fields.remove("age");
+            video.fields.extend(known.fields);
+            // As its owner wrote it, not translated.
+            (video.title, video.text) = (known.title, known.text);
+            video.published_date = known.published_date;
+        }
+        video.fields.extend(fields([
+            ("author", out[0].title.as_str().into()),
+            ("author_url", out[0].url.as_str().into()),
+            (
+                "handle",
+                out[0].fields.get("handle").cloned().unwrap_or_default(),
+            ),
+        ]));
+    }
+    if let Some(limit) = limit {
+        videos.truncate(limit);
+        complete(&mut videos, true, http).await;
+    }
+    out.extend(videos);
     Ok(out)
 }
 
-fn results(data: &Value) -> Vec<Record> {
-    let videos = find(data, "videoRenderer").into_iter();
-    videos
-        .map(|v| {
-            let owner = &v["ownerText"];
-            let home = str_at(
-                owner,
-                "/runs/0/navigationEndpoint/browseEndpoint/canonicalBaseUrl",
-            );
-            Record {
-                topic: SearchTopic::Post,
-                title: label(&v["title"]),
-                url: format!("https://www.youtube.com/watch?v={}", str_at(v, "/videoId")),
-                text: label(first(&v["detailedMetadataSnippets"], "snippetText")),
-                fields: fields([
-                    ("author", label(owner).into()),
-                    ("author_url", absolute(home).into()),
-                    ("views", number(&label(&v["viewCountText"])).into()),
-                    ("age", label(&v["publishedTimeText"]).into()),
-                ]),
-                ..Record::default()
-            }
-        })
-        .filter(|r| !headline(&r.title).is_empty())
-        .collect()
+fn channel(data: &Value, about: &Value) -> SondeResult<Record> {
+    let own = first(data, "channelMetadataRenderer");
+    let name = str_at(own, "/title");
+    if name.is_empty() {
+        return Err(upstream("the page describes no channel"));
+    }
+    let more = first(about, "aboutChannelViewModel");
+    let url = str_at(own, "/vanityChannelUrl").replace("http://", "https://");
+    let mut text = str_at(own, "/description").trim().to_owned();
+    let links = find(&more["links"], "channelExternalLinkViewModel").into_iter();
+    let links = links.map(|l| format!("- {}: {}", label(&l["title"]), label(&l["link"])));
+    let links: Vec<_> = links.collect();
+    if !links.is_empty() {
+        text += &format!("\n\nLinks:\n\n{}", links.join("\n"));
+    }
+    let count = |key: &str| number(str_at(more, key));
+    let badge = find(&data["header"], "imageName");
+    let verified = badge.iter().any(|b| *b == "CHECK_CIRCLE_FILLED");
+    let joined = label(&more["joinedDateText"]);
+    Ok(Record {
+        title: name.to_owned(),
+        text,
+        fields: fields([
+            ("kind", "channel".into()),
+            ("handle", handle(&url).into()),
+            ("followers", count("/subscriberCountText").into()),
+            ("posts", count("/videoCountText").into()),
+            ("views", count("/viewCountText").into()),
+            ("location", more["country"].clone()),
+            ("joined", date(&joined).into()),
+            ("verified", verified.then_some(true).into()),
+        ]),
+        url,
+        ..Record::default()
+    })
+}
+
+/// A hashtag or playlist: its name, then its videos in YouTube's order.
+async fn read_list(
+    url: &Url,
+    browse: Value,
+    limit: Option<usize>,
+    http: &dyn Fetcher,
+) -> SondeResult<Vec<Record>> {
+    let data = ask(http, "browse", "", browse).await?;
+    let (mut videos, cut) = all("browse", &data["contents"], limit.unwrap_or(0), http).await?;
+    let title = [
+        str_at(&data["header"], "/pageHeaderRenderer/pageTitle"),
+        str_at(&data, "/metadata/playlistMetadataRenderer/title"),
+    ];
+    let title = title.into_iter().find(|t| !t.is_empty());
+    let Some(title) = title.filter(|_| !videos.is_empty()) else {
+        return Err(SondeError::not_found("list", url.as_str()));
+    };
+    if let Some(limit) = limit {
+        videos.truncate(limit);
+        complete(&mut videos, true, http).await;
+    }
+    let head = Record {
+        title: title.to_owned(),
+        url: url.to_string(),
+        fields: fields([("kind", "community".into())]),
+        cut,
+        ..Record::default()
+    };
+    Ok(std::iter::once(head).chain(videos).collect())
+}
+
+/// Only videos, and only from this hour, day, week, month or year.
+fn filter(range: Option<TimeRange>) -> String {
+    let since = range.map(|r| match r {
+        TimeRange::Day => 2,
+        TimeRange::Week => 3,
+        TimeRange::Month => 4,
+        TimeRange::Year => 5,
+    });
+    STANDARD.encode(match since {
+        Some(since) => vec![0x12, 4, 8, since, 0x10, 1],
+        None => vec![0x12, 2, 0x10, 1],
+    })
 }
 
 #[async_trait]
@@ -268,9 +823,22 @@ impl Source for YouTube {
         &[SearchTopic::Post]
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let query = [("search_query", req.query.as_str()), ("hl", "en")];
-        let url = link("https://www.youtube.com/results", &query)?;
-        Ok(results(&initial(&page(http, url).await?)?))
+        let query = json!({ "query": req.query, "params": filter(req.time_range) });
+        let start = ask(http, "search", "", query).await?;
+        let wanted = req.max_results.min(100);
+        let (mut found, _) = all("search", &start, wanted, http).await?;
+        found.truncate(wanted);
+        complete(&mut found, false, http).await;
+        // The filter is generous: "today" goes back two days.
+        let since = req.time_range.and_then(|r| {
+            let since = Utc::now().timestamp() - i64::from(web::days(r)) * 86_400;
+            crate::embedded::unix(&since.into())
+        });
+        for r in &mut found {
+            r.text = web::excerpt(&r.text, &req.query);
+        }
+        found.retain(|r| r.published_date.is_none() || r.published_date >= since);
+        Ok(found)
     }
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
@@ -278,101 +846,28 @@ impl Source for YouTube {
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         match target(url) {
-            Some(Target::Channel(name)) => {
-                let url = format!("https://www.youtube.com/{name}/videos");
-                channel(&initial(&page(http, link(&url, &[("hl", "en")])?).await?)?)
+            Some(Target::Channel(tab)) => read_channel(url, tab, limit, http).await,
+            Some(Target::Video(id)) => read_video(&id, limit.unwrap_or(0), http).await,
+            Some(Target::Playlist(id)) => {
+                let list = json!({ "browseId": format!("VL{id}") });
+                read_list(url, list, limit, http).await
             }
-            Some(Target::Video(id)) => {
-                let query = [("v", id.as_str()), ("hl", "en")];
-                let url = link("https://www.youtube.com/watch", &query)?;
-                let (html, player) = futures_util::join!(page(http, url), player(&id, http));
-                let description = player.as_ref().map_or("", |p| &p.description);
-                let mut record = video(&id, &initial(&html?)?, description)?;
-                match player.map(|p| p.captions) {
-                    Ok(Some((language, words))) => {
-                        record.text += &format!("\n\n## Transcript\n\n{words}");
-                        record.fields.insert("transcript".into(), language.into());
-                    }
-                    Ok(None) => {}
-                    // The reader should not take a refusal for a silent video.
-                    Err(e) => {
-                        record.text += "\n\n## Transcript\n\nNot loaded: YouTube gives captions \
-                                        only to residential addresses.";
-                        tracing::debug!(code = %e.code, "no transcript");
-                    }
-                }
-                Ok(vec![record])
+            Some(Target::Hashtag) => {
+                let url_only = json!({ "url": url.as_str() });
+                let tag = ask(http, "navigation/resolve_url", "", url_only).await?;
+                let tag = &tag["endpoint"]["browseEndpoint"];
+                let list = json!({ "browseId": tag["browseId"], "params": tag["params"] });
+                read_list(url, list, limit, http).await
             }
-            None => Err(SondeError::invalid("not a video or channel")),
+            None => Err(SondeError::invalid("not a video, channel or list")),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_video_with_chapters() {
-        let html = include_str!("../fixtures/youtube_video.html");
-        let got = video("x", &initial(html).unwrap(), "").unwrap();
-        assert_eq!(got.fields["author"], "Example Channel");
-        assert_eq!(got.fields["author_url"], "https://www.youtube.com/@example");
-        assert_eq!(got.fields["views"], 25_922_284);
-        assert_eq!(got.fields["likes"], 576_000);
-        assert_eq!(got.fields["followers"], 8_860_000);
-        assert_eq!(got.published_date.as_deref(), Some("2017-10-05"));
-        assert_eq!(
-            got.text.matches("0:00 Introduction example").count(),
-            1,
-            "{}",
-            got.text
-        );
-        assert!(video("x", &json!({}), "").is_err());
-    }
-
-    #[test]
-    fn a_channel_and_its_videos() {
-        let html = include_str!("../fixtures/youtube_channel.html");
-        let got = channel(&initial(html).unwrap()).unwrap();
-        assert_eq!(got[0].fields["followers"], 40_300);
-        assert_eq!(got[0].fields["posts"], 265);
-        assert_eq!(got[1].title, "The first example");
-        assert_eq!(got[1].fields["views"], 2400);
-        assert_eq!(got[1].fields["age"], "10 days ago");
-    }
-
-    #[test]
-    fn captions_become_one_text() {
-        let xml = r#"<timedtext format="3"><body><p t="1" d="2">All right,
-in front</p><p t="3"></p><p t="4"><s>it&#39;s</s><s t="9"> long</s></p></body></timedtext>"#;
-        assert_eq!(spoken(xml), "All right, in front it's long");
-        let track = |lang: &str, kind: &str| json!({ "languageCode": lang, "kind": kind });
-        let tracks = json!([track("ar", ""), track("en", "asr"), track("en", "")]);
-        assert_eq!(pick(&tracks).unwrap(), &track("en", ""));
-        assert_eq!(
-            pick(&json!([track("en", "asr"), track("de", "")])).unwrap()["kind"],
-            "asr"
-        );
-        assert!(pick(&json!([])).is_none());
-    }
-
-    #[test]
-    fn addresses_of_videos_and_channels() {
-        let reads = |u: &str| YouTube.reads(&Url::parse(u).unwrap());
-        for url in [
-            "https://youtu.be/aircAruvnKk?t=3",
-            "https://m.youtube.com/watch?app=x&v=aircAruvnKk",
-            "https://www.youtube.com/shorts/tPEE9ZwTmy0",
-            "https://www.youtube.com/@example/videos",
-            "https://www.youtube.com/channel/UC1",
-        ] {
-            assert!(reads(url), "{url}");
-        }
-        assert!(!reads("https://www.youtube.com/feed/trending"));
-    }
-}
+#[path = "youtube_tests.rs"]
+mod tests;

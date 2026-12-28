@@ -3,7 +3,7 @@
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sonde_proto::{
     ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, SearchTopic, Secret,
-    Signal, SondeConfig, SondeError, SondeResult, Url,
+    Signal, SondeConfig, SondeError, SondeResult, TimeRange, Url,
 };
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -152,6 +152,9 @@ pub struct SearchArgs {
     /// general, news, finance, company, person, job, place, post, product or ad.
     #[arg(long, default_value = "general", value_parser = topic)]
     pub topic: SearchTopic,
+    /// Nothing older: day, week, month or year.
+    #[arg(long, value_parser = time_range)]
+    pub time_range: Option<TimeRange>,
     /// Town, region or country.
     #[arg(long)]
     pub location: Option<String>,
@@ -354,6 +357,10 @@ pub enum AgentChoice {
     Cursor,
     Gemini,
     All,
+}
+
+fn time_range(text: &str) -> Result<TimeRange, String> {
+    serde_json::from_value(text.into()).map_err(|_| "use day, week, month or year".to_owned())
 }
 
 fn topic(name: &str) -> Result<SearchTopic, String> {

@@ -16,7 +16,7 @@ use sonde_proto::{
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use wreq::{
@@ -40,37 +40,56 @@ const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
 /// needs one of eight.
 struct Clients {
     resolver: Option<PinnedResolver>,
-    chrome: OnceLock<Client>,
-    firefox: OnceLock<Client>,
-    safari: OnceLock<Client>,
-    raw: OnceLock<Client>,
+    chrome: Slot,
+    firefox: Slot,
+    safari: Slot,
+    raw: Slot,
 }
+
+/// A client, and how many were thrown away before it.
+type Slot = Mutex<(u64, Option<Client>)>;
 
 impl Clients {
     fn new(resolver: Option<PinnedResolver>) -> Self {
         Self {
             resolver,
-            chrome: OnceLock::new(),
-            firefox: OnceLock::new(),
-            safari: OnceLock::new(),
-            raw: OnceLock::new(),
+            chrome: Slot::default(),
+            firefox: Slot::default(),
+            safari: Slot::default(),
+            raw: Slot::default(),
         }
     }
 
-    fn get(&self, profile: BrowserProfile) -> SondeResult<&Client> {
+    fn slot(&self, profile: BrowserProfile) -> MutexGuard<'_, (u64, Option<Client>)> {
         let slot = match profile {
             BrowserProfile::Chrome149 => &self.chrome,
             BrowserProfile::Firefox151 => &self.firefox,
             BrowserProfile::Safari26 => &self.safari,
             BrowserProfile::Raw => &self.raw,
         };
-        if let Some(client) = slot.get() {
-            return Ok(client);
+        slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, profile: BrowserProfile) -> SondeResult<Client> {
+        let mut slot = self.slot(profile);
+        if let Some(client) = &slot.1 {
+            return Ok(client.clone());
         }
         let built = client(profile, self.resolver.as_ref())
             .map_err(|_| SondeError::internal("could not initialise the HTTP client"))?;
-        // Of two racing first requests, one client wins and serves both.
-        Ok(slot.get_or_init(|| built))
+        Ok(slot.1.insert(built).clone())
+    }
+
+    fn age(&self, profile: BrowserProfile) -> u64 {
+        self.slot(profile).0
+    }
+
+    /// Start over with new connections, unless somebody did since `age`.
+    fn renew(&self, profile: BrowserProfile, age: u64) {
+        let mut slot = self.slot(profile);
+        if slot.0 == age {
+            *slot = (age + 1, None);
+        }
     }
 }
 
@@ -293,7 +312,7 @@ impl WreqFetcher {
                 &self.guarded
             };
             let response = send(
-                clients.get(req.profile)?,
+                &clients.get(req.profile)?,
                 &url,
                 &method,
                 &headers,
@@ -408,10 +427,18 @@ impl WreqFetcher {
 #[async_trait]
 impl Fetcher for WreqFetcher {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-        let ms = req.timeout_ms;
+        let (ms, profile) = (req.timeout_ms, req.profile);
+        let proxied = [&req.proxy, &self.default_proxy, &self.fallback_proxy];
+        let proxied = proxied.iter().any(|proxy| proxy.is_some());
+        let age = self.guarded.age(profile);
         tokio::time::timeout(Duration::from_millis(ms), self.fetch_any_way(req))
             .await
             .unwrap_or_else(|_| {
+                // A tunnel can die without a word, and HTTP/2 would send every further
+                // request into it.
+                if proxied {
+                    self.guarded.renew(profile, age);
+                }
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
             })
     }
@@ -607,6 +634,20 @@ mod tests {
         assert_eq!(target(304, "/z"), None);
         assert_eq!(target(302, "http://[bad"), None);
         assert_eq!(redirect_target(302, &HeaderMap::new(), &base), None);
+    }
+
+    #[test]
+    fn clients_are_renewed_once_per_dead_connection() {
+        let clients = Clients::new(None);
+        let raw = BrowserProfile::Raw;
+        clients.get(raw).unwrap();
+        let age = clients.age(raw);
+        // Two requests that waited on the same connection.
+        clients.renew(raw, age);
+        assert!(clients.slot(raw).1.is_none());
+        clients.get(raw).unwrap();
+        clients.renew(raw, age);
+        assert!(clients.slot(raw).1.is_some());
     }
 
     #[test]

@@ -1,11 +1,17 @@
-//! Threads profiles, posts and search, from the data embedded in the page.
+//! Threads profiles, posts with replies, and search, from the data embedded in the page. More
+//! posts of a profile come from the query that the page names for them.
 
-use crate::embedded::{find, headline, host, json_after, page, path, unix};
+use crate::embedded::{find, first, headline, host, json_after, page, path, unix};
+use crate::instagram::{PINS, graphql, newest_first};
 use crate::web::{fields, text as str_at, with_query as link};
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 use sonde_proto::{
     Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
 };
+use std::time::{Duration, Instant};
+
+/// Longer lists end here, so that a part arrives before the caller gives up.
+const PATIENCE: Duration = Duration::from_secs(12);
 
 pub(crate) struct Threads;
 
@@ -16,6 +22,20 @@ fn target(url: &Url) -> Option<(&str, Option<&str>)> {
             Some((name.strip_prefix('@')?, Some(code)))
         }
         _ => None,
+    }
+}
+
+fn media(p: &Value) -> Vec<Value> {
+    let one = |m: &Value| {
+        let (kind, url) = match str_at(m, "/video_versions/0/url") {
+            "" => ("image", str_at(m, "/image_versions2/candidates/0/url")),
+            video => ("video", video),
+        };
+        (!url.is_empty()).then(|| serde_json::json!({ "type": kind, "url": url }))
+    };
+    match p["carousel_media"].as_array() {
+        Some(all) => all.iter().filter_map(one).collect(),
+        None => one(p).into_iter().collect(),
     }
 }
 
@@ -36,6 +56,10 @@ fn post(p: &Value) -> Option<Record> {
         fields: fields([
             ("author", name.into()),
             ("author_url", home.into()),
+            ("handle", name.into()),
+            ("kind", "thread".into()),
+            ("lang", p["detected_language"].clone()),
+            ("media", media(p).into()),
             ("likes", p["like_count"].clone()),
             (
                 "comments",
@@ -68,6 +92,85 @@ fn one(data: &[Value], code: &str) -> Option<Record> {
     media.filter(|m| m["code"] == code).find_map(post)
 }
 
+/// What the page shows of the replies, about 20. It holds them apart from the post.
+fn replies(data: &[Value], asked: &Record) -> Vec<Record> {
+    let shown = data.iter().flat_map(|d| find(d, "direct_replies"));
+    let edges = shown.flat_map(|r| r["edges"].as_array().into_iter().flatten());
+    let first = edges.filter_map(|e| post(&e["node"]["posts"]["edges"][0]["node"]));
+    first
+        .map(|mut reply| {
+            let fields = &mut reply.fields;
+            fields.insert("parent_url".into(), asked.url.clone().into());
+            fields.insert("kind".into(), "reply".into());
+            if let Some(count) = fields.remove("comments") {
+                fields.insert("replies".into(), count);
+            }
+            reply
+        })
+        .collect()
+}
+
+/// Number and variables of the query behind the list of posts.
+fn query(html: &str) -> Option<(String, Value)> {
+    html.split("\"queryID\":\"").skip(1).find_map(|part| {
+        let (id, rest) = part.split_once("\",\"variables\":")?;
+        let mut values = Deserializer::from_str(rest).into_iter::<Value>();
+        let variables = values.next()?.ok()?;
+        let after = rest.get(values.byte_offset()..)?;
+        let name = after.strip_prefix(",\"queryName\":\"")?;
+        let ours = name.starts_with("BarcelonaProfileThreadsTab");
+        ours.then(|| (id.to_owned(), variables))
+    })
+}
+
+/// Where the list goes on. Quoted posts have pages of their own.
+fn next(data: &Value) -> Option<Value> {
+    let info = &first(data, "mediaData")["page_info"];
+    (info["has_next_page"] == true && info["end_cursor"].is_string())
+        .then(|| info["end_cursor"].clone())
+}
+
+/// The newest posts, four to a page.
+async fn latest(
+    http: &dyn Fetcher,
+    html: &str,
+    data: &[Value],
+    wanted: usize,
+) -> (Vec<Record>, bool) {
+    let started = Instant::now();
+    let mut found: Vec<Record> = posts(data).into_iter().flatten().collect();
+    let mut after = data.iter().find_map(next);
+    let query = query(html);
+    let mut cut = false;
+    while found.len() < wanted.saturating_add(PINS)
+        && let Some(cursor) = after.take()
+    {
+        let Some((id, mut variables)) = query.clone() else {
+            cut = true;
+            break;
+        };
+        variables["after"] = cursor;
+        let site = "https://www.threads.com/api/graphql";
+        match graphql(http, site, &id, variables).await {
+            Ok(page) if started.elapsed() < PATIENCE => {
+                let known = found.len();
+                for new in posts(std::slice::from_ref(&page)).into_iter().flatten() {
+                    if found.iter().all(|old| old.url != new.url) {
+                        found.push(new);
+                    }
+                }
+                after = next(&page);
+                if found.len() == known && after.take().is_some() {
+                    cut = true;
+                }
+            }
+            _ => cut = true,
+        }
+    }
+    let all = after.is_none() && !cut;
+    (newest_first(found, all), cut)
+}
+
 fn profile(data: &[Value], name: &str) -> Option<Record> {
     let users = data.iter().flat_map(|d| find(d, "user"));
     let user = users.into_iter().find(|u| {
@@ -83,6 +186,8 @@ fn profile(data: &[Value], name: &str) -> Option<Record> {
         text: str_at(user, "/biography").to_owned(),
         fields: fields([
             ("handle", name.into()),
+            ("kind", "account".into()),
+            ("verified", user["is_verified"].clone()),
             ("followers", user["follower_count"].clone()),
             ("website", links.map(|l| str_at(l, "/url")).next().into()),
         ]),
@@ -110,19 +215,24 @@ impl Source for Threads {
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let (name, code) = target(url).ok_or_else(|| SondeError::invalid("not a profile"))?;
-        let data = json_after(&page(http, url.clone()).await?, "data-sjs>");
+        let html = page(http, url.clone()).await?;
+        let data = json_after(&html, "data-sjs>");
         if let Some(code) = code {
-            let asked = one(&data, code).ok_or_else(|| SondeError::not_found("post", code))?;
-            return Ok(vec![asked]);
+            let mut asked = one(&data, code).ok_or_else(|| SondeError::not_found("post", code))?;
+            let replies = replies(&data, &asked);
+            let count = asked.fields.get("comments").and_then(Value::as_u64);
+            asked.cut = limit != Some(0) && count > Some(replies.len() as u64);
+            return Ok([asked].into_iter().chain(replies).collect());
         }
-        let about = profile(&data, name).ok_or_else(|| SondeError::not_found("profile", name))?;
-        Ok(std::iter::once(about)
-            .chain(posts(&data).into_iter().flatten())
-            .collect())
+        let mut about =
+            profile(&data, name).ok_or_else(|| SondeError::not_found("profile", name))?;
+        let (posts, cut) = latest(http, &html, &data, limit.unwrap_or(0)).await;
+        about.cut = cut;
+        Ok([about].into_iter().chain(posts).collect())
     }
 }
 
@@ -144,6 +254,30 @@ mod tests {
         assert_eq!(got.url, "https://www.threads.com/@ada/post/asked");
         assert_eq!(got.fields["likes"], 3);
         assert!(one(&[page], "other").is_none());
+    }
+
+    #[test]
+    fn replies_and_the_query_for_more_posts() {
+        let reply = json!({"code": "r", "user": {"username": "bob"}, "caption": {"text": "Yes"},
+            "text_post_app_info": {"direct_reply_count": 2}});
+        let page = json!({"media": {"code": "asked", "user": {"username": "ada"},
+            "text_post_app_info": {"direct_replies": {"edges": [
+                {"node": {"posts": {"edges": [{"node": reply}]}}}]}}}});
+        let data = std::slice::from_ref(&page);
+        let asked = one(data, "asked").unwrap();
+        let got = replies(data, &asked);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].fields["parent_url"], asked.url);
+        assert_eq!(got[0].fields["replies"], 2);
+
+        let html = r#"[{"queryID":"1","variables":{"a":1},"queryName":"Other"},
+            {"queryID":"2","variables":{"first":4},"queryName":"BarcelonaProfileThreadsTabQuery"}]"#;
+        assert_eq!(query(html), Some(("2".into(), json!({"first": 4}))));
+        assert_eq!(query("\"queryID\":\""), None);
+
+        let list = json!({"quoted": {"page_info": {"has_previous_page": false}},
+            "mediaData": {"page_info": {"has_next_page": true, "end_cursor": "c"}}});
+        assert_eq!(next(&list), Some("c".into()));
     }
 
     #[test]

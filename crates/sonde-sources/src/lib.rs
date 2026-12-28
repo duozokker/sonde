@@ -42,7 +42,7 @@ mod youtube;
 
 pub use email::email;
 
-use futures_util::future::join_all;
+use futures_util::{StreamExt as _, future::join_all, stream};
 use serde_json::{Value, json};
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
@@ -57,6 +57,34 @@ use tokio::time::timeout;
 
 /// The slowest source must not hold up the others for longer.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The sites of the sources of posts, by source, and what the address of a single post there
+/// contains. Where a source cannot search its site itself, web search looks for these.
+const SITES: [(&str, &[&str], &[&str]); 12] = [
+    ("bluesky", &["bsky.app"], &["/post/"]),
+    (
+        "facebook",
+        &["facebook.com"],
+        &["/posts/", "/videos/", "/reel/"],
+    ),
+    ("hackernews", &["news.ycombinator.com"], &["/item"]),
+    ("instagram", &["instagram.com"], &["/p/", "/reel/"]),
+    ("linkedin", &["linkedin.com"], &["/posts/", "/feed/update/"]),
+    ("mastodon", &["mastodon.social"], &["/@"]),
+    ("reddit", &["reddit.com"], &["/comments/"]),
+    ("telegram", &["t.me"], &["/"]),
+    ("threads", &["threads.com", "threads.net"], &["/post/"]),
+    ("tiktok", &["tiktok.com"], &["/video/"]),
+    ("x", &["x.com", "twitter.com"], &["/status/"]),
+    (
+        "youtube",
+        &["youtube.com", "youtu.be"],
+        &["/watch", "/shorts/"],
+    ),
+];
+/// Posts read at once, and how long their list waits for them.
+const READERS: usize = 10;
+const READING: Duration = Duration::from_millis(2_500);
 
 pub struct Sources {
     list: Vec<Box<dyn Source>>,
@@ -135,7 +163,7 @@ impl Sources {
             .iter()
             .filter(|s| wanted(s.as_ref(), req))
             .map(|s| async {
-                let answer = timeout(PATIENCE, s.find(req, &*self.http)).await;
+                let answer = timeout(PATIENCE, self.ask(s.as_ref(), req)).await;
                 let late = || Err(SondeError::timeout(s.name(), PATIENCE.as_millis() as u64));
                 (s.name(), answer.unwrap_or_else(|_| late()))
             });
@@ -146,7 +174,19 @@ impl Sources {
         let mut lists = Vec::new();
         for (name, answer) in join_all(asked).await {
             match answer {
-                Ok(records) => {
+                Ok((records, true)) => {
+                    response.engines_failed.push(EngineFailure {
+                        engine: name.to_owned(),
+                        error: SondeError::new(
+                            ErrorCode::LoginRequired,
+                            "found by web search, not by the site's own; there are more",
+                        )
+                        .with_fix("For the newest, scrape a profile, community or hashtag."),
+                    });
+                    response.engines_used.push(name.to_owned());
+                    lists.push((name, records));
+                }
+                Ok((records, false)) => {
                     if records.len() < req.max_results && records.iter().any(|r| r.cut) {
                         response.engines_failed.push(EngineFailure {
                             engine: name.to_owned(),
@@ -172,6 +212,11 @@ impl Sources {
                     .with_fix("Use another topic, or drop the engine names."),
             });
         }
+        if req.topic == SearchTopic::Post {
+            for (_, records) in &mut lists {
+                records.retain(|r| is_new_enough(r, req));
+            }
+        }
         response.results = merged(lists);
         response
             .results
@@ -179,11 +224,114 @@ impl Sources {
         response.response_time_ms = started.elapsed().as_millis() as u64;
         Ok(response)
     }
+
+    /// What the source finds, and whether that came from web search because its site has no
+    /// search for visitors.
+    async fn ask(
+        &self,
+        source: &dyn Source,
+        req: &SearchRequest,
+    ) -> SondeResult<(Vec<Record>, bool)> {
+        let own = if source.topics().contains(&req.topic) {
+            Some(source.find(req, &*self.http).await)
+        } else {
+            None
+        };
+        match own {
+            Some(Ok(records)) if !records.is_empty() || req.topic != SearchTopic::Post => {
+                Ok((records, false))
+            }
+            Some(Err(e)) if req.topic != SearchTopic::Post => Err(e),
+            // Without a site to look at, the other sources answer.
+            Some(answer) if req.include_domains.is_empty() => answer.map(|r| (r, false)),
+            _ => Ok((self.posts_by_web(source, req).await?, true)),
+        }
+    }
+
+    /// Posts that web search knows of, each read from its own page. One that cannot be read
+    /// keeps what the search engine said about it.
+    async fn posts_by_web(
+        &self,
+        source: &dyn Source,
+        req: &SearchRequest,
+    ) -> SondeResult<Vec<Record>> {
+        let (_, sites, marks) = site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
+        let mut ask = SearchRequest::new(&req.query);
+        ask.max_results = SearchTopic::General.max_results();
+        ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
+        ask.exclude_domains.clone_from(&req.exclude_domains);
+        ask.time_range = req.time_range;
+        let found = self.web.search(&ask).await?;
+        // Nothing from one engine while others are blocked does not mean that there is nothing.
+        if let ([], Some(blocked)) = (&found.results[..], found.engines_failed.first()) {
+            return Err(blocked.error.clone());
+        }
+        let hits = found.results.into_iter();
+        let posts = hits.filter_map(|hit| {
+            let url = Url::parse(&hit.url).ok()?;
+            let post = marks.iter().any(|m| url.path().contains(m)) && source.reads(&url);
+            post.then_some((url, hit))
+        });
+        let read = |(url, hit): (Url, SearchHit)| async move {
+            let read = timeout(READING, source.read(&url, None, &*self.http)).await;
+            let snippet = Record {
+                topic: SearchTopic::Post,
+                title: hit.title,
+                url: hit.url,
+                text: hit.snippet,
+                published_date: hit.published_date,
+                ..Record::default()
+            };
+            match read {
+                Ok(Ok(records)) => records.into_iter().next(),
+                Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
+                _ => Some(snippet),
+            }
+        };
+        let posts = stream::iter(posts).map(read).buffered(READERS);
+        let posts = posts.filter_map(|r| async { r.filter(|r| r.topic == SearchTopic::Post) });
+        Ok(posts.take(req.max_results).collect().await)
+    }
+}
+
+type Site = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+fn site_of(source: &dyn Source) -> Option<Site> {
+    SITES.into_iter().find(|(name, ..)| *name == source.name())
+}
+
+/// `host` is one of the domains, or below one.
+fn is_at(host: &str, domains: &[String]) -> bool {
+    domains.iter().any(|d| {
+        let d = d.trim().trim_start_matches("www.").to_lowercase();
+        host.strip_suffix(&*d)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
 }
 
 fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
-    source.topics().contains(&req.topic)
-        && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
+    let named = req.engines.is_empty() || req.engines.iter().any(|e| e == source.name());
+    let answers = source.topics().contains(&req.topic);
+    if req.topic != SearchTopic::Post {
+        return named && answers;
+    }
+    let sites = site_of(source).map_or(&[][..], |(_, sites, _)| sites);
+    let asked = |domains: &[String]| sites.iter().any(|s| is_at(s, domains));
+    let here = match req.include_domains[..] {
+        [] => answers || !req.engines.is_empty(),
+        _ => asked(&req.include_domains),
+    };
+    named && here && !asked(&req.exclude_domains)
+}
+
+/// Whether a post is as new as was asked for. One without a date may be.
+fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
+    let oldest = req.time_range.and_then(web::since);
+    !matches!((&oldest, &record.published_date), (Some(oldest), Some(date)) if date < oldest)
 }
 
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,
