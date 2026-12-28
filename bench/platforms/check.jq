@@ -21,11 +21,11 @@ def wanted: {
 | ($got | map(.published_date | select(.))) as $times
 | [
     if $expect[:1] == "!" then # `!login_required`: the honest answer is a refusal
-        ($a.challenge.kind // $a.error.code // $a.code // "nothing") as $why
+        ($a.challenge.kind // $a.error.code // "nothing") as $why
         | select($why | test($expect[1:]) | not) | "said \($why)"
     else
         (select($all == [] and ($a.page.markdown // "") == "")
-            | $a.challenge.kind // $a.error.code // $a.code // "no answer"),
+            | $a.challenge.kind // $a.error.code // $a.engines_failed[0].error.message // "no answer"),
         (($got | map(known) | join("\n")) as $text
             | if $all == [] then $a.page.markdown // "" else $text end
             | select($text != "" or ($is_list | not))

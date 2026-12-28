@@ -196,6 +196,10 @@ impl SearchEngine for Web {
         };
         Ok(SearchResponse {
             results: self.0.iter().map(hit).collect(),
+            engines_failed: vec![EngineFailure {
+                engine: "other".into(),
+                error: SondeError::new(ErrorCode::Forbidden, "blocked"),
+            }],
             ..SearchResponse::default()
         })
     }
@@ -234,6 +238,8 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
     assert_eq!(s.search(&req).await.unwrap().results.len(), 2);
     req.time_range = Some(sonde_proto::TimeRange::Year);
     assert_eq!(s.search(&req).await.unwrap().results.len(), 1);
+    s.web = Arc::new(Web(Vec::new()));
+    assert_eq!(s.search(&req).await.unwrap_err().code, ErrorCode::Forbidden);
 }
 
 #[test]

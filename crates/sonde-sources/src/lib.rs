@@ -260,7 +260,12 @@ impl Sources {
         ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
         ask.exclude_domains.clone_from(&req.exclude_domains);
         ask.time_range = req.time_range;
-        let hits = self.web.search(&ask).await?.results.into_iter();
+        let found = self.web.search(&ask).await?;
+        // Nothing from one engine while others are blocked does not mean that there is nothing.
+        if let ([], Some(blocked)) = (&found.results[..], found.engines_failed.first()) {
+            return Err(blocked.error.clone());
+        }
+        let hits = found.results.into_iter();
         let posts = hits.filter_map(|hit| {
             let url = Url::parse(&hit.url).ok()?;
             let post = marks.iter().any(|m| url.path().contains(m)) && source.reads(&url);
