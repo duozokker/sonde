@@ -15,7 +15,7 @@ jobs:
         include:
           - { os: ubuntu-22.04, target: x86_64-linux }
           - { os: ubuntu-22.04-arm, target: aarch64-linux }
-          - { os: macos-26, target: aarch64-macos }
+          - { os: macos-15, target: aarch64-macos }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
