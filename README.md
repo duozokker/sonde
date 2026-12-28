@@ -4,6 +4,9 @@ Web search, scraping, crawling and real browser sessions from one self-hosted Ru
 binary. Agents use it over MCP, scripts over the command line or REST, and existing
 Tavily, Firecrawl and Browserbase clients by changing their base URL.
 
+[Watch the 36 second film](https://github.com/duozokker/sonde/releases/latest/download/contact.mp4),
+written in Bloodshot. Its source is in [trailer/](trailer/README.md).
+
 - **Search** asks several engines at once and merges the rankings. No API key needed.
   Engines often refuse datacenter addresses, so the Docker setup starts a private SearXNG
   next to Sonde; Brave, Serper or a proxy work too.
@@ -19,12 +22,17 @@ Tavily, Firecrawl and Browserbase clients by changing their base URL.
 
 ## Start
 
+Download a build for `x86_64-linux`, `aarch64-linux` or `aarch64-macos`:
+
 ```sh
-cargo build --release --locked -p sonde-cli   # Rust 1.100, cmake, clang
-./target/release/sonde scrape https://example.com
-./target/release/sonde search "rust http client"
-./target/release/sonde install                # registers MCP with your coding agents
+curl -L https://github.com/duozokker/sonde/releases/latest/download/sonde-x86_64-linux.tar.gz | tar xz
+cd sonde-x86_64-linux
+./sonde scrape https://example.com
+./sonde search "rust http client"
+./sonde install                               # registers MCP with your coding agents
 ```
+
+Or build it with Rust 1.100, cmake and clang: `cargo build --release --locked -p sonde-cli`.
 
 Browser features need Chromium or Chrome on the machine. Sonde finds a normal install
 or one from Playwright; `SONDE_CHROMIUM_PATH` names another.
