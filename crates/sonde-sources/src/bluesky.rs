@@ -1,7 +1,7 @@
 //! Bluesky profiles, posts with replies, and post search, from its public API.
 
 use crate::embedded::{headline, host, path};
-use crate::web::{api as json, fields, text as str_at, with_query as link};
+use crate::web::{api as json, fields, since, text as str_at, with_query as link};
 use serde_json::Value;
 use sonde_proto::{
     Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
@@ -105,11 +105,14 @@ impl Source for Bluesky {
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let limit = req.max_results.clamp(1, 100).to_string();
-        let query = [
+        let mut query = vec![
             ("q", req.query.as_str()),
             ("sort", "top"),
             ("limit", &limit),
         ];
+        let since = req.time_range.and_then(since);
+        let since = since.map(|day| format!("{day}T00:00:00Z"));
+        query.extend(since.as_deref().map(|time| ("since", time)));
         let found = json(http, link(SEARCH, &query)?).await?;
         let posts = found["posts"].as_array().into_iter().flatten();
         Ok(posts.filter_map(post).collect())

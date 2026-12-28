@@ -34,7 +34,6 @@ fn records(html: &str, url: &Url) -> Vec<Record> {
         ]),
         ..Record::default()
     }];
-    // Who wrote a review says nothing about the company, so the name stays out.
     for review in props["reviews"].as_array().into_iter().flatten() {
         let text = str_at(review, "/text");
         out.push(Record {
@@ -50,7 +49,11 @@ fn records(html: &str, url: &Url) -> Vec<Record> {
             text: text.to_owned(),
             published_date: review["dates"]["publishedDate"].as_str().map(str::to_owned),
             fields: fields([
+                ("parent_url", url.as_str().into()),
+                ("author", review["consumer"]["displayName"].clone()),
                 ("rating", review["rating"].clone()),
+                ("owner_reply", review["reply"]["message"].clone()),
+                ("lang", review["language"].clone()),
                 ("likes", review["likes"].clone()),
             ]),
             ..Record::default()
@@ -89,7 +92,9 @@ mod tests {
         assert_eq!(got[0].fields["reviews"], 300);
         assert_eq!(got[1].title, "Cannot recover account");
         assert_eq!(got[1].fields["rating"], 1);
-        assert!(!got[1].fields.contains_key("author"));
+        assert_eq!(got[1].fields["author"], "Ada Example");
+        assert_eq!(got[1].fields["owner_reply"], "Please write to us.");
+        assert_eq!(got[1].fields["parent_url"], url.as_str());
         assert!(Trustpilot.parse(&url, "<html></html>").is_empty());
     }
 }

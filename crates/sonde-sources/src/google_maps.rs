@@ -1,6 +1,9 @@
-//! Google Maps places without a browser. Ported from gosom/google-maps-scraper (MIT).
+//! Google Maps places and their reviews without a browser. Places ported from
+//! gosom/google-maps-scraper (MIT), reviews from YasogaN/google-maps-review-scraper (MIT).
 
+use crate::embedded::{headline, prose, unix};
 use crate::web;
+use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sonde_proto::{
@@ -9,6 +12,9 @@ use sonde_proto::{
 };
 
 const PER_PAGE: usize = 20;
+/// Google takes four seconds for each answer, however long the list is.
+const REVIEWS: usize = 50;
+const REVIEW_PAGES: usize = 4;
 
 pub(crate) struct GoogleMaps;
 
@@ -60,7 +66,7 @@ fn place(b: &Value) -> Option<Record> {
     Some(Record {
         topic: SearchTopic::Place,
         title: title.into(),
-        url: format!("https://www.google.com/maps?cid={id}"),
+        url: link(id),
         text: web::text(b, "/32/1/1").into(),
         published_date: None,
         fields: web::fields([
@@ -120,7 +126,7 @@ impl Source for GoogleMaps {
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let landed = if is_shared(url) {
@@ -128,23 +134,145 @@ impl Source for GoogleMaps {
         } else {
             url.clone()
         };
-        let number = number(&landed);
-        let query = match &number {
-            Some(number) => {
-                let map = [("cid", number.as_str()), ("hl", "en"), ("output", "embed")];
-                let map = web::with_query("https://www.google.com/maps", &map)?;
-                embedded(&String::from_utf8_lossy(&web::page(http, map).await?.body))
-            }
-            None => shown(&landed),
-        };
-        let query = query.ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
+        let wanted = limit.unwrap_or(0);
+        if let Some(id) = number(&landed) {
+            let (place, list) = tokio::join!(
+                self.numbered(id, http),
+                reviews(id, order(url), wanted, http)
+            );
+            return Ok(with_reviews(place?, list));
+        }
+        let query =
+            shown(&landed).ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
         let mut found = self.find(&SearchRequest::new(query), http).await?;
         // A search for the name also finds its neighbours.
-        if number.is_some() || landed.path().starts_with("/maps/place") {
-            found.truncate(1);
+        if landed.path().starts_with("/maps/place") && !found.is_empty() {
+            let place = found.swap_remove(0);
+            let id = Url::parse(&place.url).ok().and_then(|u| number(&u));
+            let list = reviews(id.unwrap_or_default(), order(url), wanted, http).await;
+            return Ok(with_reviews(place, list));
         }
         Ok(found)
     }
+}
+
+impl GoogleMaps {
+    /// The place with this number, by way of its name and address.
+    async fn numbered(&self, id: u64, http: &dyn Fetcher) -> SondeResult<Record> {
+        let number = id.to_string();
+        let map = [("cid", number.as_str()), ("hl", "en"), ("output", "embed")];
+        let map = web::with_query("https://www.google.com/maps", &map)?;
+        let html = web::page(http, map).await?.body;
+        let (name, known) = embedded(&String::from_utf8_lossy(&html), id)
+            .ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
+        let found = self.find(&SearchRequest::new(name), http).await;
+        // Another branch may come first.
+        let same = found.unwrap_or_default().into_iter();
+        Ok({ same }.find(|r| r.url == known.url).unwrap_or(known))
+    }
+}
+
+/// The public link to a place.
+fn link(id: u64) -> String {
+    format!("https://www.google.com/maps?cid={id}")
+}
+
+fn with_reviews(mut place: Record, list: SondeResult<(Vec<Record>, bool)>) -> Vec<Record> {
+    let (mut list, more) = list.unwrap_or_else(|_| (Vec::new(), true));
+    place.cut = more;
+    list.insert(0, place);
+    list
+}
+
+/// `sort=lowest`, `highest` or `relevant` in the address of the place; newest first without.
+fn order(url: &Url) -> u8 {
+    let sort = url.query_pairs().find(|(k, _)| k == "sort");
+    match sort.as_ref().map(|(_, v)| &**v) {
+        Some("relevant") => 1,
+        Some("highest") => 3,
+        Some("lowest") => 4,
+        _ => 2,
+    }
+}
+
+/// The list below a place on Google's search page, and whether it goes on.
+async fn reviews(
+    place: u64,
+    order: u8,
+    wanted: usize,
+    http: &dyn Fetcher,
+) -> SondeResult<(Vec<Record>, bool)> {
+    let mut found = Vec::new();
+    let mut next = Value::Null;
+    for _ in 0..REVIEW_PAGES {
+        if found.len() >= wanted {
+            return Ok((found, false));
+        }
+        let count = (wanted - found.len()).min(REVIEWS);
+        let mut ask = vec![Value::Null; 20];
+        ask[1] = order.into();
+        ask[9] = count.into();
+        ask[11] = json!([format!("0x0:{place:#x}")]);
+        ask[19] = next;
+        let mut outer = vec![Value::Null; 9];
+        outer.push(ask.into());
+        let ask = json!([null, outer]).to_string();
+        let query = [("msc", "gwsrpc"), ("hl", "en"), ("reqpld", &ask)];
+        let url = web::with_query(
+            "https://www.google.com/httpservice/web/PrivateLocalSearchUiDataService/GetLocalBoqProxy",
+            &query,
+        )?;
+        let got = web::page(http, url).await?;
+        let (list, more) = review_list(&String::from_utf8_lossy(&got.body), place)?;
+        found.extend(list);
+        if more.is_null() {
+            return Ok((found, false));
+        }
+        next = more;
+    }
+    Ok((found, true))
+}
+
+/// The reviews in one answer and the mark of the next.
+fn review_list(body: &str, place: u64) -> SondeResult<(Vec<Record>, Value)> {
+    let json = body.split_once('\n').map_or("", |(_, json)| json);
+    let answer = web::parse(json.as_bytes())?;
+    let list = answer.pointer("/1/10").unwrap_or(&Value::Null);
+    let found = list[2].as_array().into_iter().flatten();
+    let found = found.filter_map(|r| review(r, place)).collect();
+    Ok((found, list[6].clone()))
+}
+
+fn review(r: &Value, place: u64) -> Option<Record> {
+    let rating = r[1].as_u64()?;
+    let millis: i64 = web::text(r, "/2/2").parse().ok()?;
+    let text = prose(web::text(r, "/27"));
+    let images = r[14].as_array().into_iter().flatten();
+    let images: Vec<_> = images
+        .filter_map(|i| Some(json!({"type": "image", "url": i[0].as_str()?})))
+        .collect();
+    Some(Record {
+        topic: SearchTopic::Post,
+        title: match headline(&text) {
+            line if line.is_empty() => format!("{rating} of 5 stars"),
+            line => line,
+        },
+        url: match web::text(r, "/12") {
+            "" => link(place),
+            url => url.to_owned(),
+        },
+        text,
+        published_date: unix(&json!(millis / 1000)),
+        fields: web::fields([
+            ("parent_url", link(place).into()),
+            ("author", r[3][0].clone()),
+            ("rating", rating.into()),
+            ("owner_reply", prose(web::text(r, "/4/2")).into()),
+            ("lang", r[26].clone()),
+            ("media", images.into()),
+        ]),
+        ..Record::default()
+    })
 }
 
 /// From the share button. Says nothing about the place until it is followed.
@@ -163,18 +291,59 @@ fn is_google(url: &Url) -> bool {
         || host.starts_with("google.") && url.path().starts_with("/maps")
 }
 
-/// The place in `maps?cid=1`, as search results link to it.
-fn number(url: &Url) -> Option<String> {
-    let (_, number) = url.query_pairs().find(|(k, _)| k == "cid")?;
-    let ours = is_google(url) && number.bytes().all(|b| b.is_ascii_digit());
-    ours.then(|| number.into_owned())
+/// The number of the place, which every link to a single one holds in some form: `cid=255`,
+/// `0x<area>:0xff` in the path or `ftid`, or a place id that encodes both halves.
+fn number(url: &Url) -> Option<u64> {
+    let local = url.host_str() == Some("search.google.com") && url.path().starts_with("/local/");
+    if !local && !is_google(url) {
+        return None;
+    }
+    let hex = |text: &str| u64::from_str_radix(text.split_once(":0x")?.1, 16).ok();
+    let named = url.query_pairs().find_map(|(key, value)| match &*key {
+        "cid" => value.parse().ok(),
+        "ftid" => hex(&value),
+        "q" => place_id(value.strip_prefix("place_id:")?),
+        "query_place_id" | "placeid" | "place_id" => place_id(&value),
+        _ => None,
+    });
+    named.or_else(|| {
+        let path = percent_encoding::percent_decode_str(url.as_str()).decode_utf8_lossy();
+        let id = path.split_once("!1s0x")?.1;
+        hex(id.split(['!', '?', '&', '/']).next()?)
+    })
 }
 
-/// Name and address in the small map for other sites.
-fn embedded(html: &str) -> Option<String> {
+/// `ChIJ…` is a message with two fixed numbers; the second one is the place.
+fn place_id(id: &str) -> Option<u64> {
+    let bytes = BASE64_URL_SAFE_NO_PAD.decode(id).ok()?;
+    match bytes.get(..20)? {
+        [10, 18, 9, area_and_place @ ..] if area_and_place[8] == 17 => {
+            let place = area_and_place[9..].try_into().ok()?;
+            Some(u64::from_le_bytes(place))
+        }
+        _ => None,
+    }
+}
+
+/// Name and address in the small map for other sites, and the little that it says itself.
+fn embedded(html: &str, id: u64) -> Option<(String, Record)> {
     let map = web::between(html, "initEmbed(", ");\n")?;
     let map = web::parse(map.as_bytes()).ok()?;
-    Some(map.pointer("/21/3/0/1")?.as_str()?.to_owned())
+    let place = map.pointer("/21/3")?;
+    let lines = place[2].as_array().into_iter().flatten();
+    let address: Vec<_> = lines.filter_map(Value::as_str).collect();
+    let known = Record {
+        topic: SearchTopic::Place,
+        title: web::text(place, "/1").to_owned(),
+        url: link(id),
+        fields: web::fields([
+            ("address", address.join(", ").into()),
+            ("lat", place[0][2][0].clone()),
+            ("lon", place[0][2][1].clone()),
+        ]),
+        ..Record::default()
+    };
+    Some((place[0][1].as_str()?.to_owned(), known))
 }
 
 /// What `/maps/search/<query>`, `/maps/place/<name>` and `/maps?q=<query>` show.
@@ -245,6 +414,10 @@ mod tests {
             ("https://www.google.com/maps?cid=255", true),
             ("https://maps.google.com/?cid=255", true),
             ("https://www.google.com/maps?cid=x", false),
+            (
+                "https://search.google.com/local/reviews?placeid=ChIJiQnyVcZRqEcRY0xnhE77uyY",
+                true,
+            ),
             ("https://goo.gl/abc", false),
         ] {
             assert_eq!(
@@ -253,8 +426,93 @@ mod tests {
                 "{link}"
             );
         }
-        let place = r#"[["1", "Muster GmbH, Ring 1"], "Muster GmbH"]"#;
+        let place = r#"[["1", "Muster GmbH, Ring 1", [47.9, 7.8]], "Muster GmbH", ["Ring 1"]]"#;
         let html = format!("initEmbed([{}[0,0,0,{place}]]);\n", "0,".repeat(21));
-        assert_eq!(embedded(&html).as_deref(), Some("Muster GmbH, Ring 1"));
+        let (name, known) = embedded(&html, 255).unwrap();
+        assert_eq!(name, "Muster GmbH, Ring 1");
+        assert_eq!(known.fields["address"], "Ring 1");
+        assert_eq!(known.fields["lat"], 47.9);
+    }
+
+    #[test]
+    fn every_link_holds_the_number_of_the_place() {
+        for link in [
+            "https://www.google.com/maps?cid=2791100708733537379",
+            "https://www.google.de/maps/place/Tor/@52.5,13.3,17z/data=!3m1!4b1!4m6!3m5!1s0x47a851c655f20989:0x26bbfb4e84674c63!8m2",
+            "https://www.google.com/maps/place/Tor/data=!4m2!3m1!1s0x47a851c655f20989%3A0x26bbfb4e84674c63?hl=de",
+            "https://maps.google.com/?ftid=0x47a851c655f20989:0x26bbfb4e84674c63",
+            "https://www.google.com/maps/place/?q=place_id:ChIJiQnyVcZRqEcRY0xnhE77uyY",
+            "https://www.google.com/maps/search/?api=1&query=Tor&query_place_id=ChIJiQnyVcZRqEcRY0xnhE77uyY",
+        ] {
+            let url = Url::parse(link).unwrap();
+            assert_eq!(number(&url), Some(0x26bb_fb4e_8467_4c63), "{link}");
+        }
+        for id in [
+            "",
+            "ChIJ",
+            "GhIJ_7BR6RwYSkARYDKfvE46G0A",
+            "ChIJiQnyVcZRqEcRY0xnhE77",
+        ] {
+            assert_eq!(place_id(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn reviews_with_and_without_a_text() {
+        let mut full = vec![Value::Null; 49];
+        full[1] = json!(4);
+        full[2] = json!(["2 months ago", null, "1791273245143"]);
+        full[3] = json!(["Kim M."]);
+        full[4] = json!([null, "a month ago", "Danke!<br>Ihr Team"]);
+        full[14] = json!([["https://images.example/1"]]);
+        full[26] = json!("de");
+        full[27] = json!("Gute Lage<br>und ruhig");
+        let mut bare = full.clone();
+        (bare[1], bare[27]) = (json!(1), json!(""));
+        let list = json!([
+            null,
+            [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                [null, null, [full, bare, [null]], 0, 0, 0, "next"]
+            ]
+        ]);
+        let (got, next) = review_list(&format!(")]}}'\n{list}"), 255).unwrap();
+        assert_eq!((got.len(), next), (2, json!("next")));
+        assert_eq!(got[0].text, "Gute Lage\nund ruhig");
+        assert_eq!(
+            got[0].published_date.as_deref(),
+            Some("2026-10-06T07:54:05Z")
+        );
+        for (field, value) in [
+            ("author", json!("Kim M.")),
+            ("rating", json!(4)),
+            ("owner_reply", json!("Danke!\nIhr Team")),
+            ("parent_url", json!("https://www.google.com/maps?cid=255")),
+            (
+                "media",
+                json!([{"type": "image", "url": "https://images.example/1"}]),
+            ),
+        ] {
+            assert_eq!(got[0].fields[field], value, "{field}");
+        }
+        assert_eq!(got[1].title, "1 of 5 stars");
+        assert!(review_list("<html>", 1).is_err());
+        assert!(review_list(")]}'\n[null,[]]", 1).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn the_address_asks_for_an_order() {
+        let order =
+            |q: &str| order(&Url::parse(&format!("https://google.com/maps?cid=1{q}")).unwrap());
+        assert_eq!(["", "&sort=lowest", "&sort=highest"].map(order), [2, 4, 3]);
     }
 }

@@ -5,7 +5,7 @@ use crate::web::{self, api as json, fields, text as str_at, with_query as link};
 use serde_json::Value;
 use sonde_proto::{
     BrowserProfile, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError,
-    SondeResult, Source, Url, async_trait,
+    SondeResult, Source, Url, Utc, async_trait,
 };
 
 pub(crate) struct HackerNews;
@@ -92,10 +92,16 @@ impl Source for HackerNews {
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let limit = req.max_results.clamp(1, 100).to_string();
+        let after = req
+            .time_range
+            .map(web::days)
+            .map_or(0, |days| Utc::now().timestamp() - i64::from(days) * 86_400);
+        let after = format!("created_at_i>{after}");
         let query = [
             ("query", req.query.as_str()),
             ("tags", "story"),
             ("hitsPerPage", &limit),
+            ("numericFilters", &after),
         ];
         let mut ask = FetchRequest::new(link(&format!("{API}search"), &query)?);
         ask.profile = BrowserProfile::Raw;
