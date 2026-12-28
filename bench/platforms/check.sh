@@ -34,13 +34,14 @@ rows() { # the lines for "youtube" or "youtube/post"
     awk -v p="${1%%/*}" -v c="${1#"${1%%/*}"}" \
         '!/^#/ && $1 == p && (c == "" || c == "/" $2)' "${PAGES:-pages.txt}"
 }
-"${SONDE_BIN:-sonde}" status --json | jq -r '"Sonde \(.health.version // "not running") at \(.url)\n"'
+("${SONDE_BIN:-sonde}" status --json || true) | jq -r '"Sonde \(.health.version // "not running") at \(.url)\n"'
 wanted=("$@")
 [ $# -gt 0 ] || mapfile -t wanted < <(awk '!/^#/ && NF && !seen[$1]++ {print $1}' "${PAGES:-pages.txt}")
 for part in "${wanted[@]}"; do
     # At most four questions at once per platform.
-    rows "$part" | sed -E 's/^(\S+) +(\S+) +(\S+) +(\S+) +(.*)$/\1\x00\2\x00\3\x00\4\x00\5/' |
-        tr '\n' '\0' | xargs -0 -r -n 5 -P 4 bash -c 'one "$@"' _ &
+    rows "$part" | while read -r platform cell n target expect; do
+        printf '%s\0' "$platform" "$cell" "$n" "$target" "$expect"
+    done | xargs -0 -r -n 5 -P 4 bash -c 'one "$@"' _ &
 done
 wait
 

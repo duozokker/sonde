@@ -211,8 +211,10 @@ impl Sources {
                     .with_fix("Use another topic, or drop the engine names."),
             });
         }
-        for (_, records) in &mut lists {
-            records.retain(|r| fits(r, req));
+        if req.topic == SearchTopic::Post {
+            for (_, records) in &mut lists {
+                records.retain(|r| is_new_enough(r, req));
+            }
         }
         response.results = merged(lists);
         response
@@ -320,17 +322,10 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
     named && here && !asked(&req.exclude_domains)
 }
 
-/// Whether a post is from the sites and the time that were asked for.
-fn fits(record: &Record, req: &SearchRequest) -> bool {
-    if req.topic != SearchTopic::Post {
-        return true;
-    }
-    let url = Url::parse(&record.url).ok();
-    let host = url.as_ref().and_then(Url::host_str).unwrap_or_default();
+/// Whether a post is as new as was asked for. One without a date may be.
+fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
     let oldest = req.time_range.and_then(web::since);
-    let old = matches!((&oldest, &record.published_date), (Some(o), Some(d)) if d < o);
-    !old && !is_at(host, &req.exclude_domains)
-        && (req.include_domains.is_empty() || is_at(host, &req.include_domains))
+    !matches!((&oldest, &record.published_date), (Some(oldest), Some(date)) if date < oldest)
 }
 
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,

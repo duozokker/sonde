@@ -229,6 +229,9 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
     assert_eq!(found.results[1].snippet, "snippet");
     // Never without saying that there is more.
     assert_eq!(found.engines_failed[0].engine, "x");
+    // The old name of a site finds what is under the new one.
+    req.include_domains = vec!["twitter.com".into()];
+    assert_eq!(s.search(&req).await.unwrap().results.len(), 2);
     req.time_range = Some(sonde_proto::TimeRange::Year);
     assert_eq!(s.search(&req).await.unwrap().results.len(), 1);
 }
