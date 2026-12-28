@@ -51,7 +51,7 @@ impl SearxngEngine {
                     "categories",
                     match req.topic {
                         SearchTopic::News => "news",
-                        SearchTopic::General | SearchTopic::Finance => "general",
+                        _ => "general",
                     },
                 );
             if page > 1 {

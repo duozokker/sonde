@@ -202,6 +202,7 @@ impl Client {
                 .chain(raw.sources)
                 .collect(),
                 raw_content: None,
+                fields: Default::default(),
             })
             .collect();
         Ok(SearchResponse {

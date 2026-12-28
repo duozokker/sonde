@@ -40,10 +40,10 @@ use politeness::{HostLimiter, Slots};
 use scrape::{Pipeline, millis};
 use sha2::{Digest, Sha256};
 use sonde_proto::{
-    BrowserPool, ChallengeKind, ChallengeVerdict, CrawlChanges, CrawlJob, CrawlJobStatus,
-    CrawlPage, CrawlRequest, Crawler, EgressGuard, ErrorCode, ExtractFormat, ExtractedPage,
-    Extractor, Fetcher, MapRequest, MapResponse, Record, RenderMode, ScrapeRequest, ScrapeResponse,
-    SondeError, SondeResult, async_trait, new_id,
+    BrowserPool, ChallengeVerdict, CrawlChanges, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest,
+    Crawler, EgressGuard, ErrorCode, ExtractFormat, ExtractedPage, Extractor, Fetcher, MapRequest,
+    MapResponse, Record, RenderMode, ScrapeRequest, ScrapeResponse, SondeError, SondeResult,
+    async_trait, new_id,
 };
 use sonde_sources::Sources;
 use std::{
