@@ -310,6 +310,7 @@ async fn dispatch(
             req.max_results = a.max;
             req.search_depth = a.depth.into();
             req.topic = a.topic;
+            req.time_range = a.time_range;
             req.location = a.location;
             req.include_suggestions = a.suggest;
             req.rank_of = a.rank_of;
