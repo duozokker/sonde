@@ -391,6 +391,7 @@ async fn renders_run_scripts_in_a_clean_context() {
         wait_ms: 0,
         timeout_ms: 30_000,
         solve_challenges: false,
+        via_fallback: false,
     };
     let headers = [
         ("X-Key", "k1"),
@@ -639,6 +640,7 @@ async fn captcha_solutions_reach_the_page() {
         wait_ms: 0,
         timeout_ms: 30_000,
         solve_challenges,
+        via_fallback: false,
     };
     let unconfigured = w.pool.render(request("/form", true)).await.unwrap_err();
     assert_eq!(unconfigured.code, ErrorCode::NotConfigured);
@@ -675,5 +677,53 @@ async fn captcha_solutions_reach_the_page() {
     let nowhere = w.pool.render(request("/nowhere", true)).await.unwrap_err();
     assert_eq!(nowhere.code, ErrorCode::CaptchaFailed);
     assert!(asked().is_empty(), "nothing to hand a solution to");
+    w.finish().await;
+}
+
+static HEAVY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn gallery(path: &str, _: &str) -> (String, String) {
+    if path != "/" {
+        HEAVY.lock().unwrap().push(path.to_owned());
+        return html("");
+    }
+    html(
+        "<style>@font-face{font-family:f;src:url(/f.woff2)} p{font-family:f}</style>\
+         <p id=p>text</p><video src=/v.mp4 autoplay muted></video>\
+         <img src=/a.png onload=\"p.textContent='loaded'\" onerror=\"this.src='/none.png'\">",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renders_leave_out_images_media_and_fonts() {
+    let Some(w) = world(gallery).await else {
+        return;
+    };
+    let request = RenderRequest {
+        url: Url::parse("http://gallery.example/").unwrap(),
+        headers: HeaderList::default(),
+        profile: BrowserProfile::default(),
+        proxy: None,
+        wait_ms: 0,
+        timeout_ms: 30_000,
+        solve_challenges: false,
+        via_fallback: false,
+    };
+    let requested = || std::mem::take(&mut *HEAVY.lock().unwrap());
+    let page = w.pool.render(request.clone()).await.unwrap();
+    let body = std::str::from_utf8(&page.body).unwrap();
+    assert!(
+        body.contains("loaded") && body.contains("/a.png") && !body.contains("src=\"/none"),
+        "the page does not notice: {body}"
+    );
+    // Chromium fetches the icon itself, outside of any page.
+    let mut left = requested();
+    left.retain(|p| p != "/favicon.ico");
+    assert_eq!(left, [""; 0]);
+    w.pool.render_page(request, true).await.unwrap();
+    let shown = requested();
+    for path in ["/a.png", "/v.mp4", "/f.woff2"] {
+        assert!(shown.iter().any(|p| p == path), "{path}: {shown:?}");
+    }
     w.finish().await;
 }

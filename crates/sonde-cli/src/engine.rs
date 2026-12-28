@@ -47,7 +47,8 @@ impl Engine {
             Arc::new(WreqFetcher::from_config(&config, egress.clone())?);
         let extractor: Arc<dyn Extractor> = Arc::new(DefaultExtractor::default());
         let proxy = LocalEgressProxy::new(egress.clone())
-            .with_trusted_proxies(config.default_proxy.clone());
+            .with_trusted_proxies(config.default_proxy.clone())
+            .with_trusted_proxies(config.fallback_proxy.clone());
         let pool = Arc::new(
             ChromiumBrowserPool::start(config.clone(), egress.clone(), Arc::new(proxy))
                 .await?
@@ -59,6 +60,7 @@ impl Engine {
         let browser: Arc<dyn BrowserPool> = pool.clone();
         let crawler = DefaultCrawler::builder(fetcher.clone(), extractor.clone())
             .browser(browser.clone())
+            .fallback_proxy(config.fallback_proxy.is_some())
             .egress(egress.clone())
             .data_dir(&config.data_dir)
             // Unfinished jobs belong to the daemon.

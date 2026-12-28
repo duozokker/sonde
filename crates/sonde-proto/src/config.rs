@@ -21,7 +21,11 @@ pub struct SondeConfig {
     pub chromium_path: Option<PathBuf>,
     pub max_sessions: usize,
     pub warm_pool_size: usize,
+    /// For all traffic without a proxy of its own.
     pub default_proxy: Option<ProxyConfig>,
+    /// Only for pages that turned a direct request away. Suits proxies billed by traffic.
+    /// Unused while `default_proxy` is set.
+    pub fallback_proxy: Option<ProxyConfig>,
     pub searxng_url: Option<Url>,
     pub brave_api_key: Option<Secret>,
     pub serper_api_key: Option<Secret>,
@@ -47,6 +51,7 @@ impl Default for SondeConfig {
             max_sessions: 10,
             warm_pool_size: 1,
             default_proxy: None,
+            fallback_proxy: None,
             searxng_url: None,
             brave_api_key: None,
             serper_api_key: None,

@@ -28,6 +28,7 @@ async fn world(max_sessions: usize, warm_pool_size: usize) -> World {
         data_dir: data.path().to_owned(),
         max_sessions,
         warm_pool_size,
+        fallback_proxy: Some("http://93.184.215.14:8080".parse().unwrap()),
         ..SondeConfig::default()
     };
     let backend = MockCdpBackend::new();
@@ -669,6 +670,7 @@ async fn renders_share_a_browser_but_not_a_route() {
         wait_ms: 0,
         timeout_ms: 10_000,
         solve_challenges: false,
+        via_fallback: false,
     };
     let page = w.pool.render_page(request(None), true).await.unwrap();
     assert_eq!(page.response.status, 200);
@@ -680,10 +682,14 @@ async fn renders_share_a_browser_but_not_a_route() {
         .await
         .unwrap();
 
+    let mut refused_before = request(None);
+    refused_before.via_fallback = true;
+    w.pool.render(refused_before).await.unwrap();
+
     assert_eq!(w.backend.browsers().len(), 1);
     let browser = w.browser();
-    assert_eq!(browser.count("Target.createBrowserContext"), 2);
-    assert_eq!(browser.count("Target.disposeBrowserContext"), 2);
+    assert_eq!(browser.count("Target.createBrowserContext"), 3);
+    assert_eq!(browser.count("Target.disposeBrowserContext"), 3);
     // One listener for the process, one per render; only the former is still open.
     let routes: Vec<_> = w
         .egress
@@ -695,6 +701,7 @@ async fn renders_share_a_browser_but_not_a_route() {
         .collect();
     assert_eq!(routes[..2], [ProxyRoute::Direct, ProxyRoute::Direct]);
     assert!(matches!(routes[2], ProxyRoute::Upstream(_)));
+    assert!(matches!(&routes[3], ProxyRoute::Upstream(p) if p.port == 8080));
     assert_eq!(w.egress.open_ids().len(), 1);
     assert_eq!(w.pool.stats().await.active, 0);
 

@@ -203,7 +203,8 @@ impl Flags<'_> {
             "--password-store=basic",
             // MediaRouter would multicast on the local network.
             "--disable-features=MediaRouter,DialMediaRouteProvider,OptimizationHints,Translate,\
-             AutofillServerCommunication,InterestFeedContentSuggestions,GlobalMediaControls",
+             AutofillServerCommunication,InterestFeedContentSuggestions,GlobalMediaControls,\
+             NetworkTimeServiceQuerying",
             // Sessions are watched and driven without ever having focus.
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",

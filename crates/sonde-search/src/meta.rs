@@ -3,7 +3,7 @@
 use crate::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, BreakerConfig, CacheConfig, DuckDuckGoHtmlEngine,
     EngineHealth, GitHubSearchEngine, RankedList, SearchCache, SearxngEngine, SerperApiEngine,
-    WikipediaEngine,
+    StartpageHtmlEngine, WikipediaEngine,
     canonical::{DomainFilter, canonicalize_url},
     fusion::fuse_allowed,
     health::Breaker,
@@ -35,7 +35,7 @@ const NEWS_TTL: Duration = Duration::from_secs(120);
 const SITE_WEIGHT: f64 = 0.4;
 const NO_WEB_ENGINE: &str = "No general web engine answered, so results are missing or thin. \
     Search engines often refuse datacenter addresses: set SONDE_BRAVE_API_KEY, \
-    SONDE_SERPER_API_KEY, SONDE_SEARXNG_URL or SONDE_DEFAULT_PROXY.";
+    SONDE_SERPER_API_KEY, SONDE_SEARXNG_URL or SONDE_FALLBACK_PROXY.";
 
 /// When an engine is queried. Naming it in `SearchRequest::engines` always works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +305,15 @@ impl MetaSearchEngine {
                 Arc::new(ArxivEngine::new(f())),
                 EngineProfile::site(Specialist, "arxiv.org"),
             );
+        if config.default_proxy.is_some() || config.fallback_proxy.is_some() {
+            b = b.engine(
+                Arc::new(StartpageHtmlEngine::new(f())),
+                EngineProfile {
+                    supports_news: false,
+                    ..EngineProfile::new(Web)
+                },
+            );
+        }
         if let Some(url) = &config.searxng_url {
             b = b.engine(
                 Arc::new(SearxngEngine::new(f(), url)),
@@ -402,6 +411,7 @@ impl MetaSearchEngine {
             "brave" => Some("SONDE_BRAVE_API_KEY"),
             "serper" => Some("SONDE_SERPER_API_KEY"),
             "searxng" => Some("SONDE_SEARXNG_URL"),
+            "startpage" => Some("SONDE_FALLBACK_PROXY"),
             _ => None,
         };
         if let Some(setting) = setting {
@@ -1094,7 +1104,7 @@ mod tests {
                 "BRAVE_API_KEY",
                 "SERPER_API_KEY",
                 "SEARXNG_URL",
-                "DEFAULT_PROXY",
+                "FALLBACK_PROXY",
             ] {
                 assert!(fix.contains(&format!("SONDE_{setting}")), "{fix}");
             }

@@ -7,6 +7,7 @@ mod duckduckgo;
 mod github;
 mod searxng;
 mod serper;
+mod startpage;
 mod wikipedia;
 
 pub use arxiv::ArxivEngine;
@@ -16,6 +17,7 @@ pub use duckduckgo::DuckDuckGoHtmlEngine;
 pub use github::GitHubSearchEngine;
 pub use searxng::SearxngEngine;
 pub use serper::SerperApiEngine;
+pub use startpage::StartpageHtmlEngine;
 pub use wikipedia::WikipediaEngine;
 
 use crate::{

@@ -22,7 +22,7 @@ pub use cache::{CacheConfig, SearchCache};
 pub use canonical::{DomainFilter, canonicalize_url, clean_url};
 pub use engines::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, DuckDuckGoHtmlEngine, GitHubSearchEngine,
-    SearxngEngine, SerperApiEngine, WikipediaEngine,
+    SearxngEngine, SerperApiEngine, StartpageHtmlEngine, WikipediaEngine,
 };
 pub use fusion::{RRF_K, RankedList, fuse, rrf_score};
 pub use health::{BreakerConfig, EngineHealth, EngineStatus};

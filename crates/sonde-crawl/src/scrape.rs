@@ -24,6 +24,8 @@ pub(crate) struct Pipeline {
     pub extractor: Arc<dyn Extractor>,
     pub browser: Option<Arc<dyn BrowserPool>>,
     pub egress: Option<Arc<dyn EgressGuard>>,
+    /// Whether the browser has a proxy for pages that turn direct requests away.
+    pub fallback_proxy: bool,
     /// Pages fetched or extracted at the same time, whoever asked for them.
     pub slots: Slots,
 }
@@ -85,7 +87,7 @@ impl Pipeline {
         let budget = Duration::from_millis(options.timeout_ms);
 
         let (got, rendered) = if options.render == RenderMode::Always {
-            (self.render(&url, &options, budget).await?, true)
+            (self.render_past_walls(&url, &options, budget).await?, true)
         } else {
             let mut fetch = FetchRequest::new(url.clone());
             fetch.headers = options.headers.clone();
@@ -106,7 +108,13 @@ impl Pipeline {
                 && self.browser.is_some()
                 && !remaining.is_zero();
             if escalate {
-                match self.render(&url, &options, remaining).await {
+                // The fetcher tried the fallback proxy already, so a wall is still there.
+                let rendered = if got.challenge.is_wall() {
+                    self.render(&url, &options, remaining, true).await
+                } else {
+                    self.render_past_walls(&url, &options, remaining).await
+                };
+                match rendered {
                     Ok(page) => (page, true),
                     // The caller paid for a solution and should learn why there is none.
                     Err(e)
@@ -159,11 +167,35 @@ impl Pipeline {
         })
     }
 
+    /// Render directly, and again through the fallback proxy if the site refuses.
+    async fn render_past_walls(
+        &self,
+        url: &Url,
+        options: &ScrapeOptions,
+        budget: Duration,
+    ) -> SondeResult<FetchResponse> {
+        let started = Instant::now();
+        let direct = self.render(url, options, budget, false).await?;
+        let left = budget.saturating_sub(started.elapsed());
+        if !direct.challenge.is_wall()
+            || !self.fallback_proxy
+            || options.proxy.is_some()
+            || left.is_zero()
+        {
+            return Ok(direct);
+        }
+        match self.render(url, options, left, true).await {
+            Ok(page) if !page.challenge.is_wall() => Ok(page),
+            _ => Ok(direct),
+        }
+    }
+
     async fn render(
         &self,
         url: &Url,
         options: &ScrapeOptions,
         budget: Duration,
+        via_fallback: bool,
     ) -> SondeResult<FetchResponse> {
         let browser = self
             .browser
@@ -185,6 +217,7 @@ impl Pipeline {
             wait_ms: options.wait_ms,
             timeout_ms: millis(budget),
             solve_challenges: options.solve_challenges,
+            via_fallback,
         };
         let mut page = timeout(budget, browser.render(request))
             .await

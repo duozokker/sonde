@@ -150,7 +150,7 @@ pub(crate) async fn render(
     .await
     .map_err(|_| late())??;
 
-    let egress = Egress::open(&pool.egress, pool.route(req.proxy.as_ref())).await?;
+    let egress = Egress::open(&pool.egress, pool.render_route(&req)).await?;
     let transport = shared.transport.clone();
     let work = async {
         let made = transport
@@ -245,6 +245,9 @@ async fn in_context(
     let mut network = subscribe(&["Network.requestWillBeSent", "Network.responseReceived"]);
     tab.call("Network.enable", json!({})).await?;
     let extra = apply_headers(&tab, req).await?;
+    // Widgets may show their captcha as an image.
+    let skip_media = !screenshot && !req.solve_challenges;
+    intercept(&tab, !extra.is_empty(), skip_media).await?;
     let frame = tab.main_frame().await?;
 
     let dismiss = async {
@@ -253,10 +256,20 @@ async fn in_context(
         }
         std::future::pending::<()>().await
     };
-    let add_headers = async {
+    let answer_paused = async {
         while let Some(ev) = paused.recv().await {
-            let answer = continue_request(&ev.params, &frame, &req.url, &extra);
-            let _ = tab.call("Fetch.continueRequest", answer).await;
+            let (method, answer) = match ev.params["resourceType"].as_str() {
+                Some("Document") => (
+                    "Fetch.continueRequest",
+                    continue_request(&ev.params, &frame, &req.url, &extra),
+                ),
+                Some("Image") => ("Fetch.fulfillRequest", empty_image(&ev.params)),
+                _ => (
+                    "Fetch.failRequest",
+                    json!({"requestId": ev.params["requestId"], "errorReason": "BlockedByClient"}),
+                ),
+            };
+            let _ = tab.call(method, answer).await;
         }
         std::future::pending::<()>().await
     };
@@ -324,7 +337,7 @@ async fn in_context(
         r = work => r,
         _ = gone.wait_for(|g| *g) => Err(crashed()),
         () = dismiss => unreachable!("never ends"),
-        () = add_headers => unreachable!("never ends"),
+        () = answer_paused => unreachable!("never ends"),
     }
 }
 
@@ -370,12 +383,40 @@ async fn apply_headers(tab: &Tab, req: &RenderRequest) -> SondeResult<Vec<(Strin
             _ => extra.push((name.to_owned(), value.to_owned())),
         }
     }
-    if !extra.is_empty() {
-        let documents = json!([{"urlPattern": "*", "resourceType": "Document"}]);
-        tab.call("Fetch.enable", json!({ "patterns": documents }))
+    Ok(extra)
+}
+
+/// Pause what [`in_context`] answers itself: documents that get extra headers, and files
+/// that are heavy and never reach the HTML.
+async fn intercept(tab: &Tab, documents: bool, media: bool) -> SondeResult<()> {
+    let kinds = documents.then_some("Document").into_iter().chain(
+        media
+            .then_some(["Image", "Media", "Font"])
+            .into_iter()
+            .flatten(),
+    );
+    let patterns: Vec<Value> = kinds
+        .map(|kind| json!({"urlPattern": "*", "resourceType": kind}))
+        .collect();
+    if !patterns.is_empty() {
+        tab.call("Fetch.enable", json!({ "patterns": patterns }))
             .await?;
     }
-    Ok(extra)
+    Ok(())
+}
+
+/// A transparent pixel. Failing the request instead would make pages swap in a
+/// placeholder and change the image links in the result.
+fn empty_image(p: &Value) -> Value {
+    json!({
+        "requestId": p["requestId"],
+        "responseCode": 200,
+        "responseHeaders": [
+            {"name": "Content-Type", "value": "image/gif"},
+            {"name": "Access-Control-Allow-Origin", "value": "*"},
+        ],
+        "body": "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+    })
 }
 
 /// Caller headers can be credentials: they go to the requested origin's document only,
@@ -423,6 +464,15 @@ fn response_headers(headers: &Value) -> HeaderList {
 }
 
 impl Inner {
+    fn render_route(&self, req: &RenderRequest) -> ProxyRoute {
+        let config = &self.config;
+        let fallback = config.fallback_proxy.as_ref().filter(|_| req.via_fallback);
+        ProxyRoute::select(
+            req.proxy.as_ref(),
+            config.default_proxy.as_ref().or(fallback),
+        )
+    }
+
     pub(crate) fn route(&self, proxy: Option<&sonde_proto::ProxyConfig>) -> ProxyRoute {
         ProxyRoute::select(proxy, self.config.default_proxy.as_ref())
     }

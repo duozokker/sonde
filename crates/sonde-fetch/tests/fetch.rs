@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Reply, Server, TestGuard};
+use common::{Reply, Seen, Server, TestGuard};
 use sonde_fetch::WreqFetcher;
 use sonde_proto::{
     BrowserProfile, ChallengeKind, EgressTrust, ErrorCode, FetchRequest, Fetcher, HeaderList,
@@ -505,5 +505,75 @@ async fn live_https() {
         for want in ["http=http/2", "tls=TLSv1.3"] {
             assert!(trace.contains(want), "{profile:?} did not negotiate {want}");
         }
+    }
+}
+
+#[tokio::test]
+async fn the_fallback_proxy_serves_only_sites_that_refuse() {
+    fn site(seen: &Seen) -> Reply {
+        match seen.target.as_str() {
+            "/open" => Reply::html("open"),
+            _ => Reply::new(403, "no").header("cf-mitigated", "challenge"),
+        }
+    }
+    let direct = Server::start(site).await;
+    let proxy = Server::start(|seen| match seen.target.as_str() {
+        t if t.ends_with("/both") => Reply::new(429, "no"),
+        _ => Reply::html("via proxy"),
+    })
+    .await;
+    let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
+    let guard = TestGuard::with(&[
+        ("wall.test", direct.addr),
+        ("both.test", direct.addr),
+        ("post.test", direct.addr),
+    ]);
+    let fetcher = WreqFetcher::new(guard, None)
+        .unwrap()
+        .with_fallback_proxy(Some(config));
+    let port = direct.addr.port();
+    let get = |host: &str, path: &str| {
+        FetchRequest::new(Url::parse(&format!("http://{host}:{port}{path}")).unwrap())
+    };
+    let fetch = async |req| fetcher.fetch(req).await.unwrap();
+
+    assert_eq!(fetch(get("wall.test", "/open")).await.body, "open");
+    assert!(proxy.seen().is_empty(), "nothing paid for an open page");
+
+    let got = fetch(get("wall.test", "/x")).await;
+    assert_eq!((got.status, &got.body[..]), (200, &b"via proxy"[..]));
+    let asked = direct.seen().len();
+    assert_eq!(fetch(get("wall.test", "/y")).await.body, "via proxy");
+    assert_eq!(direct.seen().len(), asked, "the site is not asked twice");
+
+    // Refused both ways: the direct answer stands, and the next try starts there again.
+    for _ in 0..2 {
+        assert_eq!(fetch(get("both.test", "/both")).await.status, 403);
+    }
+    assert_eq!(direct.seen().len(), asked + 2);
+
+    let paid = proxy.seen().len();
+    let mut post = get("post.test", "/form");
+    post.method = HttpMethod::Post;
+    assert_eq!(fetch(post).await.status, 403);
+    assert_eq!(proxy.seen().len(), paid, "a form is never sent twice");
+}
+
+#[tokio::test]
+async fn chrome_names_the_system_the_browser_tier_runs_on() {
+    let server = Server::start(|_| Reply::html("ok")).await;
+    let guard = TestGuard::with(&[("site.test", server.addr)]);
+    let fetcher = WreqFetcher::new(guard, None).unwrap();
+    let url = Url::parse(&format!("http://site.test:{}/", server.addr.port())).unwrap();
+    fetcher.fetch(FetchRequest::new(url)).await.unwrap();
+    let seen = &server.seen()[0];
+    let (agent, platform) = match std::env::consts::OS {
+        "macos" => ("Macintosh", "\"macOS\""),
+        "windows" => ("Windows NT", "\"Windows\""),
+        _ => ("X11; Linux", "\"Linux\""),
+    };
+    assert!(seen.header("user-agent").unwrap().contains(agent));
+    if let Some(hint) = seen.header("sec-ch-ua-platform") {
+        assert_eq!(hint, platform);
     }
 }

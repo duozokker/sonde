@@ -8,7 +8,8 @@ Tavily, Firecrawl and Browserbase clients by changing their base URL.
   Engines often refuse datacenter addresses, so the Docker setup starts a private SearXNG
   next to Sonde; Brave, Serper or a proxy work too.
 - **Scrape, crawl, map** turn pages into Markdown. Plain HTTP with a browser's TLS
-  fingerprint comes first, Chromium only when a page needs it. Crawls survive a restart.
+  fingerprint comes first, Chromium only when a page needs it, and then without loading
+  images, video or fonts. Crawls survive a restart.
 - **Browser sessions** stay open for hours, with saved profiles, CDP access for Playwright
   and Puppeteer, and a live view.
 - **Takeover** hands a session to a person for a login or a 2FA code. The agent's
@@ -63,7 +64,8 @@ explains to agents when to use what, and how to point each SDK at Sonde.
 | `SONDE_API_TOKEN` | Required unless the server listens on loopback only |
 | `SONDE_BIND_ADDR`, `SONDE_PUBLIC_URL` | Listen address, and the origin that links are made from |
 | `SONDE_DATA_DIR` | Profiles, crawls and caches. Default `~/.local/share/sonde` |
-| `SONDE_DEFAULT_PROXY` | `http://` or `socks5://` proxy for pages and browsers |
+| `SONDE_FALLBACK_PROXY` | `http://` or `socks5://` proxy for pages that refuse a direct request. Also turns on Startpage as a search engine. Suits residential proxies billed by traffic |
+| `SONDE_DEFAULT_PROXY` | The same for all traffic, always |
 | `SONDE_BRAVE_API_KEY`, `SONDE_SERPER_API_KEY`, `SONDE_SEARXNG_URL` | More search engines |
 | `SONDE_TWOCAPTCHA_KEY` | Solves captchas for requests that ask with `solve_challenges` |
 | `SONDE_MAX_SESSIONS` | Open browser sessions, default 10 |

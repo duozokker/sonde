@@ -115,6 +115,8 @@ fn page(hit: &SearchHit) -> Folded {
 pub(crate) struct Relevance {
     terms: Vec<Term>,
     german: bool,
+    /// The query itself uses an English function word.
+    english: bool,
 }
 
 impl Relevance {
@@ -135,6 +137,7 @@ impl Relevance {
         Self {
             terms,
             german: Language::detect(query) == Language::German,
+            english: words(&query.to_lowercase()).any(|w| ENGLISH.contains(&w)),
         }
     }
 
@@ -144,6 +147,11 @@ impl Relevance {
         let long: Vec<&Term> = self.terms.iter().filter(|t| t.is_long()).collect();
         if long.len() < 2 || hits.len() < MIN_HITS {
             return false;
+        }
+        // Bing answers some clients with hits for the first word alone. Hits in another
+        // language than the query look the same, so the query has to be English.
+        if self.english && !hits.iter().any(|hit| self.supports(hit)) {
+            return true;
         }
         let pages: Vec<Folded> = hits.iter().map(page).collect();
         let (found, missing): (Vec<&Term>, Vec<&Term>) = long
@@ -195,6 +203,35 @@ mod tests {
 
     fn unrelated(query: &str, found: &[(&str, &str, &str)]) -> bool {
         Relevance::new(query).is_unrelated(&hits(found))
+    }
+
+    #[test]
+    fn answers_for_the_first_word_alone_are_unrelated() {
+        let best = [
+            (
+                "Best Buy | Official Online Store",
+                "https://www.bestbuy.com/",
+                "Shop now & save.",
+            ),
+            (
+                "BEST | English meaning",
+                "https://dictionary.example/best",
+                "of the highest quality",
+            ),
+            ("BESTSECRET", "https://bestsecret.example/", "Members only."),
+            (
+                "Best - Wikipedia",
+                "https://en.wikipedia.org/wiki/Best",
+                "Best or The Best may refer to",
+            ),
+            (
+                "BEST | Definition",
+                "https://words.example/best",
+                "excelling all others",
+            ),
+        ];
+        assert!(unrelated("best crm for small agencies", &best));
+        assert!(!unrelated("best", &best));
     }
 
     #[test]

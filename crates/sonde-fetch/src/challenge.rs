@@ -62,6 +62,7 @@ fn inspect(status: u16, headers: &HeaderList, body: &[u8], unrendered: bool) -> 
     };
     page.cloudflare()
         .or_else(|| page.datadome())
+        .or_else(|| page.anubis())
         .or_else(|| page.widget())
         .or_else(|| page.akamai())
         .or_else(|| page.rate_limited())
@@ -100,6 +101,11 @@ impl Page<'_> {
                 .get(..prefix.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
         })
+    }
+
+    fn anubis(&self) -> Option<ChallengeVerdict> {
+        let script = self.has("/.within.website/x/cmd/anubis") || self.has("id=\"anubis_");
+        script.then(|| verdict(ChallengeKind::Anubis, 0.95, &["body:anubis"]))
     }
 
     fn denied(&self) -> bool {
@@ -467,6 +473,14 @@ mod tests {
     const SPA: &str = r#"<!doctype html><html><head><title>App</title></head><body>
         <noscript>You need to enable JavaScript to run this app.</noscript>
         <div id="root"></div><script src="/main.js"></script></body></html>"#;
+
+    #[test]
+    fn anubis() {
+        let page = r#"<title>Verifying your request...</title><script id="anubis_challenge">{}</script><p>Loading...</p>"#;
+        let got = html(200, page);
+        assert_eq!(got.kind, ChallengeKind::Anubis);
+        assert!(got.is_wall() && got.needs_browser());
+    }
 
     #[test]
     fn cloudflare_interstitial() {

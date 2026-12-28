@@ -138,7 +138,7 @@ pub struct FetchRequest {
     pub body: Option<Sensitive>,
     #[serde(default)]
     pub profile: BrowserProfile,
-    /// Falls back to `SondeConfig::default_proxy`.
+    /// Falls back to `SondeConfig::default_proxy`, or to `fallback_proxy` once blocked.
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// Whole request, redirects and solving included.
@@ -217,6 +217,8 @@ pub enum ChallengeKind {
     #[serde(rename = "datadome")]
     DataDome,
     Akamai,
+    /// A proof-of-work page that a browser passes by itself.
+    Anubis,
     /// Content needs JavaScript; render it in a browser.
     EmptySpaShell,
     RateLimited,
@@ -237,6 +239,14 @@ pub struct ChallengeVerdict {
 impl ChallengeVerdict {
     pub fn is_blocked(&self) -> bool {
         self.kind != ChallengeKind::None
+    }
+    /// The site turned this address or client away, as opposed to a page that only needs
+    /// its scripts to run.
+    pub fn is_wall(&self) -> bool {
+        !matches!(
+            self.kind,
+            ChallengeKind::None | ChallengeKind::EmptySpaShell
+        )
     }
     /// Rendering in a real browser is the sensible next step.
     pub fn needs_browser(&self) -> bool {

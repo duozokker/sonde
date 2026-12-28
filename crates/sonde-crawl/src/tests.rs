@@ -417,6 +417,42 @@ async fn scrape_render_always_and_failed_escalation() {
 }
 
 #[tokio::test]
+async fn refused_renders_go_through_the_fallback_proxy() {
+    let run = async |kind, html, available, own_proxy: bool| {
+        let web = Web::new([(
+            "https://a.test/",
+            Reply {
+                challenge: kind,
+                ..reply("shell")
+            },
+        )]);
+        let chromium = Chromium::new(Ok(html));
+        let c = builder(&web)
+            .browser(chromium.clone())
+            .fallback_proxy(available)
+            .build()
+            .unwrap();
+        let mut req = ScrapeRequest::new(url("https://a.test/"));
+        req.options.proxy = own_proxy.then(|| "http://93.184.215.14:1".parse().unwrap());
+        assert!(c.scrape(req).await.unwrap().rendered);
+        let renders = chromium.renders.lock().unwrap();
+        renders.iter().map(|r| r.via_fallback).collect::<Vec<_>>()
+    };
+    let (shell, wall) = (
+        ChallengeKind::EmptySpaShell,
+        ChallengeKind::CloudflareInterstitial,
+    );
+    assert_eq!(run(shell, "fine", true, false).await, [false]);
+    assert_eq!(
+        run(shell, "still-blocked", true, false).await,
+        [false, true]
+    );
+    assert_eq!(run(shell, "still-blocked", false, false).await, [false]);
+    assert_eq!(run(shell, "still-blocked", true, true).await, [false]);
+    assert_eq!(run(wall, "fine", true, false).await, [true]);
+}
+
+#[tokio::test]
 async fn scrape_refuses_private_targets_and_url_credentials() {
     let web = Web::new([]);
     let chromium = Chromium::new(Ok("x"));

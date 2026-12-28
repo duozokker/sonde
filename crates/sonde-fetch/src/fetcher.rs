@@ -13,8 +13,9 @@ use sonde_proto::{
     SondeResult, Url, async_trait,
 };
 use std::{
+    collections::HashMap,
     net::IpAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 use wreq::{
@@ -23,10 +24,13 @@ use wreq::{
     header::{HeaderMap, HeaderValue, LOCATION},
     tls::TlsVersion,
 };
-use wreq_util::Profile;
+use wreq_util::{Emulation, Platform, Profile};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_PER_HOST: usize = 32;
+/// How long a host that refused a direct request is asked through the fallback proxy.
+const WALL_MEMORY: Duration = Duration::from_secs(600);
+const MAX_WALLED: usize = 4096;
 /// Redirect bodies up to this size are read so the connection can be reused.
 const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
@@ -85,7 +89,21 @@ fn client(profile: BrowserProfile, resolver: Option<&PinnedResolver>) -> wreq::R
         BrowserProfile::Raw => None,
     };
     match emulated {
-        Some(profile) => builder.emulation(profile),
+        Some(profile) => {
+            // Chromium takes over on pages that need it and cannot hide its system.
+            let platform = match std::env::consts::OS {
+                _ if matches!(profile, Profile::Safari26) => Platform::MacOS,
+                "macos" => Platform::MacOS,
+                "windows" => Platform::Windows,
+                _ => Platform::Linux,
+            };
+            builder.emulation(
+                Emulation::builder()
+                    .profile(profile)
+                    .platform(platform)
+                    .build(),
+            )
+        }
         None => {
             let mut headers = HeaderMap::new();
             headers.insert("accept", HeaderValue::from_static("*/*"));
@@ -115,6 +133,9 @@ pub(crate) fn operator_client() -> SondeResult<Client> {
 pub struct WreqFetcher {
     guard: Arc<dyn EgressGuard>,
     default_proxy: Option<ProxyConfig>,
+    fallback_proxy: Option<ProxyConfig>,
+    /// Hosts that turned a direct request away, and when.
+    walled: Mutex<HashMap<String, Instant>>,
     redirect_cookies: bool,
     resolver: PinnedResolver,
     guarded: Clients,
@@ -133,13 +154,24 @@ impl WreqFetcher {
             operator: Clients::new(None),
             guard,
             default_proxy,
+            fallback_proxy: None,
+            walled: Mutex::default(),
             redirect_cookies: false,
             resolver,
         })
     }
 
     pub fn from_config(config: &SondeConfig, guard: Arc<dyn EgressGuard>) -> SondeResult<Self> {
-        Self::new(guard, config.default_proxy.clone())
+        let new = Self::new(guard, config.default_proxy.clone())?;
+        Ok(new.with_fallback_proxy(config.fallback_proxy.clone()))
+    }
+
+    /// Repeat a `GET` through `proxy` when the site turned the direct request away, and
+    /// go there first for ten minutes. Without effect next to a default proxy.
+    #[must_use]
+    pub fn with_fallback_proxy(mut self, proxy: Option<ProxyConfig>) -> Self {
+        self.fallback_proxy = proxy;
+        self
     }
 
     /// Carry cookies set by one redirect hop to the next. Each fetch gets its own jar,
@@ -150,7 +182,58 @@ impl WreqFetcher {
         self
     }
 
-    async fn run(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+    async fn fetch_any_way(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let default = self.default_proxy.as_ref();
+        let eligible = req.proxy.is_none()
+            && default.is_none()
+            && req.trust == EgressTrust::Untrusted
+            && matches!(req.method, HttpMethod::Get | HttpMethod::Head);
+        let Some(fallback) = self.fallback_proxy.as_ref().filter(|_| eligible) else {
+            return self.run(req, default).await;
+        };
+        let host = req.url.host_str().unwrap_or_default().to_owned();
+        if self.is_walled(&host) {
+            return self.run(req, Some(fallback)).await;
+        }
+        let direct = self.run(req.clone(), None).await?;
+        if !direct.challenge.is_wall() {
+            return Ok(direct);
+        }
+        match self.run(req, Some(fallback)).await {
+            Ok(mut got) if !got.challenge.is_wall() => {
+                self.remember_wall(host);
+                got.elapsed_ms += direct.elapsed_ms;
+                Ok(got)
+            }
+            Ok(_) => Ok(direct),
+            Err(e) => {
+                tracing::warn!(code = %e.code, "the fallback proxy did not help");
+                Ok(direct)
+            }
+        }
+    }
+
+    fn is_walled(&self, host: &str) -> bool {
+        let walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
+        walled.get(host).is_some_and(|t| t.elapsed() < WALL_MEMORY)
+    }
+
+    fn remember_wall(&self, host: String) {
+        let mut walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
+        if walled.len() >= MAX_WALLED {
+            walled.retain(|_, t| t.elapsed() < WALL_MEMORY);
+        }
+        if walled.len() < MAX_WALLED {
+            walled.insert(host, Instant::now());
+        }
+    }
+
+    /// `standard` is the operator's proxy for requests without their own.
+    async fn run(
+        &self,
+        req: FetchRequest,
+        standard: Option<&ProxyConfig>,
+    ) -> SondeResult<FetchResponse> {
         let started = Instant::now();
         let mut headers = request_headers(&req.headers)?;
         let mut method = method(req.method);
@@ -176,10 +259,7 @@ impl WreqFetcher {
                 Some(proxy) => Some((proxy, req.trust)),
                 // A remote proxy cannot reach a SearXNG on this machine.
                 None if trusted && is_local(&url) => None,
-                None => self
-                    .default_proxy
-                    .as_ref()
-                    .map(|proxy| (proxy, EgressTrust::Operator)),
+                None => standard.map(|proxy| (proxy, EgressTrust::Operator)),
             };
             if let (None, Some((proxy, chosen_by))) = (&proxy_pin, proxy) {
                 proxy_pin = Some(self.approve_proxy(proxy, chosen_by).await?);
@@ -280,7 +360,7 @@ impl WreqFetcher {
 impl Fetcher for WreqFetcher {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
         let ms = req.timeout_ms;
-        tokio::time::timeout(Duration::from_millis(ms), self.run(req))
+        tokio::time::timeout(Duration::from_millis(ms), self.fetch_any_way(req))
             .await
             .unwrap_or_else(|_| {
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
