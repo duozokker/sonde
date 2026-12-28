@@ -81,7 +81,7 @@ fn resolve(entity: &BytesRef<'_>) -> Option<String> {
     if let Ok(Some(c)) = entity.resolve_char_ref() {
         return Some(c.to_string());
     }
-    resolve_predefined_entity(&entity.decode().ok()?).map(str::to_owned)
+    resolve_predefined_entity(entity).map(str::to_owned)
 }
 
 fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
@@ -93,7 +93,7 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
     };
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
-    let mut path: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
     let mut is_feed = false;
     let mut entry = RawHit::default();
     let mut hits = Vec::new();
@@ -102,15 +102,15 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
         let text = match reader.read_event_into(&mut buf).map_err(|_| bad())? {
             Event::Eof => break,
             Event::Start(tag) => {
-                path.push(tag.name().as_ref().to_vec());
-                is_feed |= path.len() == 1 && path[0] == b"feed";
-                if path.len() == 2 && path[1] == b"entry" {
+                path.push(tag.name().as_ref().to_owned());
+                is_feed |= path.len() == 1 && path[0] == "feed";
+                if path.len() == 2 && path[1] == "entry" {
                     entry = RawHit::default();
                 }
                 continue;
             }
             Event::End(_) => {
-                if path.len() == 2 && path[1] == b"entry" {
+                if path.len() == 2 && path[1] == "entry" {
                     let hit = std::mem::take(&mut entry);
                     // Errors arrive as an entry of a successful response.
                     if hit.url.contains("/api/errors") {
@@ -127,19 +127,19 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                 path.pop();
                 continue;
             }
-            Event::Text(t) => t.decode().map_err(|_| bad())?.into_owned(),
-            Event::CData(t) => t.decode().map_err(|_| bad())?.into_owned(),
+            Event::Text(t) => t.to_string(),
+            Event::CData(t) => t.to_string(),
             Event::GeneralRef(r) => resolve(&r).unwrap_or_default(),
             _ => continue,
         };
-        if path.len() != 3 || path[1] != b"entry" {
+        if path.len() != 3 || path[1] != "entry" {
             continue;
         }
-        match path[2].as_slice() {
-            b"id" => entry.url.push_str(&text),
-            b"title" => entry.title.push_str(&text),
-            b"summary" => entry.snippet.push_str(&text),
-            b"published" => entry
+        match path[2].as_str() {
+            "id" => entry.url.push_str(&text),
+            "title" => entry.title.push_str(&text),
+            "summary" => entry.snippet.push_str(&text),
+            "published" => entry
                 .published
                 .get_or_insert_with(String::new)
                 .push_str(&text),

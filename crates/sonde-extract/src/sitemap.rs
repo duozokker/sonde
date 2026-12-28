@@ -89,11 +89,11 @@ enum Field {
 }
 
 impl Field {
-    fn from_name(name: &[u8]) -> Option<Self> {
+    fn from_name(name: &str) -> Option<Self> {
         match name {
-            b"loc" => Some(Self::Loc),
-            b"lastmod" => Some(Self::Lastmod),
-            b"priority" => Some(Self::Priority),
+            "loc" => Some(Self::Loc),
+            "lastmod" => Some(Self::Lastmod),
+            "priority" => Some(Self::Priority),
             _ => None,
         }
     }
@@ -103,7 +103,7 @@ impl Field {
 struct Pending {
     /// Namespace prefix of `<url>`/`<sitemap>`; fields of other namespaces
     /// (`image:loc`) are not the page's.
-    prefix: Vec<u8>,
+    prefix: String,
     loc: Option<String>,
     lastmod: Option<String>,
     priority: Option<f32>,
@@ -152,23 +152,23 @@ fn parse_xml(text: &str) -> SondeResult<Vec<SitemapEntry>> {
                 let name = e.name();
                 let local = name.local_name();
                 let local = local.as_ref();
-                let prefix = name.prefix().map_or(&b""[..], |p| p.into_inner());
+                let prefix = name.prefix().map_or("", |p| p.into_inner());
                 if !root_seen {
-                    if local.eq_ignore_ascii_case(b"html") {
+                    if local.eq_ignore_ascii_case("html") {
                         return Err(not_a_sitemap("this is an HTML page"));
                     }
-                    if matches!(local, b"urlset" | b"sitemapindex") {
+                    if matches!(local, "urlset" | "sitemapindex") {
                         root_seen = true;
                         continue;
                     }
                 }
-                if matches!(local, b"url" | b"sitemap") {
+                if matches!(local, "url" | "sitemap") {
                     if let Some(open) = pending.take() {
                         open.finish(&mut out);
                     }
                     pending = Some(Pending {
-                        prefix: prefix.to_vec(),
-                        is_index: local == b"sitemap",
+                        prefix: prefix.to_owned(),
+                        is_index: local == "sitemap",
                         ..Pending::default()
                     });
                     field = None;
@@ -178,23 +178,19 @@ fn parse_xml(text: &str) -> SondeResult<Vec<SitemapEntry>> {
                 }
             }
             Event::Text(t) if field.is_some() => {
-                if let Ok(s) = t.decode() {
-                    append(&mut value, &s);
-                }
+                append(&mut value, &t);
             }
             Event::CData(t) if field.is_some() => {
-                if let Ok(s) = t.decode() {
-                    append(&mut value, &s);
-                }
+                append(&mut value, &t);
             }
             Event::GeneralRef(r) if field.is_some() => {
                 if let Ok(Some(c)) = r.resolve_char_ref() {
                     append(&mut value, c.encode_utf8(&mut [0; 4]));
-                } else if let Ok(name) = r.decode() {
-                    match quick_xml::escape::resolve_predefined_entity(&name) {
+                } else {
+                    match quick_xml::escape::resolve_predefined_entity(&r) {
                         Some(s) => append(&mut value, s),
                         // A raw `&` in a query string, not an entity.
-                        None => append(&mut value, &format!("&{name};")),
+                        None => append(&mut value, &format!("&{};", &*r)),
                     }
                 }
             }
@@ -202,7 +198,7 @@ fn parse_xml(text: &str) -> SondeResult<Vec<SitemapEntry>> {
                 let name = e.name();
                 let local = name.local_name();
                 let local = local.as_ref();
-                if matches!(local, b"url" | b"sitemap") {
+                if matches!(local, "url" | "sitemap") {
                     if let Some(open) = pending.take() {
                         open.finish(&mut out);
                     }

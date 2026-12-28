@@ -24,3 +24,8 @@ wildcards = "allow" # workspace members refer to each other by path
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known flaw; a move to jiff is planned" },
+]
