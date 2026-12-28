@@ -16,15 +16,15 @@ refused the direct request, or where the last column says so.
 | LinkedIn | company | Address, size, industry, website, followers, up to 10 posts | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | person | Role, employers, education, followers | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | post | Text, author, date, likes, number of comments | 3 of 3 | 3 of 3 | 0.7 s | Page data |
-| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.7 s for 10 posts | Public JSON of its pages |
-| Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.6 s | Public JSON of its pages |
-| Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 1.1 s | Public JSON of its pages |
-| TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.6 s for 20 videos | Page data and public JSON |
-| TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.6 s | Page data |
-| TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.8 s | Embed page, then each video |
+| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts | Public JSON of its pages |
+| Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
+| Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
+| TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.7 s for 20 videos | Page data and public JSON |
+| TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.7 s | Page data |
+| TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |
-| Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 3 of 3 | 1.5 s | Page data, then public JSON |
-| Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.4 s | Page data |
+| Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
+| Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.2 s | Page data |
 | Bluesky | profile, post | 20 posts, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
 | Mastodon | profile, any server | 20 posts | 3 of 3 | 3 of 3 | 1.0 s | Public API |
 | Telegram | public channel, post | 20 posts with views | 3 of 3 | 3 of 3 | 0.2 s | Web preview |
@@ -37,7 +37,9 @@ refused the direct request, or where the last column says so.
 | Reddit | post | **Title and author only** | 3 of 3 | 3 of 3 | 0.1 s | Official embed endpoint |
 | Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
 
-Three pages per row are few, and platforms change without notice. Measure again with
+Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
+compared with what the page or another reader shows. Three pages per row, as for the others, are
+few, and platforms change without notice. Measure again with
 `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`; the pages are in
 [bench/platforms/pages.txt](../bench/platforms/pages.txt).
 
@@ -68,7 +70,8 @@ away the address of the server.
 
 Needs a login: X replies and search, LinkedIn search for people, private profiles
 everywhere, some public Threads profiles, the texts of TikTok comments, the latest posts of an
-Instagram hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only after a captcha.
+Instagram hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag
+only after a captcha.
 
 ## Terms and personal data
 
