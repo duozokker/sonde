@@ -8,3 +8,6 @@ bench/results.local.json
 trailer/target
 *.mp4
 *.png
+
+# The preview image for shared links is the exception.
+!.github/media/social.png

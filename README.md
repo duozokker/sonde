@@ -1,126 +1,208 @@
-# Sonde
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset=".github/media/banner-phone.webp">
+  <img src=".github/media/banner.webp" width="100%" alt="Sonde. Web search, scraping and real browsers for AI agents. A metal probe touches dark glass, and the page inside lights up.">
+</picture>
+</p>
 
-Web search, scraping, crawling and real browser sessions from one self-hosted Rust
-binary. Agents use it over MCP, scripts over the command line or REST, and existing
-Tavily, Firecrawl and Browserbase clients by changing their base URL.
+<p align="center">
+  <a href="#compared-with-firecrawl-tavily-and-browserbase"><img src=".github/media/tag-firecrawl.webp" height="24" alt="Firecrawl alternative"></a>
+  <a href="#compared-with-firecrawl-tavily-and-browserbase"><img src=".github/media/tag-tavily.webp" height="24" alt="Tavily alternative"></a>
+  <a href="#compared-with-firecrawl-tavily-and-browserbase"><img src=".github/media/tag-browserbase.webp" height="24" alt="Browserbase alternative"></a>
+  <a href="#ways-to-use-it"><img src=".github/media/tag-mcp.webp" height="24" alt="MCP server"></a>
+  <a href="LICENSE"><img src=".github/media/tag-license.webp" height="24" alt="MIT license"></a>
+</p>
 
-[Watch the 36 second film](https://github.com/duozokker/sonde/releases/latest/download/contact.mp4),
-written in Bloodshot. Its source is in [trailer/](trailer/README.md).
+Sonde is an open source alternative to Firecrawl, Tavily and Browserbase, in one program that
+you run yourself. AI agents use it to search the web, read pages and work in a real browser.
 
-- **Search** asks several engines at once and merges the rankings. No API key needed.
-  Engines often refuse datacenter addresses, so the Docker setup starts a private SearXNG
-  next to Sonde; Brave, Serper or a proxy work too.
-- **Scrape, crawl, map** turn pages, PDF and Office files into Markdown, and can list a
-  page's images and contact details. Plain HTTP with a browser's TLS
-  fingerprint comes first, Chromium only when a page needs it, and then without loading
-  images, video or fonts. Crawls survive a restart, and a repeated crawl can report only
-  what changed.
-- **Browser sessions** stay open for hours, with saved profiles, CDP access for Playwright
-  and Puppeteer, and a live view.
-- **Takeover** hands a session to a person for a login or a 2FA code. The agent's
-  connection is cut until they are done, and password fields are cleared first.
-
-## Start
-
-Download a build for `x86_64-linux`, `aarch64-linux` or `aarch64-macos`:
+https://github.com/user-attachments/assets/01ef2857-7392-4dcf-9ac8-954d3c877941
 
 ```sh
-curl -L https://github.com/duozokker/sonde/releases/latest/download/sonde-x86_64-linux.tar.gz | tar xz
-cd sonde-x86_64-linux
-./sonde scrape https://example.com
-./sonde search "rust http client"
-./sonde install                               # registers MCP with your coding agents
+curl -fsSL https://raw.githubusercontent.com/duozokker/sonde/main/install.sh | sh
 ```
 
-Or build it with Rust 1.100, cmake and clang: `cargo build --release --locked -p sonde-cli`.
+## Let your agent set it up
 
-Browser features need Chromium or Chrome on the machine. Sonde finds a normal install
-or one from Playwright; `SONDE_CHROMIUM_PATH` names another.
+Paste this into Claude Code, Codex, Cursor or another coding agent:
 
-A server that keeps sessions and crawls:
+```text
+Set up Sonde for me, so that you can search the web, read pages and use a browser.
+Follow this guide from start to finish:
+https://raw.githubusercontent.com/duozokker/sonde/main/docs/agent-setup.md
+
+If SONDE_URL is set in your environment, connect to that server. Otherwise install Sonde
+on this machine. Never print SONDE_API_TOKEN or write its value into a file.
+At the end, show me the result of every check in the guide.
+```
+
+To use a server you already have, set `SONDE_URL` and `SONDE_API_TOKEN` before you start the
+agent. You can also read [the guide](docs/agent-setup.md) and do it by hand.
+
+## What it does
+
+| Job | How Sonde does it |
+|---|---|
+| **Search** | Asks several engines at once and merges their rankings. Needs no API key |
+| **Scrape** | Turns a page, PDF or Office file into Markdown. Lists images and contact details |
+| **Crawl and map** | Follows a site or lists its URLs. Survives a restart, and can report only what changed since last time |
+| **Browser sessions** | Stay open for up to 30 days, with saved logins, a live view, and access for Playwright and Puppeteer |
+| **Takeover** | Hands the browser to a person for a login or a 2FA code. The agent is cut off meanwhile, and password fields are cleared before it returns |
+
+Sonde first asks for a page over plain HTTP with the TLS fingerprint of a browser. It starts
+Chromium only when a page needs it, and then skips images, video and fonts.
+
+Search engines often refuse the addresses of datacenters. On a server, use the private
+SearXNG from the [Docker setup](docs/install.md#docker), a Brave or Serper key, or a proxy.
+
+## Try it
 
 ```sh
-export SONDE_API_TOKEN=$(openssl rand -hex 32)
-sonde serve                                   # http://127.0.0.1:7317, MCP at /mcp
-SONDE_URL=http://127.0.0.1:7317 sonde session create
+sonde scrape https://example.com
+sonde search "rust http client"
+sonde map https://example.com
+sonde install                     # adds the MCP server to the agents on this machine
 ```
 
-With Docker, including Chromium:
-
-```sh
-cp docker/.env.example docker/.env            # set SONDE_API_TOKEN and COMPOSE_PROFILES
-docker compose -f docker/docker-compose.yml up -d --build --wait
-```
+Browser sessions need Chromium or Chrome on the machine.
+[docs/install.md](docs/install.md) has the other ways to install Sonde: by hand, from source,
+as a server and with Docker. [docs/deploy.md](docs/deploy.md) covers hosting.
 
 ## Measured
 
-One run on a GitHub runner with 4 cores and 16 GB, from
-[bench/results.json](bench/results.json). [bench/README.md](bench/README.md) says how.
+<picture>
+  <source media="(max-width: 600px)" srcset=".github/media/measured-phone.webp">
+  <img src=".github/media/measured.webp" width="100%" alt="4.06 ms to turn a 40 KB article into Markdown, median. 75 browser sessions open at once. 20.3 MB of memory for an idle server. 43.6 MB for the binary.">
+</picture>
 
-| | |
+One run on a GitHub runner with 4 cores and 16 GB. Each of the 75 sessions had its own
+Chromium. The idle server had no browser open. The numbers are in
+[bench/results.json](bench/results.json), the method in [bench/README.md](bench/README.md).
+
+## Compared with Firecrawl, Tavily and Browserbase
+
+| | Sonde | Firecrawl | Tavily | Browserbase |
+|---|---|---|---|---|
+| Where it runs | Your machine | Their cloud, [a local program][fc-local] or [your server][fc-self] | [Their cloud][tv] | [Their cloud][bb-managed] |
+| License | MIT | [AGPL-3.0][fc-license] | | |
+| Web search | Yes | Yes. [The local program asks their cloud][fc-local] | [Yes][tv-search] | [Yes][bb-search] |
+| Page to Markdown | Yes, also PDF and Office | [Yes, also PDF and Office][fc-parse] | [Yes][tv-extract] | [Yes, without JavaScript or PDF][bb-fetch] |
+| Crawl and map | Yes | [Yes][fc-crawl] | [Yes][tv-crawl] | |
+| Browser sessions | Up to 30 days | [In their cloud][fc-cloud], [up to 1 hour][fc-browser] | | [Up to 6 hours][bb-timeout] |
+| A person can step in | Yes, and the agent is cut off meanwhile | [Yes, live view][fc-browser] | | [Yes, live view][bb-live] |
+| Data in your own JSON schema | No | [Yes][fc-json] | [In research reports][tv-research] | [Yes][bb-fetch] |
+| Proxies | Bring your own | [Included][fc-proxies] | | [Included in paid plans][bb-plans] |
+| Captchas | A person, or your 2Captcha key | | | [Solved for you in paid plans][bb-plans] |
+| Price | Free. You pay for your machine | [1,000 credits a month free][fc-billing], then paid | [1,000 credits a month free][tv-credits], then paid | [1 browser hour free][bb-plans], then from $20 a month |
+
+Checked against their documentation on 28 December 2026. An empty cell means that we found
+nothing to cite.
+
+**When another tool fits better**
+
+- **Firecrawl** fills your JSON schema from a page, acts on a page from a prompt, and connects
+  to [data providers][fc-alexandria] for filings and court records. Its proxies come with it.
+- **Tavily** runs the search for you, so no engine turns your server away, and it writes
+  [research reports with sources][tv-research].
+- **Browserbase** runs 100 browsers at once on its $99 plan and [records every session][bb-replay].
+  It solves captchas and has a SOC 2 report.
+
+With Sonde you run the machine, the updates and the proxies yourself.
+
+## Keep your code
+
+Clients of all three services work with Sonde once you change their address:
+
+```python
+TavilyClient(api_key=token, api_base_url="http://localhost:7317")
+Firecrawl(api_key=token, api_url="http://localhost:7317")
+Browserbase(api_key=token, base_url="http://localhost:7317")
+```
+
+| Clients of | What Sonde answers |
 |---|---|
-| 40 KB article to Markdown, median | 4.06 ms |
-| Browser sessions open at once, each with its own Chromium | 75 |
-| Memory of an idle server, without browsers | 20 MB |
-| Size of the binary | 43.6 MB |
+| Tavily | `POST /search` |
+| Firecrawl v2 | `/v2/scrape`, `/v2/batch/scrape`, `/v2/crawl`, `/v2/map`, `/v2/search` |
+| Browserbase | `/v1/sessions` and `/v1/contexts`, then `connectOverCDP(session.connectUrl)` |
 
-## Interfaces
+Some options have no equivalent, such as Firecrawl's `json` format, `actions` and webhooks.
+Those requests fail with a message that names the option.
+[The skill](skills/sonde/SKILL.md#existing-sdks) lists the settings for JavaScript, and the
+environment variables that the SDKs ignore.
+
+## Ways to use it
 
 | For | Use |
 |---|---|
 | Claude Code, Cursor, Codex and other MCP clients | `sonde mcp` on stdio, or `/mcp` over HTTP. With `SONDE_URL` set, `sonde mcp` shares that server's sessions |
 | Shell and scripts | `sonde <command> --json` |
 | Other programs | REST under `/api`: `search`, `scrape`, `map`, `crawl`, `sessions`, `takeover` |
-| Tavily clients | `POST /search` |
-| Firecrawl v2 clients | `/v2/scrape`, `/v2/batch/scrape`, `/v2/crawl`, `/v2/map`, `/v2/search` |
-| Browserbase clients | `/v1/sessions` and `/v1/contexts`, then `connectOverCDP(session.connectUrl)` |
 
-The MCP server follows the `2026-07-28` and `2025-11-25` protocol versions. Clients
-without a code mode get five tools, one of which runs small scripts against the engine;
-the others get one typed tool per operation. [skills/sonde/SKILL.md](skills/sonde/SKILL.md)
-explains to agents when to use what, and how to point each SDK at Sonde.
+The MCP server follows the `2026-07-28` and `2025-11-25` protocol versions. Clients without a
+code mode get five tools, one of which runs small scripts against the engine. The others get
+one typed tool per operation. [skills/sonde/SKILL.md](skills/sonde/SKILL.md) tells agents when
+to use what.
 
-## Settings
+## Questions
 
-| Variable | Meaning |
-|---|---|
-| `SONDE_API_TOKEN` | Required unless the server listens on loopback only |
-| `SONDE_BIND_ADDR`, `SONDE_PUBLIC_URL` | Listen address, and the origin that links are made from |
-| `SONDE_DATA_DIR` | Profiles, crawls and caches. Default `~/.local/share/sonde` |
-| `SONDE_FALLBACK_PROXY` | `http://` or `socks5://` proxy for pages that refuse a direct request. Also turns on Startpage as a search engine, which currently refuses most requests without a browser. Suits residential proxies billed by traffic |
-| `SONDE_DEFAULT_PROXY` | The same for all traffic, always |
-| `SONDE_BRAVE_API_KEY`, `SONDE_SERPER_API_KEY`, `SONDE_SEARXNG_URL` | More search engines |
-| `SONDE_PARALLEL_SEARCH` | `1` also asks Parallel's hosted search when the other engines come up short. Sends those queries to a third party; read its terms first |
-| `SONDE_TWOCAPTCHA_KEY` | Solves captchas for requests that ask with `solve_challenges` |
-| `SONDE_BROWSER_DISPLAY` | `xvfb` gives every browser a screen of its own, `headless` none, `headed` uses `DISPLAY`. Default: `xvfb` if installed |
-| `SONDE_MAX_SESSIONS` | Open browser sessions, default 10 |
-| `SONDE_CRAWL_RETENTION_HOURS`, `SONDE_CRAWL_STORE_MAX_MB` | When finished crawls are deleted |
-| `SONDE_ALLOW_PRIVATE_EGRESS` | `1` allows private addresses |
-| `SONDE_LOG` | Log filter, default `warn` |
+**Is there an open source alternative to Browserbase?**
+Sonde is one. It serves the Browserbase session API from your own machine, each session in its
+own Chromium. Playwright and Puppeteer connect as before.
 
-## Security
+**Can I search the web from an agent without an API key?**
+Yes, `sonde search` needs none. Engines often turn servers in datacenters away; there, add
+SearXNG, a search key or a proxy.
 
-- Private, loopback, link-local and cloud metadata addresses are refused for HTTP, crawls
-  and everything Chromium loads. Names are resolved once and connected to by address.
-- What a page says is data. Results for agents are marked `UNTRUSTED`, and tool
-  descriptions never contain page text.
-- A takeover link works once. While a person drives, the agent can neither act nor watch.
-  This protects against an agent that reads along. It cannot protect against one that
-  planted its own script in the page beforehand, so hand over only sessions of agents you
-  trust with that site.
-- Processes of other users on the same machine can reach a server that runs without
-  `SONDE_API_TOKEN`. Set one on shared machines.
-- PDF and Office files are converted in a separate process with a time limit and,
-  on Linux, a memory limit.
-- Every session has its own Chromium with its own screen and clipboard. Chromium opens no
-  debugging port; only Sonde is connected to it.
-- Chromium runs in its sandbox. `SONDE_CHROMIUM_NO_SANDBOX=1` turns that off and is meant
-  for tests with your own pages.
+**How does an agent get past a login or a 2FA code?**
+It asks for a takeover and gives you a link that works once. You sign in and press Finish. The
+agent is disconnected in the meantime, password fields are cleared before it comes back, and it
+continues in the same browser. [What this cannot protect against](docs/security-model.md).
 
-Respect the terms and robots rules of the sites you visit. Crawls follow `robots.txt`
-unless told otherwise.
+**Does Sonde send my data to anyone?**
+Pages are requested from the sites themselves and searches go to the search engines. Other
+services take part only if you set their key or switch them on.
+
+## Settings and security
+
+Sonde runs without configuration. [docs/settings.md](docs/settings.md) lists the variables for
+proxies, search keys, limits and storage.
+
+- Private, loopback and cloud metadata addresses are refused, for HTTP and for Chromium.
+- Text from a page reaches the agent marked `UNTRUSTED`.
+- A server that listens beyond loopback needs `SONDE_API_TOKEN`.
+- Every session has its own Chromium, which runs in its sandbox.
+
+[docs/security-model.md](docs/security-model.md) has the details, and what a takeover cannot protect against.
+Respect the terms and robots rules of the sites you visit. Crawls follow `robots.txt` unless
+told otherwise.
 
 ## License
 
-MIT. SearXNG, which the Docker setup can start next to Sonde, is a separate AGPL-3.0
-program that Sonde talks to over HTTP.
+[MIT](LICENSE). SearXNG, which the Docker setup can start next to Sonde, is a separate AGPL-3.0
+program that Sonde talks to over HTTP. The film is written in Bloodshot, and its source is in
+[trailer/](trailer/README.md).
+
+[fc-local]: https://github.com/firecrawl/firecrawl#what-runs-where
+[fc-self]: https://docs.firecrawl.dev/contributing/self-host
+[fc-license]: https://github.com/firecrawl/firecrawl#license
+[fc-parse]: https://docs.firecrawl.dev/features/document-parsing
+[fc-crawl]: https://docs.firecrawl.dev/features/crawl
+[fc-cloud]: https://docs.firecrawl.dev/contributing/open-source-or-cloud
+[fc-browser]: https://docs.firecrawl.dev/features/browser
+[fc-json]: https://docs.firecrawl.dev/features/llm-extract
+[fc-proxies]: https://docs.firecrawl.dev/features/proxies
+[fc-billing]: https://docs.firecrawl.dev/billing
+[fc-alexandria]: https://docs.firecrawl.dev/features/alexandria
+[tv]: https://docs.tavily.com
+[tv-search]: https://docs.tavily.com/documentation/api-reference/endpoint/search
+[tv-extract]: https://docs.tavily.com/documentation/api-reference/endpoint/extract
+[tv-crawl]: https://docs.tavily.com/documentation/api-reference/endpoint/crawl
+[tv-research]: https://docs.tavily.com/documentation/api-reference/endpoint/research
+[tv-credits]: https://docs.tavily.com/documentation/api-credits
+[bb-managed]: https://docs.browserbase.com/platform/browser/getting-started/remote-browser-versus-local-browser
+[bb-search]: https://docs.browserbase.com/platform/search/overview
+[bb-fetch]: https://docs.browserbase.com/platform/fetch/overview
+[bb-timeout]: https://docs.browserbase.com/platform/browser/long-sessions/timeouts
+[bb-live]: https://docs.browserbase.com/platform/browser/observability/session-live-view
+[bb-plans]: https://docs.browserbase.com/account/billing/plans
+[bb-replay]: https://docs.browserbase.com/platform/browser/observability/session-replay
