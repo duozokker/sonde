@@ -275,9 +275,15 @@ impl From<ScrapeResponse> for FirecrawlDocument {
             attributes: (!page.attributes.is_empty()).then_some(page.attributes),
             contacts: page.contacts,
             metadata,
-            warning: r.challenge.is_blocked().then(|| {
-                "The target answered with a bot wall; this is not the page's content.".into()
-            }),
+            warning: match r.challenge.kind {
+                ChallengeKind::None => None,
+                ChallengeKind::LoginRequired => {
+                    Some("The target showed its login; this is not the page's content.".into())
+                }
+                _ => Some(
+                    "The target answered with a bot wall; this is not the page's content.".into(),
+                ),
+            },
             ..Self::default()
         }
     }

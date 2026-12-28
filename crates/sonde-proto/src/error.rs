@@ -33,6 +33,8 @@ error_codes! {
     Forbidden = "forbidden", 403, false;
     /// The SSRF guard refused the destination.
     EgressBlocked = "egress_blocked", 403, false;
+    /// The target shows the page only to people who are logged in there.
+    LoginRequired = "login_required", 403, false;
     NotFound = "not_found", 404, false;
     /// E.g. browser profile already in use.
     Conflict = "conflict", 409, false;

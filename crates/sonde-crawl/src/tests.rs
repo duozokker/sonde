@@ -358,6 +358,40 @@ async fn scrape_escalates_on_spa_shell_and_cloudflare() {
 }
 
 #[tokio::test]
+async fn a_login_is_reported_and_not_rendered() {
+    let web = Web::new([
+        (
+            "https://a.test/profile",
+            Reply {
+                challenge: ChallengeKind::EmptySpaShell,
+                final_url: Some("https://a.test/accounts/login/?next=profile".into()),
+                ..reply("shell")
+            },
+        ),
+        (
+            "https://a.test/report",
+            reply("<title>Sign in</title><form><input type=password></form>"),
+        ),
+        (
+            "https://a.test/login",
+            reply("<title>Sign in</title><form><input type=password></form>"),
+        ),
+    ]);
+    let chromium = Chromium::new(Ok("rendered"));
+    let c = builder(&web).browser(chromium.clone()).build().unwrap();
+    for (path, kind) in [
+        ("profile", ChallengeKind::LoginRequired),
+        ("report", ChallengeKind::LoginRequired),
+        ("login", ChallengeKind::None),
+    ] {
+        let page = url(&format!("https://a.test/{path}"));
+        let got = c.scrape(ScrapeRequest::new(page)).await.unwrap();
+        assert_eq!(got.challenge.kind, kind, "{path}");
+    }
+    assert_eq!(chromium.renders(), 0);
+}
+
+#[tokio::test]
 async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     let web = Web::new([
         ("https://a.test/", reply("plain")),

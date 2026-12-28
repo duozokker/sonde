@@ -255,6 +255,17 @@ pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
                 );
             } else if r.challenge.kind == ChallengeKind::RateLimited {
                 err.push_str("note: the target is rate limiting this address\nfix: wait before retrying, or use --proxy\n");
+            } else if matches!(
+                r.challenge.kind,
+                ChallengeKind::LoginRequired | ChallengeKind::Refused
+            ) {
+                let e = r.challenge.to_error();
+                let _ = writeln!(
+                    err,
+                    "note: {}\nfix: {}",
+                    e.message,
+                    e.fix.unwrap_or_default()
+                );
             } else if r.challenge.kind != ChallengeKind::None {
                 let _ = writeln!(
                     err,

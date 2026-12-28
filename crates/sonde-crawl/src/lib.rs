@@ -23,6 +23,7 @@ mod contacts;
 mod discovery;
 mod elements;
 mod job;
+mod login;
 mod map;
 mod politeness;
 mod robots;

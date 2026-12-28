@@ -224,6 +224,12 @@ pub enum ChallengeKind {
     Akamai,
     /// A proof-of-work page that a browser passes by itself.
     Anubis,
+    /// A script that a browser often passes by itself, or a picture puzzle.
+    AwsWaf,
+    /// The site turned this address away and offers nothing to solve.
+    Refused,
+    /// The site shows its login instead of the page.
+    LoginRequired,
     /// Content needs JavaScript; render it in a browser.
     EmptySpaShell,
     RateLimited,
@@ -250,12 +256,18 @@ impl ChallengeVerdict {
     pub fn is_wall(&self) -> bool {
         !matches!(
             self.kind,
-            ChallengeKind::None | ChallengeKind::EmptySpaShell
+            ChallengeKind::None | ChallengeKind::EmptySpaShell | ChallengeKind::LoginRequired
         )
     }
     /// Rendering in a real browser is the sensible next step.
     pub fn needs_browser(&self) -> bool {
-        !matches!(self.kind, ChallengeKind::None | ChallengeKind::RateLimited)
+        !matches!(
+            self.kind,
+            ChallengeKind::None
+                | ChallengeKind::RateLimited
+                | ChallengeKind::Refused
+                | ChallengeKind::LoginRequired
+        )
     }
 }
 
@@ -305,10 +317,21 @@ pub trait CaptchaSolver: Send + Sync {
 impl ChallengeVerdict {
     /// Error for callers that cannot proceed past this verdict.
     pub fn to_error(&self) -> SondeError {
-        use crate::ErrorCode::{ChallengeBlocked, RateLimited};
+        use crate::ErrorCode::{ChallengeBlocked, LoginRequired, RateLimited};
         match self.kind {
             ChallengeKind::RateLimited => SondeError::new(RateLimited, "target is rate limiting")
                 .with_fix("Wait, or retry through a different proxy."),
+            ChallengeKind::LoginRequired => {
+                SondeError::new(LoginRequired, "the site shows this page only after a login")
+                    .with_fix(
+                        "Open a browser session with a saved profile that is logged in, or hand a \
+                         new session to the user for the login.",
+                    )
+            }
+            ChallengeKind::Refused => {
+                SondeError::new(ChallengeBlocked, "the site refuses this address")
+                    .with_fix("Retry through a residential proxy, or use another source.")
+            }
             kind => SondeError::new(ChallengeBlocked, format!("target answered with {kind:?}"))
                 .with_fix("Open a browser session, or request a human takeover."),
         }
