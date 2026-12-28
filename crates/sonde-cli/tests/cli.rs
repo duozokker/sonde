@@ -7,7 +7,7 @@ use sonde_cli::{
 };
 use sonde_proto::{
     McpClientMode, PageAction, RenderMode, SearchDepth, SearchHit, SearchResponse, SondeError,
-    SondeResult, SondeRuntime, Url, async_trait, mock::MockRuntime,
+    SondeResult, SondeRuntime, TimeRange, Url, async_trait, mock::MockRuntime,
 };
 use std::{
     collections::HashMap,
@@ -442,6 +442,8 @@ async fn remote_mode_sends_typed_operations_and_builds_no_engine() {
             "a.com",
             "--include-domain",
             "b.com",
+            "--time-range",
+            "week",
             "--exclude-domain",
             "c.com",
         ])
@@ -476,7 +478,8 @@ async fn remote_mode_sends_typed_operations_and_builds_no_engine() {
     assert_eq!(seen[0].1.as_deref(), Some("tok"));
     assert!(matches!(&seen[0].2, Operation::Search(r)
         if r.max_results == 4 && r.search_depth == SearchDepth::Advanced
-        && r.include_domains == ["a.com", "b.com"] && r.exclude_domains == ["c.com"]));
+        && r.include_domains == ["a.com", "b.com"] && r.exclude_domains == ["c.com"]
+        && r.time_range == Some(TimeRange::Week)));
     assert!(matches!(&seen[2].2, Operation::Scrape(r) if r.options.render == RenderMode::Always));
     assert!(
         matches!(&seen[3].2, Operation::Crawl { request, wait: false, brief: true }
