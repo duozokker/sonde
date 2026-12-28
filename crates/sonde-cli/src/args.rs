@@ -3,7 +3,7 @@
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sonde_proto::{
     ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, SearchTopic, Secret,
-    SondeConfig, SondeError, SondeResult, Url,
+    Signal, SondeConfig, SondeError, SondeResult, Url,
 };
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -38,6 +38,16 @@ Add --json to any command for machine-readable output on stdout.
 /// later so a clap error never echoes them.
 fn secret(s: &str) -> Result<Secret, Infallible> {
     Ok(Secret::new(s))
+}
+
+/// `Acme=acme,link:portal.acme.com`; a name alone is its own term.
+fn signal(s: &str) -> Result<Signal, String> {
+    let (name, terms) = s.split_once('=').unwrap_or((s, s));
+    let terms = terms.split(',').map(str::trim).filter(|t| !t.is_empty());
+    Ok(Signal {
+        name: name.trim().to_owned(),
+        look_for: terms.map(str::to_owned).collect(),
+    })
 }
 
 fn positive(s: &str) -> Result<usize, String> {
@@ -150,7 +160,14 @@ pub struct SearchArgs {
 
 #[derive(Debug, Args)]
 pub struct ScrapeArgs {
-    pub url: String,
+    /// Several are read at once; `-` takes them from stdin, one per line.
+    #[arg(required = true, value_name = "URL")]
+    pub urls: Vec<String>,
+    /// Does the site use this? A name and what gives it away, looked for on the page and
+    /// the likeliest others of the site; repeatable. See `Signal` in the docs for places
+    /// (`link:portal.acme.com`), `acme*` and `acme ~ payroll`.
+    #[arg(long, value_name = "NAME=TERM,TERM", value_parser = signal, action = ArgAction::Append)]
+    pub signal: Vec<Signal>,
     #[arg(long, value_enum, default_value_t = Format::Markdown)]
     pub format: Format,
     /// Render with Chromium.
@@ -358,6 +375,8 @@ pub enum Format {
     Images,
     /// E-mail addresses, phone numbers, social profiles and the imprint.
     Contacts,
+    /// What the site is built with and runs on, with the evidence.
+    Tech,
 }
 
 impl Format {
@@ -367,10 +386,11 @@ impl Format {
             Self::Html => Some(ExtractFormat::Html),
             Self::Text => Some(ExtractFormat::Text),
             Self::Links => Some(ExtractFormat::Links),
-            Self::Images | Self::Contacts => None,
+            Self::Images | Self::Contacts | Self::Tech => None,
         };
         options.images = self == Self::Images;
         options.contacts = self == Self::Contacts;
+        options.tech = self == Self::Tech;
         options.extract.formats = extract.into_iter().collect();
         options.extract.formats.push(ExtractFormat::Metadata);
     }
@@ -500,6 +520,26 @@ fn parse_env<T: std::str::FromStr>(name: &str, raw: &str) -> SondeResult<T> {
     })
 }
 
+/// `-` stands for the lines of `stdin`. Never empty.
+pub(crate) fn web_urls(inputs: &[String], stdin: impl std::io::Read) -> SondeResult<Vec<Url>> {
+    let mut stdin = Some(stdin);
+    let mut urls = Vec::new();
+    for input in inputs {
+        if input != "-" {
+            urls.push(web_url(input)?);
+        } else if let Some(stdin) = stdin.take() {
+            let lines = std::io::read_to_string(stdin)
+                .map_err(|_| SondeError::invalid("cannot read URLs from stdin"))?;
+            let lines = lines.lines().map(str::trim).filter(|l| !l.is_empty());
+            urls.extend(lines.map(web_url).collect::<SondeResult<Vec<_>>>()?);
+        }
+    }
+    if urls.is_empty() {
+        return Err(SondeError::invalid("no URL given").with_fix("Pass a URL such as example.com."));
+    }
+    Ok(urls)
+}
+
 /// An http(s) URL; a bare host such as `example.com` gets `https://`.
 pub(crate) fn web_url(input: &str) -> SondeResult<Url> {
     let input = input.trim();
@@ -516,4 +556,22 @@ pub(crate) fn web_url(input: &str) -> SondeResult<Url> {
         );
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_and_url_lists_are_read_as_written() {
+        let acme = signal("Acme = acme*, link:portal.acme.com").unwrap();
+        assert_eq!((acme.name.as_str(), acme.look_for.len()), ("Acme", 2));
+        assert_eq!(acme.look_for[1], "link:portal.acme.com");
+        assert_eq!(signal("Acme").unwrap().look_for, ["Acme"]);
+        let list = ["a.example".to_owned(), "-".to_owned()];
+        let urls = web_urls(&list, "http://b.example\n\n c.example \n".as_bytes()).unwrap();
+        let hosts: Vec<_> = urls.iter().filter_map(Url::host_str).collect();
+        assert_eq!(hosts, ["a.example", "b.example", "c.example"]);
+        assert!(web_urls(&list[1..], &b""[..]).is_err());
+    }
 }

@@ -549,6 +549,7 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     fn site(seen: &Seen) -> Reply {
         match seen.target.as_str() {
             "/open" => Reply::html("open"),
+            "/down" => Reply::new(503, "try later"),
             _ => Reply::new(403, "no").header("cf-mitigated", "challenge"),
         }
     }
@@ -562,6 +563,7 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     let guard = TestGuard::with(&[
         ("wall.test", direct.addr),
         ("both.test", direct.addr),
+        ("down.test", direct.addr),
         ("post.test", direct.addr),
     ]);
     let fetcher = WreqFetcher::new(guard, None)
@@ -581,6 +583,10 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     let asked = direct.seen().len();
     assert_eq!(fetch(get("wall.test", "/y")).await.body, "via proxy");
     assert_eq!(direct.seen().len(), asked, "the site is not asked twice");
+
+    // A refusal that does not say so.
+    assert_eq!(fetch(get("down.test", "/down")).await.body, "via proxy");
+    let asked = direct.seen().len();
 
     // Refused both ways: the direct answer stands, and the next try starts there again.
     for _ in 0..2 {

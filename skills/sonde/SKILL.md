@@ -17,6 +17,8 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A keyword, for SEO | `sonde search "heat pump" --suggest --rank-of example.com` | Longer keywords, questions people ask, and the domain's place on Google |
 | One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
 | A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
+| A site, what is it built with? | `sonde scrape https://example.com --format tech` | CMS, shop, analytics, booking, chat, mail and hosting, each with its proof |
+| Many sites, which ones use a product? | `sonde scrape --signal "Acme=acme*,portal.acme.com" - < sites.txt` | Yes with page and proof, no, or unclear. Unclear is not a no |
 | A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript |
 | A topic people post about | `sonde search "heat pump noise" --topic post` | Posts from Bluesky, Hacker News, Mastodon, Threads and YouTube |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |

@@ -4,8 +4,8 @@
 use crate::{args::Format, ops::Reply};
 use serde_json::{Value, json};
 use sonde_proto::{
-    ChallengeKind, Contacts, CrawlItem, ErrorCode, PageChange, SessionInfo, SondeError,
-    SondeResult, UNTRUSTED_PREFIX,
+    Answer, ChallengeKind, Contacts, CrawlItem, ErrorCode, ExtractedPage, PageChange, PageLink,
+    SessionInfo, SignalAnswer, SondeError, SondeResult, Tech, UNTRUSTED_PREFIX,
 };
 use std::fmt::Write as _;
 
@@ -171,6 +171,75 @@ fn crawl_row(item: &CrawlItem) -> String {
     }
 }
 
+/// What was asked of this page: its signals, or else one format.
+fn content(page: &ExtractedPage, format: Format) -> Option<String> {
+    if !page.signals.is_empty() {
+        return Some(signal_rows(page));
+    }
+    match format {
+        Format::Html => page.html.clone(),
+        Format::Text => page.text.clone(),
+        Format::Links => {
+            let row = |l: &PageLink| format!("{}  {}", line(&l.url), line(&l.text));
+            Some(page.links.iter().map(row).collect::<Vec<_>>().join("\n"))
+        }
+        Format::Images => Some(page.images.join("\n")),
+        Format::Contacts => page.contacts.as_ref().map(contact_rows),
+        Format::Tech => Some(
+            page.tech
+                .iter()
+                .map(tech_row)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Format::Markdown => page.markdown.clone(),
+    }
+}
+
+fn tech_row(t: &Tech) -> String {
+    let version = t
+        .version
+        .as_ref()
+        .map(|v| format!(" {}", line(v)))
+        .unwrap_or_default();
+    let category = t.categories.first().map_or("Other", String::as_str);
+    format!(
+        "{category:<24} {}{}  ({})",
+        line(&t.name),
+        version,
+        line(&t.evidence)
+    )
+}
+
+fn signal_rows(page: &ExtractedPage) -> String {
+    let row = |a: &SignalAnswer| {
+        let text = |o: &Option<String>| line(o.as_deref().unwrap_or_default());
+        let (answer, why) = match a.answer {
+            Answer::Yes => (
+                "yes",
+                format!(
+                    "{}: {}  on {}",
+                    text(&a.place),
+                    text(&a.snippet),
+                    text(&a.url)
+                ),
+            ),
+            Answer::No if a.mute_images.is_empty() => ("no", format!("{} pages read", a.pages)),
+            Answer::No => (
+                "no",
+                format!(
+                    "{} pages read, {} images without a name",
+                    a.pages,
+                    a.mute_images.len()
+                ),
+            ),
+            Answer::Unclear => ("unclear", text(&a.reason)),
+        };
+        format!("{answer:<7}  {}  {}  {why}", line(&a.name), line(&page.url))
+    };
+    page.signals.iter().map(row).collect::<Vec<_>>().join("\n")
+}
+
 pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
     let (mut out, mut err) = (String::new(), String::new());
     match reply {
@@ -229,20 +298,7 @@ pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
         }
         Reply::Scrape(r) => {
             let page = &r.page;
-            let content = match format {
-                Format::Html => page.html.clone(),
-                Format::Text => page.text.clone(),
-                Format::Links => Some(
-                    page.links
-                        .iter()
-                        .map(|l| format!("{}  {}", line(&l.url), line(&l.text)))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-                Format::Images => Some(page.images.join("\n")),
-                Format::Contacts => page.contacts.as_ref().map(contact_rows),
-                Format::Markdown => page.markdown.clone(),
-            };
+            let content = content(page, format);
             out = match content.filter(|c| !c.is_empty()) {
                 Some(c) => framed(&format!("{}\n", clean(&c).trim_end())),
                 None => "No content in this format.\n".into(),
@@ -288,7 +344,17 @@ pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
             changes,
         } => {
             if !items.is_empty() {
-                out = framed(&items.iter().map(crawl_row).collect::<String>());
+                let row = |item: &CrawlItem| {
+                    let page = item.result.as_ref().map(|r| &r.page);
+                    match page.and_then(|p| Some((p, content(p, format)?))) {
+                        Some((p, c)) if !p.signals.is_empty() => format!("{}\n", clean(&c)),
+                        Some((_, c)) if !c.is_empty() => {
+                            format!("# {}\n{}\n\n", line(&item.url), clean(&c).trim_end())
+                        }
+                        _ => crawl_row(item),
+                    }
+                };
+                out = framed(&items.iter().map(row).collect::<String>());
             }
             let summary = format!(
                 "{:?} · {}/{} pages · {} failed · job {}\n",

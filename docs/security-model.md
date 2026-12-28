@@ -21,6 +21,8 @@
   their own with a time limit and, on Linux, a memory limit.
 - A proxy inside your own network is told the address that was checked and not the name, so it
   has to allow `CONNECT` to addresses, on port 80 too.
+- Asking what a site is built with, or for a `dns:` signal, sends the site's domain and
+  address to Google's public DNS resolver.
 - Every session has its own Chromium with its own screen and clipboard. Chromium opens no
   debugging port; only Sonde is connected to it.
 - Chromium runs in its sandbox. `SONDE_CHROMIUM_NO_SANDBOX=1` turns that off and is meant

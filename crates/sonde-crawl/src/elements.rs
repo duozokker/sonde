@@ -1,11 +1,12 @@
 //! What a scrape can read from the elements of a page, beyond its content.
 
-use crate::contacts;
+use crate::{contacts, signals};
 use dom_smoothie::dom_query::{Document, Matcher};
 use sonde_proto::{
     AttributeQuery, AttributeValues, ErrorCode, ExtractFormat, ExtractOptions, ExtractRequest,
-    ExtractedPage, Extractor, ScrapeOptions, SondeError, SondeResult,
+    ExtractedPage, Extractor, HeaderList, ScrapeOptions, Signal, SondeError, SondeResult,
 };
+use sonde_sources::tech::{self, DnsRecord, Site};
 use std::{
     collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -22,6 +23,9 @@ pub(crate) struct Wanted {
     images: bool,
     attributes: Vec<AttributeQuery>,
     contacts: bool,
+    /// The response headers and the site's DNS, to find its technology with.
+    pub tech: Option<(HeaderList, Vec<DnsRecord>)>,
+    signals: Vec<Signal>,
 }
 
 impl Wanted {
@@ -30,11 +34,17 @@ impl Wanted {
             images: options.images,
             attributes: options.attributes.clone(),
             contacts: options.contacts,
+            tech: None,
+            signals: options.signals.clone(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.images && !self.contacts && self.attributes.is_empty()
+        !self.images
+            && !self.contacts
+            && self.attributes.is_empty()
+            && self.tech.is_none()
+            && self.signals.is_empty()
     }
 }
 
@@ -73,6 +83,7 @@ pub(crate) fn fill(
         options: ExtractOptions {
             formats: vec![
                 ExtractFormat::Html,
+                ExtractFormat::RawHtml,
                 ExtractFormat::Text,
                 ExtractFormat::Links,
                 ExtractFormat::Metadata,
@@ -82,6 +93,18 @@ pub(crate) fn fill(
         },
         ..request.clone()
     })?;
+    let raw = whole.raw_html.as_deref().unwrap_or_default();
+    if let Some((headers, dns)) = &wanted.tech {
+        page.tech = tech::detect(&Site {
+            url: &request.final_url,
+            html: raw,
+            headers,
+            dns,
+        });
+    }
+    if !wanted.signals.is_empty() {
+        page.signals = signals::on_page(&wanted.signals, &whole, &request.final_url)?;
+    }
     catch_unwind(AssertUnwindSafe(|| {
         let doc = Document::from(whole.html.as_deref().unwrap_or_default());
         if wanted.images {

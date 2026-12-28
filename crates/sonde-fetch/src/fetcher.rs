@@ -209,11 +209,13 @@ impl WreqFetcher {
             return self.run(req, Some(fallback)).await;
         }
         let direct = self.run(req.clone(), None).await?;
-        if !direct.challenge.is_wall() {
+        // Hosting companies refuse addresses they dislike without a word about it.
+        let refused = |r: &FetchResponse| r.challenge.is_wall() || matches!(r.status, 403 | 503);
+        if !refused(&direct) {
             return Ok(direct);
         }
         match self.run(req, Some(fallback)).await {
-            Ok(mut got) if !got.challenge.is_wall() => {
+            Ok(mut got) if !refused(&got) => {
                 self.remember_wall(host);
                 got.elapsed_ms += direct.elapsed_ms;
                 Ok(got)

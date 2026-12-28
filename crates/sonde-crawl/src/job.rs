@@ -5,6 +5,7 @@ use crate::{
     discovery::{Net, RobotsState, SITEMAP_BACKLOG},
     politeness::Pace,
     scrape::{Known, Scraped, is_credential_header},
+    signals,
     store::{Change, NewPage, PageRecord, PageRow, PageState, Previous, Stamp, StoredPage},
     urls::{Identity, Scope, Section, bare_host, is_asset, origin_of},
 };
@@ -166,7 +167,26 @@ struct PageDone {
     spaced: bool,
 }
 
+/// A batch that looks for signals has an answer for every site, also for one that failed.
 async fn run_page(
+    ctx: Arc<Context>,
+    scope: Arc<Scope>,
+    page: PageRow,
+    url: Url,
+    gap: Duration,
+) -> PageDone {
+    let mut done = load_page(ctx.clone(), scope, page, url.clone(), gap).await;
+    let wanted = &ctx.request.scrape.signals;
+    if let Outcome::Failed(e) = &done.outcome
+        && ctx.is_batch()
+        && !wanted.is_empty()
+    {
+        done.outcome = Outcome::Done(Box::new(signals::unanswered(&url, wanted, e)));
+    }
+    done
+}
+
+async fn load_page(
     ctx: Arc<Context>,
     scope: Arc<Scope>,
     page: PageRow,
@@ -226,7 +246,13 @@ async fn run_page(
             options: options.clone(),
         };
         let known = ctx.known(&page).await;
-        match ctx.inner.pipeline.scrape(request, true, known, slot).await {
+        let loaded = if ctx.is_batch() && !options.signals.is_empty() {
+            let allowed = |u: &Url| rules.as_ref().is_none_or(|r| r.is_allowed(u));
+            ctx.inner.look(request, known, slot, delay, allowed).await
+        } else {
+            ctx.inner.pipeline.scrape(request, true, known, slot).await
+        };
+        match loaded {
             Ok(scraped) => {
                 let response = &scraped.response;
                 if response.status == 429 || response.challenge.kind == ChallengeKind::RateLimited {

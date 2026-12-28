@@ -28,6 +28,7 @@ mod map;
 mod politeness;
 mod robots;
 mod scrape;
+mod signals;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -229,6 +230,7 @@ impl CrawlerBuilder {
             limiter: HostLimiter::default(),
             settings: self.settings,
             sources: self.sources,
+            logos: DashMap::new(),
             active: DashMap::new(),
             events: broadcast::channel(256).0,
             shutdown: CancellationToken::new(),
@@ -255,6 +257,8 @@ struct Inner {
     job_slots: Slots,
     settings: Settings,
     sources: Option<Arc<Sources>>,
+    /// Pictures that signals look for, by URL.
+    logos: DashMap<String, sonde_sources::logo::Logo>,
     active: DashMap<String, Active>,
     events: broadcast::Sender<CrawlJob>,
     shutdown: CancellationToken,
@@ -442,6 +446,8 @@ fn reads_site(req: &ScrapeRequest) -> bool {
         && o.attributes.is_empty()
         && !o.images
         && !o.contacts
+        && !o.tech
+        && o.signals.is_empty()
 }
 
 /// Heading, a line with what is known, then the text.
@@ -533,17 +539,25 @@ impl Crawler for DefaultCrawler {
             None => {
                 let spent = millis(queued.elapsed());
                 req.options.timeout_ms = millis(budget).saturating_sub(spent).max(1);
-                let page = inner
-                    .pipeline
-                    .scrape(req.clone(), false, None, slot)
-                    .await?;
                 let sources = inner.sources.as_ref().filter(|_| reads_site(&req));
-                match sources.and_then(|s| s.parse(&req.url, &page.body)) {
-                    Some(found) => ScrapeResponse {
-                        rendered: page.response.rendered,
-                        ..from_records(&req, found, started)
-                    },
-                    None => page.response,
+                if req.options.signals.is_empty() {
+                    let page = inner
+                        .pipeline
+                        .scrape(req.clone(), false, None, slot)
+                        .await?;
+                    match sources.and_then(|s| s.parse(&req.url, &page.body)) {
+                        Some(found) => ScrapeResponse {
+                            rendered: page.response.rendered,
+                            ..from_records(&req, found, started)
+                        },
+                        None => page.response,
+                    }
+                } else {
+                    let (url, signals) = (req.url.clone(), req.options.signals.clone());
+                    let delay = inner.settings.host_delay;
+                    let done = inner.look(req, None, slot, delay, |_| true).await;
+                    let done = done.unwrap_or_else(|e| signals::unanswered(&url, &signals, &e));
+                    done.response
                 }
             }
         };

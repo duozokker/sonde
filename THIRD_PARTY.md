@@ -11,6 +11,8 @@ Logic ported to Rust from other projects. Crates.io dependencies carry their own
 | [extruct](https://github.com/scrapinghub/extruct) | BSD-3-Clause, Scrapinghub | Rules that turn microdata into properties |
 | [german-impressum-extractor](https://github.com/Liohtml/german-impressum-extractor) | MIT, Copyright 2026 Lionel Machire | Labels and patterns for register number, court, VAT number and managers of an imprint |
 | [handelsregister-cli](https://github.com/DespotB/handelsregister-cli) | MIT, Copyright 2026 Despot Bitschnau | Search form flow and result rows of handelsregister.de |
+| [Wappalyzer 6.10.54](https://www.npmjs.com/package/wappalyzer/v/6.10.54) | MIT, Copyright 2008 Wappalyzer | The technology rules in `crates/sonde-sources/data/tech.jsonl`, converted by `refresh-tech.py`. This is the last MIT release; later ones and their forks (webappanalyzer, HTTPArchive, the data in wappalyzergo) are GPL-3.0 and not used |
+| [wappalyzergo](https://github.com/projectdiscovery/wappalyzergo) | MIT, Copyright 2021 ProjectDiscovery, Inc. | The idea of running only rules whose literal text occurs, in `tech.rs`. Code only, not its data |
 
 Places marked © OpenStreetMap contributors are data under the
 [ODbL](https://www.openstreetmap.org/copyright): keep the credit when you publish them.

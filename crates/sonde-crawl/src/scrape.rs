@@ -4,6 +4,7 @@ use crate::{
     elements::{self, Wanted},
     login,
     politeness::{Slot, Slots},
+    signals,
     urls::{is_hash_route, is_web},
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -80,6 +81,7 @@ impl Pipeline {
     pub fn check(&self, url: &Url, options: &ScrapeOptions) -> SondeResult<()> {
         self.check_url(url)?;
         elements::check(&options.attributes)?;
+        signals::matchers(&options.signals)?;
         if options.render == RenderMode::Always && self.browser.is_none() {
             return Err(SondeError::new(
                 ErrorCode::NotConfigured,
@@ -224,7 +226,11 @@ impl Pipeline {
         let mut challenge = got.challenge.clone();
         let body = got.body.clone();
         let final_url = got.final_url.clone();
-        let wanted = Wanted::new(&options);
+        let mut wanted = Wanted::new(&options);
+        if options.tech {
+            let dns = sonde_sources::tech::dns(&final_url, &*self.fetcher).await;
+            wanted.tech = Some((got.headers.clone(), dns));
+        }
         let (page, links) = self
             .extract(
                 url.clone(),

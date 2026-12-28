@@ -2,7 +2,7 @@
 
 use crate::{
     AttributeQuery, BrowserProfile, ChallengeVerdict, ExtractOptions, ExtractedPage, HeaderList,
-    ProxyConfig, SondeError, SondeResult,
+    ProxyConfig, Signal, SondeError, SondeResult,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -48,6 +48,13 @@ pub struct ScrapeOptions {
     pub attributes: Vec<AttributeQuery>,
     /// Fill `ExtractedPage::contacts`.
     pub contacts: bool,
+    /// Fill `ExtractedPage::tech`. Asks a public DNS resolver about the site's domain.
+    pub tech: bool,
+    /// Fill `ExtractedPage::signals`: does the site show any of these? Looks at the page
+    /// and at the few it links to that are likely to tell. A site that cannot be loaded is
+    /// then no error but `unclear`, with status 0 if it never answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<Signal>,
 }
 
 impl Default for ScrapeOptions {
@@ -66,6 +73,8 @@ impl Default for ScrapeOptions {
             images: false,
             attributes: Vec::new(),
             contacts: false,
+            tech: false,
+            signals: Vec::new(),
         }
     }
 }
