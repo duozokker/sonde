@@ -12,11 +12,14 @@ use serde_json::{Map, Value};
 ///   `email`, `register`, `vat_id`, `lei`, `managers`, `industry`, `employees`, `founded`
 /// - person: `role`, `company`, `email`, `email_status`, `phone`, `profile_url`
 /// - job: `company`, `location`, `remote`, `salary`, `apply_url`
-/// - place: `address`, `postal_code`, `city`, `country`, `phone`, `website`, `lat`, `lon`,
-///   `rating`, `reviews`, `category`, `hours`
+/// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
+///   `website`, `lat`, `lon`, `rating`, `reviews`, `category`, `specialty` (of a
+///   practice), `hours`
 /// - post: `author`, `author_url`, `likes`, `comments`, `views`
-/// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`
-/// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `landing_url`, `image_url`
+/// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`,
+///   `offers` (how many shops)
+/// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
+///   `landing_url`, `image_url`
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {

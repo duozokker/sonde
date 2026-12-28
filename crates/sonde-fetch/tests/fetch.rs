@@ -555,8 +555,10 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     let paid = proxy.seen().len();
     let mut post = get("post.test", "/form");
     post.method = HttpMethod::Post;
-    assert_eq!(fetch(post).await.status, 403);
+    assert_eq!(fetch(post.clone()).await.status, 403);
     assert_eq!(proxy.seen().len(), paid, "a form is never sent twice");
+    post.only_asks = true;
+    assert_eq!(fetch(post).await.body, "via proxy");
 }
 
 #[tokio::test]

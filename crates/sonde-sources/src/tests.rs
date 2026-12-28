@@ -1,6 +1,6 @@
 use super::*;
 use proptest::prelude::*;
-use sonde_proto::{SearchTopic, SondeRuntime, mock::MockRuntime};
+use sonde_proto::{SondeRuntime, mock::MockRuntime};
 
 struct Fixed(&'static str, Result<Vec<Record>, ErrorCode>);
 
@@ -62,6 +62,21 @@ async fn sources_complete_each_other_and_one_failure_is_reported() {
     assert_eq!(found.results[0].fields["vat_id"], "DE1");
     assert_eq!(found.engines_used, ["a", "b"]);
     assert_eq!(found.engines_failed[0].engine, "c");
+}
+
+#[test]
+fn a_place_is_known_by_its_phone_and_a_colleague_is_not() {
+    let hits = |topic| {
+        let mut a = record("a", ("phone", "0761 000 1234"));
+        let mut b = record("b", ("phone", "+49 761 0001234"));
+        (a.topic, b.topic) = (topic, topic);
+        b.fields.insert("email".into(), "info@a.example".into());
+        merged(vec![("x", vec![a]), ("y", vec![b])])
+    };
+    let place = hits(SearchTopic::Place);
+    assert_eq!(place.len(), 1);
+    assert_eq!(place[0].fields["email"], "info@a.example");
+    assert_eq!(hits(SearchTopic::Person).len(), 2);
 }
 
 #[tokio::test]

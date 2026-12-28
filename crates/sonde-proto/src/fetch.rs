@@ -150,6 +150,10 @@ pub struct FetchRequest {
     /// 0 disables following.
     #[serde(default = "default_max_redirects")]
     pub max_redirects: u8,
+    /// A `POST` that only asks, as many APIs want it. Like a `GET`, it may be sent again
+    /// through `fallback_proxy`; a form never is.
+    #[serde(skip)]
+    pub only_asks: bool,
     /// Not settable through JSON.
     #[serde(skip)]
     pub trust: EgressTrust,
@@ -177,6 +181,7 @@ impl FetchRequest {
             timeout_ms: default_timeout_ms(),
             max_bytes: default_max_bytes(),
             max_redirects: default_max_redirects(),
+            only_asks: false,
             trust: EgressTrust::Untrusted,
         }
     }

@@ -3,10 +3,21 @@
 //! One file per source, listed in [`Sources::new`]. `search` asks the sources of a topic,
 //! `scrape` asks the one that knows the site.
 
+mod arbeitsagentur;
+mod ats;
+mod google_ads;
+mod google_maps;
+mod idealo;
+mod linkedin_jobs;
+mod openstreetmap;
+mod shopify;
+pub mod structured;
+mod web;
+
 use futures_util::future::join_all;
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
-    SearchResponse, SondeError, SondeResult, Source, Url, async_trait,
+    SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::{
     collections::HashMap,
@@ -27,7 +38,16 @@ pub struct Sources {
 impl Sources {
     /// `web` answers the topics that are plain web search.
     pub fn new(http: Arc<dyn Fetcher>, web: Arc<dyn SearchEngine>) -> Self {
-        let list: Vec<Box<dyn Source>> = vec![];
+        let list: Vec<Box<dyn Source>> = vec![
+            Box::new(arbeitsagentur::Arbeitsagentur),
+            Box::new(linkedin_jobs::LinkedInJobs),
+            Box::new(ats::Ats),
+            Box::new(google_maps::GoogleMaps),
+            Box::new(openstreetmap::OpenStreetMap),
+            Box::new(google_ads::GoogleAds),
+            Box::new(idealo::Idealo),
+            Box::new(shopify::Shopify),
+        ];
         Self { list, http, web }
     }
 
@@ -94,7 +114,22 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
         && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
 }
 
-/// Takes the best of each source in turn. The same URL twice becomes one hit that keeps
+/// What two sources call the same thing by: its URL, and a place also by its phone number,
+/// whatever way the country code is written.
+fn keys(record: &Record) -> Vec<String> {
+    let phone = record.fields.get("phone").and_then(|p| p.as_str());
+    let phone = phone.filter(|_| record.topic == SearchTopic::Place);
+    let digits: Vec<_> = phone
+        .unwrap_or_default()
+        .chars()
+        .rev()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let phone = digits.get(..7).map(String::from_iter);
+    std::iter::once(record.url.clone()).chain(phone).collect()
+}
+
+/// Takes the best of each source in turn. The same thing twice becomes one hit that keeps
 /// the first value of every field.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     let mut ranked: Vec<_> = lists
@@ -109,7 +144,10 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             engine: name.to_owned(),
             rank,
         };
-        if let Some(&i) = known.get(&record.url) {
+        let keys = keys(&record);
+        let same = keys.iter().find_map(|k| known.get(k)).copied();
+        known.extend(keys.into_iter().map(|k| (k, same.unwrap_or(hits.len()))));
+        if let Some(i) = same {
             let hit = &mut hits[i];
             for (key, value) in record.fields {
                 hit.fields.entry(key).or_insert(value);
@@ -120,7 +158,6 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             }
             continue;
         }
-        known.insert(record.url.clone(), hits.len());
         hits.push(SearchHit {
             title: record.title,
             url: record.url,
