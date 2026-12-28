@@ -96,7 +96,10 @@ impl Source for Wikidata {
         };
         let mut url = link("https://qlever.dev/api/wikidata")?;
         url.query_pairs_mut().append_pair("query", &query(&site));
-        let found = json(http, sparql(url)).await?;
+        let mut req = sparql(url);
+        // The imprint is there by then, and this only adds to it.
+        req.timeout_ms = 5_000;
+        let found = json(http, req).await?;
         Ok(parse(&found, &site).into_iter().collect())
     }
 }

@@ -116,7 +116,7 @@ impl Source for Ksw {
         };
         let (first, all) = load(1).await?;
         let last = all.min(req.max_results).div_ceil(PER_PAGE);
-        let pages = stream::iter(2..=last).map(load).buffered(6);
+        let pages = stream::iter(2..=last).map(load).buffered(4);
         gather(pages.map_ok(|(page, _)| page), first, req.max_results).await
     }
 }

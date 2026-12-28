@@ -3,12 +3,13 @@
 //! follow german-impressum-extractor (MIT, Copyright 2026 Lionel Machire).
 
 use super::{
-    Ask, FetchRequest, Value, api, ask, company, decoded, gleif, json, legal_form, re, send,
-    visible,
+    Ask, FetchRequest, Value, accepting, api, ask, company, decoded, gleif, json, legal_form, re,
+    send, visible,
 };
 use regex::Regex;
 use sonde_proto::{
-    Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
+    ErrorCode, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url,
+    async_trait,
 };
 use std::{sync::LazyLock, time::Duration};
 use tokio::time::timeout;
@@ -28,7 +29,7 @@ patterns! {
     HEADING = r"(?i)^(?:impressum|imprint|legal notice|anbieter|angaben gem|information(?:en)? (?:gem|nach)|(?:diensteanbieter|herausgeber|medieninhaber|verantwortlich|betreiber)\b)";
     TOWN = r"(?:^|[\s,|·•–-])((?:[A-Z]{1,2}[- ]{1,3})?)(\d{4,5}) ([\p{Lu}][\p{L}.\-/() ]{1,40})";
     STREET = r"^(?:[\p{L}\d][\p{L}\d.,'’\-/& ]*\s\d+\s?[a-zA-Z]?(?:\s?[-–/+]\s?\d+\s?[a-zA-Z]?)?|[A-Z] ?\d{1,2}[, ]+\d{1,2}(?:\s?[-–]\s?\d+)?)$";
-    REGISTER = r"\b(HR ?[AB]|GnR|GenReg|PR|VR|GsR)(?:[-\s.:]|Nr\.?|Nummer|\((?:beim )?(?:Amtsgericht|AG) [^)\n]{2,30}\)){0,6}\s*(\d{1,3} \d{3}\b|\d{1,6}(?: [A-Z]\b)?)";
+    REGISTER = r"\b(HR ?[AB]|GnR|GenReg|PR|VR|GsR)(?:[-\s.:]|Nr\.?|Nummer|\((?:beim )?(?:Amtsgericht|AG) [^)\n]{2,30}\)){0,6}\s*(\d{1,3} \d{3,4}\b|\d{1,6}(?: [A-Z]\b)?)";
     AUSTRIAN = r"\b(?:FN|Firmenbuch(?:nummer|-?Nr\.?)?)[\s:]*(?:FN\s*)?(\d{2,6} ?[a-z])\b";
     COURT = r"(?:Amtsgerichts?|Registergericht:?|\bAG|(?:Handels|Landes)gericht)[ :]+(?:Amtsgericht )?([\p{Lu}][\p{L}.\-]+(?: (?:am|an der|im|a\.|i\.|\(?[\p{Lu}])[\p{L}.)]*)*)";
     VAT = r"\b(DE ?\d(?:[ .]?\d){8}|ATU ?\d(?: ?\d){7}|CHE[- ]?\d{3}[. ]?\d{3}[. ]?\d{3})\b";
@@ -40,11 +41,14 @@ patterns! {
     BOSS = r"(?i)(gesch[äa]e?ftsf[üu]e?hr\p{L}*|vorst[äa]nd\p{L}*|vertreten durch\p{L}*|vertretungsberechtigt\p{L}*|inhaber(?:in)?|managing directors?|board of directors|management board|ceo\b|pers[öo]e?nlich haftende\p{L}* gesellschafter\p{L}*|partner(?:in|innen)?:)\s*(?:gesellschafter\p{L}*|(?:die |den )?gesch[äa]e?ftsf[üu]e?hrer\p{L}*|(?:die |den )?vorstand)?";
     NOT_BOSS = r"(?i)aufsichtsrat|supervisory|verantwortlich|redaktion|kammer|haftung";
     PERSON = r"^(?:[\p{Lu}][\p{L}'’.\-]*|von|van|der|de|zu|den|di|da|al)(?: (?:[\p{Lu}][\p{L}'’.\-]*|von|van|der|de|zu|den|di|da|al)){1,4}$";
-    TITLE = r"(?i)^(?:(?:frau|herrn?|mr\.?|ms\.?|mrs\.?|dres|dr\.?(?:[- ]?ing\.?)?|prof\.?|h\.? ?c\.?|mult\.?|dipl\.?[- ]?\p{L}+\.?(?: ?\([^)]*\))?|mag\.?(?: ?\([^)]*\))?|rer\.?|nat\.?|pol\.?|jur\.?|med\.?|dent\.?|oec\.?|m\.?a\.?|mba|ll\.? ?m\.?|ing\.?|stb\.?|wp\.?|ra(?:in)?\.?|(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?)[\s/,]+)+";
+    TITLE = r"(?i)^(?:(?:diplom-\p{L}+|frau|herrn?|mr\.?|ms\.?|mrs\.?|dres|dr\.?(?:[- ]?ing\.?)?|prof\.?|h\.? ?c\.?|mult\.?|dipl\.?[- ]?\p{L}+\.?(?: ?\([^)]*\))?|mag\.?(?: ?\([^)]*\))?|rer\.?|nat\.?|pol\.?|jur\.?|med\.?|dent\.?|oec\.?|m\.?a\.?|mba|ll\.? ?m\.?|ing\.?|stb\.?|wp\.?|ra(?:in)?\.?|(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?)[\s/,]+)+";
+    ROLE = r"(?i)[\s,]+(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?$";
+    REFRESH = r#"(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh[^>]*?url\s*=\s*['"]?([^"'>\s]+)"#;
+    JSON_LD = r#"(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>"#;
 }
 
 /// Words that a name of a person never has, but a line after "Vertreten durch" might.
-const NO_NAME: [&str; 16] = [
+const NO_NAME: [&str; 19] = [
     "telefon",
     "kontakt",
     "registergericht",
@@ -61,6 +65,9 @@ const NO_NAME: [&str; 16] = [
     "datenschutz",
     "e-mail",
     "geschäftsführ",
+    "partner",
+    "behörde",
+    "bedingungen",
 ];
 
 /// ISO 7064 MOD 11,10, the check digit of German VAT numbers.
@@ -165,6 +172,7 @@ fn person(raw: &str) -> Option<String> {
         .next()?
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
     let name = TITLE.replace(raw, "");
+    let name = ROLE.replace(&name, "");
     let name = name.trim().trim_end_matches('.');
     let lower = name.to_lowercase();
     let fits = PERSON.is_match(name)
@@ -172,6 +180,8 @@ fn person(raw: &str) -> Option<String> {
         && !NO_NAME.iter().any(|w| lower.contains(w))
         // Degrees: "MBA LL.M."
         && name.split(' ').all(|w| w.contains(char::is_lowercase) || w.ends_with('.') && w.chars().count() == 2)
+        // The end of a sentence.
+        && !name.split(' ').any(|w| w.ends_with('.') && w.chars().count() > 5)
         && !name.split(' ').any(|w| ["MSc", "BSc"].contains(&w))
         && !BOSS.is_match(name);
     fits.then(|| name.to_owned())
@@ -253,7 +263,7 @@ fn address(lines: &[&str], at: usize) -> Option<Address> {
             // A district or a floor may stand between.
             let line = (at.saturating_sub(3)..at)
                 .rev()
-                .find(|&i| STREET.is_match(lines[i]))?;
+                .find(|&i| STREET.is_match(lines[i]) && lines[i].contains(char::is_alphabetic))?;
             (line, lines[line], String::new())
         }
     };
@@ -292,7 +302,12 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
         line[..end.unwrap_or(line.len())].trim().to_owned()
     };
     let above = &lines[found.line.saturating_sub(6)..found.line];
-    let fits = |l: &&str| l.chars().count() < 120 && !HEADING.is_match(l) || l.contains(": ");
+    // "Steuerberaterin" on a line of its own is what she does, not who she is.
+    let title = |l: &str| TITLE.replace(&format!("{l} "), "").is_empty();
+    let fits = |l: &&str| {
+        l.chars().count() < 120 && !HEADING.is_match(l) && !title(l) && !l.contains('@')
+            || l.contains(": ")
+    };
     let name = [&*found.before]
         .into_iter()
         .chain(above.iter().rev().copied())
@@ -404,13 +419,76 @@ fn links(html: &str, home: &Url) -> Vec<Url> {
 }
 
 async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<(Url, String)> {
-    let mut req = FetchRequest::new(url);
-    req.timeout_ms = 10_000;
-    req.headers.push("accept-language", "de,en;q=0.5");
-    let got = send(http, req).await?;
+    let ask = |mut req: FetchRequest| {
+        req.timeout_ms = 6_000;
+        req.headers.push("accept-language", "de,en;q=0.5");
+        send(http, req)
+    };
+    let got = match ask(FetchRequest::new(url.clone())).await {
+        // Some hosts turn browsers from a data centre away, but not a client that says what it is.
+        Err(e) if e.code == ErrorCode::UpstreamFailed => ask(accepting(url, "text/html")).await?,
+        got => got?,
+    };
     Ok((
         got.final_url,
         String::from_utf8_lossy(&got.body).into_owned(),
+    ))
+}
+
+/// The home page, also of a site that has no certificate or only answers with "www.".
+async fn front(http: &dyn Fetcher, site: &Url) -> SondeResult<(Url, String)> {
+    let domain = site.domain().unwrap_or_default();
+    let mut got = page(http, site.clone()).await;
+    for other in [
+        format!("https://www.{domain}/"),
+        format!("http://{domain}/"),
+    ] {
+        if got.is_err() && !other.contains("www.www.") {
+            got = page(http, super::link(&other)?).await.or(got);
+        }
+    }
+    let (home, html) = got?;
+    match REFRESH.captures(&html).map(|c| home.join(&decoded(&c[1]))) {
+        Some(Ok(next)) if next != home => page(http, next).await,
+        _ => Ok((home, html)),
+    }
+}
+
+/// What a page says about its owner in schema.org terms: a site drawn by scripts often has
+/// no other text.
+fn structured(html: &str, home: &Url) -> Option<Record> {
+    fn owner(value: &Value) -> Option<&Value> {
+        let firm = value["name"].is_string()
+            && value["address"]["streetAddress"].is_string()
+            && value["@type"] != "Place";
+        match value {
+            _ if firm => Some(value),
+            Value::Object(o) => o.values().find_map(owner),
+            Value::Array(a) => a.iter().find_map(owner),
+            _ => None,
+        }
+    }
+    let blocks: Vec<Value> = JSON_LD
+        .captures_iter(html)
+        .filter_map(|c| serde_json::from_str(&c[1]).ok())
+        .collect();
+    let firm = blocks.iter().find_map(owner)?;
+    let text = |pointer| decoded(super::str_at(firm, pointer));
+    let name = text("/name");
+    Some(company(
+        &name,
+        home.as_str(),
+        &[
+            ("website", home.origin().ascii_serialization().into()),
+            ("legal_form", legal_form(&name).into()),
+            ("address", text("/address/streetAddress").into()),
+            ("postal_code", text("/address/postalCode").into()),
+            ("city", text("/address/addressLocality").into()),
+            ("country", text("/address/addressCountry").into()),
+            ("phone", text("/telephone").into()),
+            ("email", text("/email").into()),
+            ("vat_id", vat(&text("/vatID")).into()),
+        ],
     ))
 }
 
@@ -465,27 +543,30 @@ impl Source for Imprint {
         let Ask::Site(site) = ask(req) else {
             return Ok(Vec::new());
         };
-        let start = match page(http, site.clone()).await {
-            Err(_) if site.domain().is_some_and(|d| !d.starts_with("www.")) => {
-                let www = format!("https://www.{}/", site.domain().unwrap_or_default());
-                page(http, super::link(&www)?).await
-            }
-            got => got,
-        };
         // A home page that needs a browser may still have a plain imprint.
-        let (home, html) = start.unwrap_or((site, String::new()));
+        let (home, html, mut failed) = match front(http, &site).await {
+            Ok((home, html)) => (home, html, None),
+            Err(e) => (site, String::new(), Some(e)),
+        };
         for url in links(&html, &home) {
-            if let Ok((url, html)) = page(http, url).await
-                && let Some(mut record) = parse(&html, &url)
-            {
-                verify(http, &mut record).await;
-                return Ok(vec![record]);
+            match page(http, url).await {
+                Ok((url, html)) => {
+                    if let Some(mut record) = parse(&html, &url) {
+                        verify(http, &mut record).await;
+                        return Ok(vec![record]);
+                    }
+                }
+                Err(e) if e.http_status() == 404 => {}
+                Err(e) => failed = failed.or(Some(e)),
             }
         }
         let mut own = parse(&html, &home);
         // A footer address without any number of a register is a guess.
         own = own.filter(|r| r.fields.contains_key("register") || r.fields.contains_key("vat_id"));
-        Ok(own.into_iter().collect())
+        match (own.or_else(|| structured(&html, &home)), failed) {
+            (None, Some(e)) => Err(e),
+            (own, _) => Ok(own.into_iter().collect()),
+        }
     }
 
     fn reads(&self, url: &Url) -> bool {
@@ -556,6 +637,27 @@ mod tests {
         assert_eq!(got.fields["country"], "AT");
         assert_eq!(got.fields["register"], "FN 123456a");
         assert_eq!(got.fields["vat_id"], "ATU12345678");
+    }
+
+    #[test]
+    fn what_someone_does_is_not_a_name() {
+        let got = record(
+            "<title>Impressum | Muster</title><p>0331 60018249</p><p>Musterstraße 10 in 68165 Mannheim</p><h1>Impressum</h1><p>Dipl.-Kff. Erika Muster<br>Steuerberaterin<br>Musterstraße 10<br>68165 Mannheim</p>\
+<p>Vertreten durch:<br>Max Beispiel, Wirtschaftsprüfer<br>Jo Probe Steuerberater<br>Weitere Partner</p>",
+        );
+        assert_eq!(got.title, "Dipl.-Kff. Erika Muster");
+        let managers = serde_json::json!(["Max Beispiel", "Jo Probe"]);
+        assert_eq!(got.fields["managers"], managers);
+    }
+
+    #[test]
+    fn reads_what_a_scripted_page_says_about_its_owner() {
+        let html = r#"<script type="application/ld+json">{"@graph":[{"@type":"WebSite","name":"Muster"},
+{"@type":"AccountingService","name":"Muster &amp; Partner mbB","telephone":"+49621123","address":{"streetAddress":"Musterweg 1","postalCode":"68163","addressLocality":"Mannheim"}}]}</script><div id="root"></div>"#;
+        let got = structured(html, &Url::parse("https://muster.example/").unwrap()).unwrap();
+        assert_eq!(got.title, "Muster & Partner mbB");
+        assert_eq!(got.fields["postal_code"], "68163");
+        assert!(!got.fields.contains_key("email"));
     }
 
     #[test]

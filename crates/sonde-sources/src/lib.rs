@@ -6,7 +6,7 @@
 mod company;
 
 use futures_util::future::join_all;
-use serde_json::json;
+use serde_json::{Value, json};
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
     SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
@@ -125,7 +125,18 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
         }
         if let Some(hit) = hits.get_mut(i) {
             for (key, value) in record.fields {
-                hit.fields.entry(key).or_insert(value);
+                match (hit.fields.get_mut(&key), value) {
+                    // The staff of one firm may be spread over several entries.
+                    (Some(Value::Array(known)), Value::Array(more)) if key == "people" => {
+                        let more: Vec<_> =
+                            more.into_iter().filter(|p| !known.contains(p)).collect();
+                        known.extend(more);
+                    }
+                    (Some(_), _) => {}
+                    (None, value) => {
+                        hit.fields.insert(key, value);
+                    }
+                }
             }
             if hit.url != record.url {
                 let also = hit.fields.entry("also_at").or_insert_with(|| json!([]));

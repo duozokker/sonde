@@ -71,12 +71,16 @@ fn one_firm_under_two_addresses_is_one_hit() {
         title: title.into(),
         ..record(url, ("postal_code", code))
     };
+    let staff = |name: &str, mut firm: Record| {
+        firm.fields.insert("people".into(), json!([name]));
+        firm
+    };
     let a = vec![
-        firm("a/1", "Muster & Co. GmbH", "68159"),
+        staff("Kim", firm("a/1", "Muster & Co. GmbH", "68159")),
         firm("a/2", "Ohne Ort", ""),
     ];
     let b = vec![
-        firm("b/1", "MUSTER & Co GmbH", "68159"),
+        staff("Jo", firm("b/1", "MUSTER & Co GmbH", "68159")),
         firm("b/2", "Ohne Ort", ""),
     ];
     let c = vec![firm("c/1", "Muster & Co. GmbH", "10115")];
@@ -87,6 +91,7 @@ fn one_firm_under_two_addresses_is_one_hit() {
     let urls: Vec<_> = got.iter().map(|h| h.url.as_str()).collect();
     assert_eq!(urls, ["a/1", "c/1", "a/2", "b/2"]);
     assert_eq!(got[0].fields["also_at"][0], "b/1");
+    assert_eq!(got[0].fields["people"], json!(["Kim", "Jo"]));
     assert_eq!(got[0].engines_matched, ["a", "b"]);
 }
 
