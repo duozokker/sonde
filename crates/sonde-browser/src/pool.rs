@@ -206,6 +206,7 @@ impl Inner {
         let egress = Egress::open(&self.egress, route).await?;
         let spec = LaunchSpec {
             user_data_dir: profile.path.clone(),
+            downloads: downloads.path.clone(),
             proxy: egress.addr,
             viewport,
             stealth,

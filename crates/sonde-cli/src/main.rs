@@ -16,18 +16,27 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == sonde_extract::WORKER_ARGUMENT)
-    {
-        return sonde_extract::run_worker();
+    let first = std::env::args_os().nth(1);
+    let worker = match first.as_ref().and_then(|a| a.to_str()) {
+        Some(sonde_extract::WORKER_ARGUMENT) => Some(sonde_extract::run_worker as fn() -> _),
+        Some(sonde_mcp::WORKER_ARGUMENT) => Some(sonde_mcp::run_worker as fn() -> _),
+        _ => None,
+    };
+    if let Some(run) = worker {
+        // If memory runs out, Linux should end this process and not the server.
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        return run();
     }
     // Still this very program after an update replaced the file.
     let program = std::path::PathBuf::from("/proc/self/exe");
-    if program.exists() {
-        sonde_extract::use_worker(program);
-    } else if let Ok(program) = std::env::current_exe() {
-        sonde_extract::use_worker(program);
+    let program = if program.exists() {
+        Ok(program)
+    } else {
+        std::env::current_exe()
+    };
+    if let Ok(program) = program {
+        sonde_extract::use_worker(program.clone());
+        sonde_mcp::use_worker(program);
     }
     // Logs go to stderr only: stdout carries results, JSON and MCP frames.
     tracing_subscriber::fmt()

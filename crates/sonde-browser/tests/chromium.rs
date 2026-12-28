@@ -561,6 +561,57 @@ async fn raw_cdp_works_and_profiles_persist() {
     w.finish().await;
 }
 
+fn files(path: &str, _: &str) -> (String, String) {
+    match path {
+        "/report" => (
+            "content-type: application/zip\r\n\
+             content-disposition: attachment; filename=sonde-report.zip\r\n"
+                .into(),
+            "PK".into(),
+        ),
+        _ => html("<title>Files</title>"),
+    }
+}
+
+/// What a client says about downloads ends with it, and Chromium's own default is the home
+/// directory of the server's account.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_stay_in_the_folder_of_the_session() {
+    let Some(w) = world(files).await else { return };
+    let request = CreateSessionRequest {
+        keep_alive: true,
+        ..Default::default()
+    };
+    let id = w.pool.create(request).await.unwrap().id;
+    let lease = w.pool.acquire_cdp(&id).await.unwrap();
+    let (mut ws, _) = connect_async(lease.upstream_ws_url.expose()).await.unwrap();
+    let allow = json!({"id": 1, "method": "Browser.setDownloadBehavior",
+        "params": {"behavior": "allow", "downloadPath": "/anywhere"}});
+    ws.send(Message::text(allow.to_string())).await.unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+
+    let run = w.data.path().join("browser/run");
+    let saved = || {
+        let find = std::process::Command::new("find").arg(&run).output();
+        String::from_utf8_lossy(&find.unwrap().stdout)
+            .lines()
+            .any(|f| f.contains("/downloads/") && f.ends_with("sonde-report.zip"))
+    };
+    // Reported as an error, because no page opens.
+    let url = Url::parse("http://files.example/report").unwrap();
+    let _ = w.try_act(&id, PageAction::Navigate { url }).await;
+    for _ in 0..100 {
+        if saved() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saved(), "saved somewhere else");
+    w.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn headed_on_a_private_xvfb() {
     if !std::env::split_paths(&std::env::var_os("PATH").unwrap()).any(|d| d.join("Xvfb").exists()) {

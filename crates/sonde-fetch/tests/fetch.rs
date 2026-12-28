@@ -371,14 +371,50 @@ async fn http_proxy_receives_credentials_and_errors_hide_them() {
     assert_eq!(error.code, ErrorCode::EgressBlocked);
 }
 
+/// Given the name, it could look it up again and be led somewhere else.
 #[tokio::test]
-async fn default_proxy_may_be_internal() {
-    let proxy = Server::start(|_| Reply::html("via default")).await;
+async fn an_internal_default_proxy_is_told_the_checked_address() {
+    let proxy = Server::start(tunnel_to(|_| Reply::html("via default"))).await;
+    let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
+    let guard = TestGuard::with(&[("site.test", "192.0.2.1:80".parse().unwrap())]);
+    let fetcher = WreqFetcher::new(guard, Some(config)).unwrap();
+    for _ in 0..2 {
+        let req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
+        assert_eq!(fetcher.fetch(req).await.unwrap().body, "via default");
+    }
+    for seen in proxy.seen() {
+        match seen.method.as_str() {
+            "CONNECT" => assert_eq!(seen.target, "192.0.2.1:80"),
+            _ => assert_eq!(seen.header("host"), Some("site.test")),
+        }
+    }
+    assert!(proxy.seen().iter().any(|s| s.method == "CONNECT"));
+
+    // The operator's own services are not checked, and an internal proxy may resolve them.
+    let mut own = FetchRequest::new(Url::parse("http://api.operator.example/").unwrap());
+    own.trust = EgressTrust::Operator;
+    fetcher.fetch(own).await.unwrap();
+    let last = proxy.seen().pop().unwrap();
+    assert_eq!(last.target, "http://api.operator.example/");
+}
+
+#[tokio::test]
+async fn an_internal_proxy_that_fails_is_an_error_and_not_a_page() {
+    let proxy = Server::start(|_| Reply::new(403, "no")).await;
     let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
     let guard = TestGuard::with(&[("site.test", "192.0.2.1:80".parse().unwrap())]);
     let fetcher = WreqFetcher::new(guard, Some(config)).unwrap();
     let req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
-    assert_eq!(fetcher.fetch(req).await.unwrap().body, "via default");
+    let error = fetcher.fetch(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProxyFailed);
+}
+
+/// An HTTP proxy whose tunnels end at `site` itself.
+fn tunnel_to(site: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> impl Fn(&Seen) -> Reply {
+    move |seen| match seen.method.as_str() {
+        "CONNECT" => Reply::new(200, ""),
+        _ => site(seen),
+    }
 }
 
 /// SOCKS5 server with user/password auth that forwards one connection to `upstream`
@@ -517,10 +553,10 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
         }
     }
     let direct = Server::start(site).await;
-    let proxy = Server::start(|seen| match seen.target.as_str() {
-        t if t.ends_with("/both") => Reply::new(429, "no"),
+    let proxy = Server::start(tunnel_to(|seen| match seen.target.as_str() {
+        "/both" => Reply::new(429, "no"),
         _ => Reply::html("via proxy"),
-    })
+    }))
     .await;
     let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
     let guard = TestGuard::with(&[

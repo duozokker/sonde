@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 
 /// How long clients may reuse a listing.
 const TTL_MS: u64 = 300_000;
-/// Programs running at once, stuck ones included.
+/// Programs running at once.
 const PARALLEL_SCRIPTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

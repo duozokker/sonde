@@ -75,6 +75,7 @@ impl ChromiumBackend for MockCdpBackend {
             pages: Mutex::new(vec!["page-1".into()]),
             next: AtomicU64::new(2),
             alive: self.alive.clone(),
+            stuck: Mutex::default(),
         });
         self.alive.fetch_add(1, Ordering::SeqCst);
         lock(&self.launched).push(browser.clone());
@@ -94,9 +95,15 @@ pub struct MockCdpTransport {
     pages: Mutex<Vec<String>>,
     next: AtomicU64,
     alive: Arc<AtomicUsize>,
+    stuck: Mutex<HashSet<&'static str>>,
 }
 
 impl MockCdpTransport {
+    /// From now on, never answer `call`: a DevTools method, or `scrub` for the script that
+    /// clears a page.
+    pub fn hang_on(&self, call: &'static str) {
+        lock(&self.stuck).insert(call);
+    }
     /// Commands received so far, relayed ones excluded.
     pub fn calls(&self) -> Vec<(String, Value)> {
         lock(&self.calls).clone()
@@ -191,6 +198,9 @@ impl CdpTransport for MockCdpTransport {
         }
         lock(&self.calls).push((method.to_owned(), params.clone()));
         self.called.notify_waiters();
+        if lock(&self.stuck).contains(method) {
+            std::future::pending::<()>().await;
+        }
         let main = json!({"frameId": "main", "loaderId": "L"});
         Ok(match method {
             "Target.setDiscoverTargets" => {
@@ -199,6 +209,10 @@ impl CdpTransport for MockCdpTransport {
                 json!({})
             }
             "Target.createTarget" => json!({"targetId": self.open_page()}),
+            "Target.closeTarget" => {
+                self.close_page(params["targetId"].as_str().unwrap_or(""));
+                json!({"success": true})
+            }
             "Target.createBrowserContext" => json!({"browserContextId": "context"}),
             "Target.attachToTarget" => {
                 let n = self.next.fetch_add(1, Ordering::Relaxed);
@@ -228,7 +242,8 @@ impl CdpTransport for MockCdpTransport {
             "Page.captureScreenshot" => json!({"data": "iVBORw0KGgo="}),
             "Runtime.evaluate" => {
                 let expression = params["expression"].as_str().unwrap_or("");
-                if expression == HANG {
+                let scrub = expression.ends_with("scrub()") && lock(&self.stuck).contains("scrub");
+                if expression == HANG || scrub {
                     std::future::pending::<()>().await;
                 }
                 json!({"result": {"value": self.evaluate(expression)}})

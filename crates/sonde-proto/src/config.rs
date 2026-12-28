@@ -116,9 +116,16 @@ impl SondeConfig {
     pub fn cdp_ws_url(&self, session_id: &str) -> String {
         format!("{}/v1/sessions/{session_id}/cdp", self.ws_base_url())
     }
-    /// Read-only live view. Carries no credential.
+    /// Read-only live view, made once per session. With an `api_token` the link carries a
+    /// token of its own that opens this view and nothing else, so it can be shared with
+    /// someone who must not have the API token. It sits in the fragment, see
+    /// [`Self::takeover_url`].
     pub fn live_view_url(&self, session_id: &str) -> String {
-        format!("{}/live/{session_id}", self.base_url())
+        let view = format!("{}/live/{session_id}", self.base_url());
+        match self.api_token.as_ref().filter(|t| !t.is_empty()) {
+            Some(_) => format!("{view}#token={}", uuid::Uuid::new_v4().simple()),
+            None => view,
+        }
     }
     /// Takeover page. The ticket sits in the fragment, so it never reaches access
     /// logs or referrers and link previews cannot consume it.

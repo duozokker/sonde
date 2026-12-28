@@ -3,7 +3,7 @@
 use crate::{
     discovery::{Net, RobotsState, SITEMAP_BACKLOG},
     politeness::HostLimiter,
-    scrape::{Pipeline, Scraped, millis, net_options},
+    scrape::{MAX_TIMEOUT_MS, Pipeline, Scraped, millis, net_options},
     sitemap_conflict,
     urls::{Scope, Section, dedup_key, is_asset, normalize_url},
 };
@@ -107,9 +107,10 @@ impl Collector {
 pub(crate) async fn run(
     pipeline: &Pipeline,
     limiter: &HostLimiter,
-    req: MapRequest,
+    mut req: MapRequest,
 ) -> SondeResult<MapResponse> {
     let started = Instant::now();
+    req.timeout_ms = req.timeout_ms.min(MAX_TIMEOUT_MS);
     pipeline.check_url(&req.url)?;
     if req.limit == 0 {
         return Err(SondeError::invalid("limit must be at least 1"));

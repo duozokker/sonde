@@ -26,7 +26,7 @@ const PAGE_PREVIEW: usize = 6 * 1024;
 
 type Args = Map<String, Value>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Op {
     Search,
     Scrape,

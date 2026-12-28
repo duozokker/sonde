@@ -8,10 +8,19 @@
   This protects against an agent that reads along. It cannot protect against one that
   planted its own script in the page beforehand, so hand over only sessions of agents you
   trust with that site.
+- Before the agent returns, password and code fields are cleared. A tab where that cannot be
+  confirmed is closed, and if even that fails, the session ends.
+- `SONDE_API_TOKEN` is one token for everybody. Whoever has it can use every session, profile
+  and crawl of the server. Run one server for each group that trusts each other.
+- A `connectUrl` opens one session until the next takeover. A live view link shows one session
+  and opens nothing else. Treat both as secrets.
 - Processes of other users on the same machine can reach a server that runs without
-  `SONDE_API_TOKEN`. Set one on shared machines.
-- PDF and Office files are converted in a separate process with a time limit and,
-  on Linux, a memory limit.
+  `SONDE_API_TOKEN`. Set one on shared machines. On macOS they can also use the local port
+  through which Chromium reaches the internet, with your proxy if one is set.
+- PDF and Office files are converted, and programs of `sonde_execute` run, in processes of
+  their own with a time limit and, on Linux, a memory limit.
+- A proxy inside your own network is told the address that was checked and not the name, so it
+  has to allow `CONNECT` to addresses, on port 80 too.
 - Every session has its own Chromium with its own screen and clipboard. Chromium opens no
   debugging port; only Sonde is connected to it.
 - Chromium runs in its sandbox. `SONDE_CHROMIUM_NO_SANDBOX=1` turns that off and is meant

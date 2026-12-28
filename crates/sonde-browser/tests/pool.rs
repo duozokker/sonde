@@ -237,6 +237,34 @@ async fn live_view_gets_no_frames_during_a_takeover() {
     }));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_tab_that_cannot_be_cleared_never_reaches_the_agent() {
+    let w = world(1, 0).await;
+    let s = w.create().await;
+    let browser = w.browser();
+    w.pool.begin_takeover(&s.id).await.unwrap();
+    browser.hang_on("scrub");
+    w.pool.end_takeover(&s.id).await.unwrap();
+    assert!(
+        browser
+            .calls()
+            .contains(&("Target.closeTarget".into(), json!({"targetId": "page-1"})))
+    );
+    // The session goes on with an empty tab.
+    let snapshot = w.pool.act(&s.id, action(PageAction::Snapshot)).await;
+    snapshot.unwrap();
+
+    // Not even closing it works: then nobody gets the session.
+    w.pool.begin_takeover(&s.id).await.unwrap();
+    browser.hang_on("Target.closeTarget");
+    w.pool.end_takeover(&s.id).await.unwrap();
+    assert!(w.pool.acquire_cdp(&s.id).await.is_err());
+    eventually("the session ends", async || {
+        w.pool.get(&s.id).await.unwrap().state == SessionState::Closed
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn input_works_only_during_a_takeover() {
     let w = world(1, 0).await;

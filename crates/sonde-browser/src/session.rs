@@ -571,8 +571,11 @@ impl Session {
     }
 
     async fn close_tab(&self, id: &str) -> SondeResult<()> {
+        self.close_target(&*self.tab_by_id(id)?).await
+    }
+
+    async fn close_target(&self, tab: &Tab) -> SondeResult<()> {
         const LIMIT: Duration = Duration::from_secs(5);
-        let tab = self.tab_by_id(id)?;
         let target = json!({"targetId": tab.target});
         tab.transport
             .call(None, "Target.closeTarget", target)
@@ -632,13 +635,14 @@ impl Session {
         self.touch();
         // Agents get access next, so typed secrets must be gone from the forms.
         let tabs = lock(&self.tabs).clone();
-        let scrub = futures_util::future::join_all(tabs.iter().map(|t| t.scrub()));
-        match timeout(Duration::from_secs(5), scrub).await {
-            Ok(results) if results.iter().all(|r| matches!(r, Ok(true))) => {}
-            _ => tracing::warn!(
+        let clean = futures_util::future::join_all(tabs.iter().map(|t| self.clean(t)));
+        if clean.await.contains(&false) {
+            tracing::warn!(
                 session = self.id(),
-                "could not clear the password fields of every tab"
-            ),
+                "could not clear or close a tab after a takeover, ending the session"
+            );
+            self.closing.cancel();
+            return Ok(());
         }
         // The agent knows neither the pages nor the dialogs of the human.
         tabs.iter().for_each(|t| t.forget_shown());
@@ -646,6 +650,32 @@ impl Session {
         self.apply(Transition::EndTakeover)?;
         self.restart_stream();
         Ok(())
+    }
+
+    /// Clear the password fields of a tab, or close it if that cannot be confirmed.
+    async fn clean(&self, tab: &Tab) -> bool {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let scrub = async {
+            // A frame that goes away meanwhile counts as missed, so look again.
+            for _ in 0..3 {
+                if matches!(tab.scrub().await, Ok(true)) {
+                    return true;
+                }
+            }
+            false
+        };
+        if timeout(LIMIT, scrub).await == Ok(true) {
+            return true;
+        }
+        if !lock(&self.tabs).iter().any(|t| t.target == tab.target) {
+            return true;
+        }
+        tracing::warn!(
+            session = self.id(),
+            "closing a tab that could not be cleared"
+        );
+        let closed = timeout(LIMIT, self.close_target(tab)).await;
+        closed.is_ok_and(|r| r.is_ok())
     }
 
     pub async fn dispatch_input(&self, event: &InputEvent) -> SondeResult<()> {

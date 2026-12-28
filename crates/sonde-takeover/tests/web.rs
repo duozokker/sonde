@@ -228,3 +228,25 @@ proptest! {
         prop_assert_eq!(&bytes[FRAME_HEADER_BYTES..], &image[..]);
     }
 }
+
+#[tokio::test]
+async fn strangers_cannot_open_any_number_of_sockets() {
+    let rig = Rig::new();
+    let base = serve(&rig).await;
+    let ticket = rig.ticket(&rig.session().await).await;
+    let url = format!("{base}/takeover/{}/ws", ticket.takeover_id);
+    let mut idle = Vec::new();
+    for _ in 0..64 {
+        idle.push(connect_async(&url).await.unwrap().0);
+    }
+    assert!(connect_async(&url).await.is_err());
+    // Redeeming the ticket frees the place for the next one.
+    let mut human = idle.pop().unwrap();
+    let ticket = ticket.token.clone();
+    say(&mut human, ClientMessage::Redeem { ticket }).await;
+    assert!(matches!(
+        hear(&mut human).await,
+        ServerMessage::Granted { .. }
+    ));
+    connect_async(&url).await.unwrap();
+}

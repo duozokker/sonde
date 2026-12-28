@@ -77,7 +77,7 @@ pub struct SessionInfo {
     pub state: SessionState,
     /// From `SondeConfig::cdp_ws_url`. Contains no credential.
     pub cdp_ws_url: String,
-    /// From `SondeConfig::live_view_url`. Contains no credential.
+    /// From `SondeConfig::live_view_url`. Lets its holder watch this session.
     pub live_view_url: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

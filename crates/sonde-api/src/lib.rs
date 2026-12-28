@@ -10,12 +10,13 @@
 //! | CDP | `GET /v1/sessions/{id}/cdp`, `/cdp/{id}` (WebSocket; API token or the session's `signingKey`) |
 //! | Takeover | `POST /v1/sessions/{id}/takeover`, `GET /v1/takeover/{id}` |
 //! | Takeover (ticket) | `GET /takeover/{id}`; `POST /v1/takeover/{id}/{redeem,finish,cancel}`; `GET …/ws` |
-//! | Live view | `GET /live/{id}`, `/live/{id}/ws` (token checked on the socket) |
+//! | Live view | `GET /live/{id}`, `/live/{id}/ws` (the link's token is checked on the socket) |
 //! | MCP | `GET`, `POST`, `DELETE /mcp` through [`McpHttpHandler`] |
 //!
 //! With `api_token` set, everything except health, the two HTML shells and the
 //! takeover/live routes needs `Authorization: Bearer`, `x-api-key` or
 //! `x-bb-api-key`. Without it, requests with a foreign `Origin` or `Host` are refused.
+//! WebSockets with a foreign `Origin` always are.
 //!
 //! The viewer WebSocket protocol is documented in [`takeover`].
 
@@ -51,7 +52,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+};
 
 /// The bundled takeover viewer, used unless [`ApiState::with_takeover_html`] replaces it.
 pub const DEFAULT_TAKEOVER_HTML: &str = include_str!("takeover.html");
@@ -60,6 +64,8 @@ const DEFAULT_MAX_BODY_BYTES: usize = 2 << 20;
 /// Takeover bodies are a token and a note.
 const MAX_PUBLIC_BODY_BYTES: usize = 16 << 10;
 const REMEMBERED_CRAWLS: usize = 1024;
+/// Viewer sockets that have not proven anything yet, each for a few seconds at most.
+const UNPROVEN_SOCKETS: usize = 64;
 /// Leaves most of a container's usual 30 second grace period to the browsers.
 const DRAIN: Duration = Duration::from_secs(5);
 
@@ -74,7 +80,21 @@ pub(crate) struct SessionMeta {
     pub created: Option<Instant>,
     /// Opens this session's CDP socket and nothing else. Browserbase SDKs pass
     /// `connectUrl` on without any header, so it has to travel in the URL.
-    pub signing_key: Option<Sensitive>,
+    pub signing_key: Option<SigningKey>,
+}
+
+/// A copied `connectUrl` must not outlive a human's takeover, so a key ends with the
+/// lease it was made under.
+#[derive(Debug, Clone)]
+pub(crate) struct SigningKey {
+    pub key: Sensitive,
+    pub revoked: watch::Receiver<bool>,
+}
+
+impl SigningKey {
+    pub(crate) fn is_valid(&self) -> bool {
+        !cdp::is_revoked(&self.revoked)
+    }
 }
 
 /// When a session last changed, seen from here.
@@ -107,6 +127,7 @@ pub struct ApiState {
     /// Whether something fills `times` yet.
     watching: Arc<AtomicBool>,
     crawls: Arc<Mutex<CrawlFormats>>,
+    unproven: Arc<Semaphore>,
 }
 
 impl ApiState {
@@ -122,6 +143,7 @@ impl ApiState {
             times: Arc::default(),
             watching: Arc::default(),
             crawls: Arc::default(),
+            unproven: Arc::new(Semaphore::new(UNPROVEN_SOCKETS)),
         }
     }
 

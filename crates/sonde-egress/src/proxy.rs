@@ -3,7 +3,7 @@
 use crate::{
     guard::proxy_url,
     http::{self, Request, Stop},
-    ip,
+    ip, owner,
     upstream::{self, Conn, Target, Upstream},
 };
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use sonde_proto::{
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::pin,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -26,6 +26,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use url::{Host, Position, Url};
+
+/// Marks an answer of the proxy itself, as opposed to one of the site.
+pub const ERROR_HEADER: &str = "sonde-egress-error";
 
 const MAX_CONNECTIONS: usize = 1024;
 /// Generous, because Chromium opens sockets ahead of need.
@@ -43,13 +46,20 @@ type RouteChange = (Route, oneshot::Sender<()>);
 /// `proxyServer` in `Target.createBrowserContext`, or keep the port and call
 /// [`LocalEgressProxy::set_route`]. See the crate docs for the required Chromium flags.
 ///
+/// On Linux only processes of the user it runs as may use it: a route can carry the
+/// operator's proxy login. Other systems cannot tell, so keep other users off them.
+///
 /// Dropping it closes every listener.
 pub struct LocalEgressProxy {
     guard: Arc<dyn EgressGuard>,
     trusted: Vec<ProxyConfig>,
     endpoints: Mutex<HashMap<String, Endpoint>>,
     may_resolve: fn(IpAddr) -> bool,
+    may_connect: MayConnect,
 }
+
+/// Judges a connection by its client and server address.
+type MayConnect = fn(SocketAddrV4, SocketAddrV4) -> bool;
 
 /// The listener task ends when `changes` is dropped.
 struct Endpoint {
@@ -70,6 +80,7 @@ impl LocalEgressProxy {
             trusted: Vec::new(),
             endpoints: Mutex::default(),
             may_resolve: ip::is_public,
+            may_connect: owner::is_ours,
         }
     }
 
@@ -134,7 +145,13 @@ impl EgressProxy for LocalEgressProxy {
         let addr = listener.local_addr().map_err(no_port)?;
         let id = new_id("egress");
         let (changes, rx) = mpsc::channel(1);
-        let task = tokio::spawn(accept_loop(listener, self.guard.clone(), route, rx));
+        let task = tokio::spawn(accept_loop(
+            listener,
+            self.guard.clone(),
+            route,
+            rx,
+            self.may_connect,
+        ));
         self.endpoints()
             .insert(id.clone(), Endpoint { changes, task });
         Ok(EgressProxyEndpoint { id, addr })
@@ -155,6 +172,7 @@ async fn accept_loop(
     guard: Arc<dyn EgressGuard>,
     mut route: Route,
     mut changes: mpsc::Receiver<RouteChange>,
+    may_connect: MayConnect,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -167,7 +185,17 @@ async fn accept_loop(
             }
             Some(_) = connections.join_next() => {}
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => match accepted {
-                Ok((stream, _)) => {
+                Ok((stream, client)) => {
+                    let ours = match (client, stream.local_addr()) {
+                        (SocketAddr::V4(client), Ok(SocketAddr::V4(server))) => {
+                            may_connect(client, server)
+                        }
+                        _ => false,
+                    };
+                    if !ours {
+                        tracing::debug!("egress proxy refused another user's connection");
+                        continue;
+                    }
                     connections.spawn(serve(stream, guard.clone(), route.clone()));
                 }
                 Err(error) => {
@@ -403,7 +431,9 @@ async fn refuse(mut client: Conn, error: &SondeError) {
     let body = format!("sonde egress: {error}\n");
     let response = format!(
         "HTTP/1.1 {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         {ERROR_HEADER}: {}\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        error.code.as_str(),
         body.len()
     );
     if client.wr.write_all(response.as_bytes()).await.is_ok() {

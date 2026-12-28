@@ -38,6 +38,14 @@ pub(crate) fn transport_error(error: &wreq::Error, host: &str, proxied: bool) ->
     )
 }
 
+pub(crate) fn unreachable_through_proxy(host: &str) -> SondeError {
+    SondeError::new(
+        ErrorCode::ProxyFailed,
+        format!("could not reach {host} through the proxy"),
+    )
+    .with_fix(PROXY_FIX)
+}
+
 pub(crate) fn proxy_auth_error() -> SondeError {
     SondeError::new(ErrorCode::ProxyFailed, "the proxy rejected the credentials")
         .with_fix(PROXY_FIX)
