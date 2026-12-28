@@ -121,12 +121,13 @@ impl Sources {
         if req.query.trim().is_empty() {
             return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
         }
+        let plain = &town_apart(req);
         let asked = self
             .list
             .iter()
             .filter(|s| wanted(s.as_ref(), req))
             .map(|s| async {
-                let answer = timeout(PATIENCE, s.find(req, &*self.http)).await;
+                let answer = timeout(PATIENCE, s.find(plain, &*self.http)).await;
                 let late = || Err(SondeError::timeout(s.name(), PATIENCE.as_millis() as u64));
                 (s.name(), answer.unwrap_or_else(|_| late()))
             });
@@ -170,6 +171,49 @@ impl Sources {
         response.response_time_ms = started.elapsed().as_millis() as u64;
         Ok(response)
     }
+}
+
+/// `plumber Bonn` in Bonn, and `plumber in Bonn`, ask for plumbers. Registers would look for
+/// the town in the name of a firm.
+fn town_apart(req: &SearchRequest) -> SearchRequest {
+    let mut req = req.clone();
+    if !matches!(req.topic, SearchTopic::Company | SearchTopic::Place) {
+        return req;
+    }
+    let mut words: Vec<&str> = req.query.split_whitespace().collect();
+    // "Made in Germany GmbH" is a name.
+    let form = |w: &&str| ["gmbh", "ag", "kg", "ug", "ltd", "inc"].contains(&&*w.to_lowercase());
+    if words.last().is_some_and(form) {
+        return req;
+    }
+    let is = |word: &str, other: &str| {
+        let bare = |w: &str| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        };
+        bare(word) == bare(other)
+    };
+    let town = match &req.location {
+        Some(town) => town.clone(),
+        None => match words.iter().rposition(|w| is(w, "in")) {
+            Some(at) if at > 0 && at + 1 < words.len() => words[at + 1..].join(" "),
+            _ => return req,
+        },
+    };
+    let parts: Vec<&str> = town.split_whitespace().collect();
+    let same = |w: &[&str]| w.iter().zip(&parts).all(|(a, b)| is(a, b));
+    let at = words.windows(parts.len().max(1)).rposition(same);
+    if let Some(at) = at.filter(|_| !parts.is_empty()) {
+        words.drain(at..at + parts.len());
+        if at > 0 && is(words[at - 1], "in") {
+            words.remove(at - 1);
+        }
+        if !words.is_empty() {
+            req.query = words.join(" ");
+            req.location = Some(town);
+        }
+    }
+    req
 }
 
 fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
