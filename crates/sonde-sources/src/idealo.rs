@@ -61,6 +61,7 @@ fn products(html: &str, currency: &str) -> Vec<Record> {
                 ("currency", currency.into()),
                 ("offers", shops.into()),
             ]),
+            ..Record::default()
         })
     });
     read.collect()

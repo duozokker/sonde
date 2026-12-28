@@ -216,7 +216,8 @@ async fn poll_until<T, E: Clone, F: Future<Output = SondeResult<T>>>(
 
 async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
     let deadline = Instant::now() + RAW_CONTENT_BUDGET;
-    let req: SearchRequest = serde_json::from_value(Value::Object(args)).map_err(bad_args)?;
+    let mut req: SearchRequest = serde_json::from_value(Value::Object(args)).map_err(bad_args)?;
+    req.max_results = req.max_results.min(req.topic.max_results());
     let mut found = rt.search().search(&req).await?;
     if req.include_raw_content {
         let crawler = rt.crawler();
@@ -272,6 +273,12 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
         body.push_str(
             "No results. Try fewer or different words, or drop the domain and time filters.\n",
         );
+    } else if !req.topic.is_web() && !found.engines_failed.is_empty() {
+        body.push_str("Sources that failed or listed only a part:");
+        for f in &found.engines_failed {
+            let _ = write!(body, " {} ({});", f.engine, f.error.message);
+        }
+        body.push('\n');
     }
     let mut value = json!({ "query": req.query, "results": results });
     for (name, words) in [

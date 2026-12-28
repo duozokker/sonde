@@ -3145,6 +3145,7 @@ dependencies = [
  "futures-util",
  "htmd",
  "proptest",
+ "regex",
  "scraper",
  "serde_json",
  "sonde-proto",

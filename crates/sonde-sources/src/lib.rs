@@ -5,16 +5,19 @@
 
 mod arbeitsagentur;
 mod ats;
+mod company;
 mod google_ads;
 mod google_maps;
 mod idealo;
 mod linkedin_jobs;
 mod openstreetmap;
+mod place;
 mod shopify;
 pub mod structured;
 mod web;
 
 use futures_util::future::join_all;
+use serde_json::{Value, json};
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
     SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
@@ -38,7 +41,7 @@ pub struct Sources {
 impl Sources {
     /// `web` answers the topics that are plain web search.
     pub fn new(http: Arc<dyn Fetcher>, web: Arc<dyn SearchEngine>) -> Self {
-        let list: Vec<Box<dyn Source>> = vec![
+        let mut list: Vec<Box<dyn Source>> = vec![
             Box::new(arbeitsagentur::Arbeitsagentur),
             Box::new(linkedin_jobs::LinkedInJobs),
             Box::new(ats::Ats),
@@ -48,6 +51,7 @@ impl Sources {
             Box::new(idealo::Idealo),
             Box::new(shopify::Shopify),
         ];
+        list.extend(company::sources());
         Self { list, http, web }
     }
 
@@ -86,6 +90,13 @@ impl Sources {
         for (name, answer) in join_all(asked).await {
             match answer {
                 Ok(records) => {
+                    if records.len() < req.max_results && records.iter().any(|r| r.cut) {
+                        response.engines_failed.push(EngineFailure {
+                            engine: name.to_owned(),
+                            error: SondeError::new(ErrorCode::Timeout, "listed only a part")
+                                .with_fix("Ask for smaller areas, e.g. one postal code at a time."),
+                        });
+                    }
                     response.engines_used.push(name.to_owned());
                     lists.push((name, records));
                 }
@@ -103,7 +114,9 @@ impl Sources {
             });
         }
         response.results = merged(lists);
-        response.results.truncate(req.max_results);
+        response
+            .results
+            .truncate(req.max_results.min(req.topic.max_results()));
         response.response_time_ms = started.elapsed().as_millis() as u64;
         Ok(response)
     }
@@ -114,8 +127,8 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
         && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
 }
 
-/// What two sources call the same thing by: its URL, and a place also by its phone number,
-/// whatever way the country code is written.
+/// What two sources call the same thing by: its URL, a firm also by its name and postal code,
+/// and a place by its phone number, whatever way the country code is written.
 fn keys(record: &Record) -> Vec<String> {
     let phone = record.fields.get("phone").and_then(|p| p.as_str());
     let phone = phone.filter(|_| record.topic == SearchTopic::Place);
@@ -126,11 +139,14 @@ fn keys(record: &Record) -> Vec<String> {
         .filter(char::is_ascii_digit)
         .collect();
     let phone = digits.get(..9).map(String::from_iter);
-    std::iter::once(record.url.clone()).chain(phone).collect()
+    std::iter::once(record.url.clone())
+        .chain(phone)
+        .chain(firm(record))
+        .collect()
 }
 
 /// Takes the best of each source in turn. The same thing twice becomes one hit that keeps
-/// the first value of every field.
+/// the first value of every field, and lists the other URLs in `also_at`.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     let mut ranked: Vec<_> = lists
         .into_iter()
@@ -150,7 +166,27 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
         if let Some(i) = same {
             let hit = &mut hits[i];
             for (key, value) in record.fields {
-                hit.fields.entry(key).or_insert(value);
+                match (hit.fields.get_mut(&key), value) {
+                    // The staff of one firm may be spread over several entries.
+                    (Some(Value::Array(known)), Value::Array(more)) if key == "people" => {
+                        let more: Vec<_> =
+                            more.into_iter().filter(|p| !known.contains(p)).collect();
+                        known.extend(more);
+                    }
+                    (Some(_), _) => {}
+                    (None, value) => {
+                        hit.fields.insert(key, value);
+                    }
+                }
+            }
+            if hit.url != record.url {
+                let also = hit.fields.entry("also_at").or_insert_with(|| json!([]));
+                if let Some(also) = also
+                    .as_array_mut()
+                    .filter(|a| !a.contains(&json!(record.url)))
+                {
+                    also.push(json!(record.url));
+                }
             }
             if hit.engines_matched.iter().all(|e| e != name) {
                 hit.engines_matched.push(name.to_owned());
@@ -172,6 +208,54 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
         });
     }
     hits
+}
+
+/// Name and postal code of a company or place, and the house number of a place, the same however
+/// a directory spells them: "Albrecht Lutz Steuerberater" is "Dr. Lutz Albrecht". `None` when one
+/// is missing.
+fn firm(record: &Record) -> Option<String> {
+    const TITLES: [&str; 9] = [
+        "dr",
+        "prof",
+        "dipl",
+        "kfm",
+        "volksw",
+        "betriebsw",
+        "mag",
+        "und",
+        "u",
+    ];
+    const TRADES: [&str; 6] = [
+        "steuerb",
+        "steuerk",
+        "wirtschaftspr",
+        "rechtsanw",
+        "zahnarzt",
+        "zahnaerzt",
+    ];
+    let topic = record.topic;
+    let code = record.fields.get("postal_code")?.as_str()?;
+    let mut name = company::words(&record.title);
+    name.retain(|w| !TITLES.contains(&&**w));
+    let plain = |w: &&String| !TRADES.iter().any(|t| w.starts_with(t));
+    // "Muster Steuerberater" alone could be any Muster.
+    if name.iter().filter(plain).count() > 1 {
+        name.retain(|w| plain(&w));
+    }
+    name.sort();
+    // A chain may have two branches there, but not in the same house.
+    let house = record.fields.get("address").and_then(|a| a.as_str());
+    let house = house.filter(|_| topic == SearchTopic::Place);
+    let house: String = house
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let fits = matches!(topic, SearchTopic::Company | SearchTopic::Place)
+        && (topic == SearchTopic::Company || !house.is_empty())
+        && !name.is_empty()
+        && !code.is_empty();
+    fits.then(|| format!("{topic:?} {} {code} {house}", name.join(" ")))
 }
 
 #[async_trait]

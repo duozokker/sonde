@@ -171,6 +171,7 @@ fn record(node: &Value, page: &Url) -> Option<Record> {
         text: web::markdown(one(&node["description"]).as_str().unwrap_or_default()),
         published_date: date.map(Into::into),
         fields,
+        ..Record::default()
     })
 }
 

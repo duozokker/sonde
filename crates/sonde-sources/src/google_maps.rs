@@ -77,6 +77,7 @@ fn place(b: &Value) -> Option<Record> {
             ("category", kinds.join(", ").into()),
             ("hours", json!(hours.collect::<Vec<_>>())),
         ]),
+        ..Record::default()
     })
 }
 

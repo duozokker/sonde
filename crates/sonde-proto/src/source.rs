@@ -9,7 +9,9 @@ use serde_json::{Map, Value};
 ///
 /// `fields` uses these names, and leaves out what the source does not say:
 /// - company: `website`, `legal_form`, `address`, `postal_code`, `city`, `country`, `phone`,
-///   `email`, `register`, `vat_id`, `lei`, `managers`, `industry`, `employees`, `founded`
+///   `email`, `register`, `vat_id`, `lei`, `managers`, `people`, `industry`, `employees`, `founded`,
+///   `region`, `status`, `tickers`, `verified_by` (registers that confirm it); from a map
+///   also what a place has
 /// - person: `role`, `company`, `email`, `email_status`, `phone`, `profile_url`
 /// - job: `company`, `location`, `remote`, `salary`, `apply_url`
 /// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
@@ -20,6 +22,8 @@ use serde_json::{Map, Value};
 ///   `offers` (how many shops)
 /// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
 ///   `landing_url`, `image_url`
+///
+/// A search adds `also_at`, the other URLs of a company or place that several sources know.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
@@ -31,6 +35,9 @@ pub struct Record {
     /// ISO 8601.
     pub published_date: Option<String>,
     pub fields: Map<String, Value>,
+    /// The source has more than it could list. Set on any record of the list.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 /// Uses only the given `Fetcher`: it brings the SSRF guard, TLS fingerprint and proxies.

@@ -112,6 +112,7 @@ fn record(ad: &Value) -> Record {
                 between(web::text(ad, "/3/3/2"), "src=\"", "\"").into(),
             ),
         ]),
+        ..Record::default()
     }
 }
 

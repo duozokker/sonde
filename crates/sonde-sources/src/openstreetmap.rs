@@ -1,7 +1,11 @@
 //! Places from OpenStreetMap: free, no key, no cap on a whole region. Photon turns the words
 //! into a kind of place, Nominatim the town into an area, Overpass lists all of that kind.
 
-use crate::web;
+use crate::{
+    company::{Ask, ask, trade::trade, words},
+    place::{self, Place},
+    web,
+};
 use serde_json::Value;
 use sonde_proto::{
     ErrorCode, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
@@ -102,6 +106,7 @@ fn record(kind: &str, id: &Value, tags: &Value, lat: &Value, lon: &Value) -> Rec
             ("specialty", tag(&["healthcare:speciality"])),
             ("hours", tag(&["opening_hours"])),
         ]),
+        ..Record::default()
     }
 }
 
@@ -130,25 +135,70 @@ fn hits(answer: &Value) -> (Vec<Record>, Option<String>) {
     (records, kind.map(|(kind, _)| kind))
 }
 
+async fn overpass(http: &dyn Fetcher, ask: &str) -> SondeResult<Value> {
+    let ask = format!("[out:json][timeout:12];{ask}");
+    let url = web::with_query("https://overpass-api.de/api/interpreter", &[("data", &ask)])?;
+    web::api(http, url).await
+}
+
+/// A district or state: its postal codes, some of which cross the border, and its towns.
+#[derive(Default)]
+pub(crate) struct Region {
+    pub postcodes: Vec<String>,
+    towns: Vec<String>,
+}
+
+impl Region {
+    /// "Neustadt an der Weinstraße" and "Neustadt" are the same town here.
+    pub fn has(&self, town: &str) -> bool {
+        let town = spelled(town);
+        let mut towns = self.towns.iter();
+        towns.any(|t| town.starts_with(t) || t.starts_with(&town))
+    }
+}
+
+fn spelled(town: &str) -> String {
+    words(town).join(" ") + " "
+}
+
+/// Overpass answers two requests at a time, so the sources of a search share this one.
+pub(crate) async fn region<'a>(http: &dyn Fetcher, place: &'a Place) -> SondeResult<&'a Region> {
+    place
+        .region
+        .get_or_try_init(async || {
+            let within = &place.within;
+            if !within.starts_with("area") {
+                return Ok(Region::default());
+            }
+            let found = overpass(http, &format!("(rel[boundary=postal_code]({within});node[place~\"^(city|town|village|suburb)$\"]({within}););out tags;")).await?;
+            let mut region = Region::default();
+            for e in found["elements"].as_array().into_iter().flatten() {
+                match web::text(e, "/tags/postal_code") {
+                    _ if e["type"] == "node" => region.towns.push(spelled(web::text(e, "/tags/name"))),
+                    "" => {}
+                    code => region.postcodes.push(code.to_owned()),
+                }
+            }
+            region.postcodes.sort();
+            region.postcodes.dedup();
+            Ok(region)
+        })
+        .await
+}
+
 async fn all_of_kind(
     http: &dyn Fetcher,
     kind: &str,
     town: &str,
     max: usize,
 ) -> SondeResult<Vec<Record>> {
-    let query = [("q", town), ("format", "jsonv2"), ("limit", "1")];
-    let url = web::with_query("https://nominatim.openstreetmap.org/search", &query)?;
-    let area = &web::api(http, url).await?[0];
-    let area = match (web::text(area, "/osm_type"), area["osm_id"].as_u64()) {
-        ("relation", Some(id)) => format!("area:{}", 3_600_000_000 + id),
-        _ => {
-            let side = |i: usize| web::text(&area["boundingbox"][i], "").to_owned();
-            [side(0), side(2), side(1), side(3)].join(",")
-        }
+    let place = place::locate(http, town).await?;
+    // Too many in a whole country.
+    let Some(place) = place.filter(|p| !p.is_country) else {
+        return Ok(Vec::new());
     };
-    let ask = format!("[out:json][timeout:12];nwr{kind}[name]({area});out center tags {max};");
-    let url = web::with_query("https://overpass-api.de/api/interpreter", &[("data", &ask)])?;
-    let answer = web::api(http, url).await?;
+    let ask = format!("nwr{kind}[name]({});out center tags {max};", place.within);
+    let answer = overpass(http, &ask).await?;
     let found = answer["elements"].as_array();
     let found = found.ok_or_else(|| SondeError::new(ErrorCode::UpstreamFailed, "no places"))?;
     let mut records: Vec<_> = found.iter().map(element).collect();
@@ -178,26 +228,35 @@ impl Source for OpenStreetMap {
         "openstreetmap"
     }
     fn topics(&self) -> &'static [SearchTopic] {
-        &[SearchTopic::Place]
+        &[SearchTopic::Place, SearchTopic::Company]
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let town = req.location.as_deref().unwrap_or_default();
-        let query = format!("{} {town}", req.query);
-        let query = [("q", query.trim()), ("limit", "20")];
-        let url = web::with_query("https://photon.komoot.io/api/", &query)?;
-        let (records, kind) = match doctors(&req.query).filter(|_| !town.is_empty()) {
+        let Ask::Named { what, place: town } = ask(req) else {
+            return Ok(Vec::new());
+        };
+        let town = town.unwrap_or_default();
+        let known = doctors(&what).or_else(|| trade(&what).map(|t| t.osm.to_owned()));
+        let (mut records, kind) = match known.filter(|_| !town.is_empty()) {
             Some(kind) => (Vec::new(), Some(kind)),
-            None => hits(&web::api(http, url).await?),
+            // Registers know a company by its name.
+            None if req.topic == SearchTopic::Company => return Ok(Vec::new()),
+            None => {
+                let query = format!("{what} {town}");
+                let query = [("q", query.trim()), ("limit", "20")];
+                let url = web::with_query("https://photon.komoot.io/api/", &query)?;
+                hits(&web::api(http, url).await?)
+            }
         };
-        let Some(kind) = kind.filter(|_| !town.is_empty()) else {
-            return Ok(records);
-        };
-        let max = req.max_results.clamp(20, 1000);
-        match all_of_kind(http, &kind, town, max).await {
-            Ok(all) if !all.is_empty() => Ok(all),
-            Err(e) if records.is_empty() => Err(e),
-            _ => Ok(records),
+        if let Some(kind) = kind.filter(|_| !town.is_empty()) {
+            let max = req.max_results.clamp(20, 1000);
+            match all_of_kind(http, &kind, &town, max).await {
+                Ok(all) if !all.is_empty() => records = all,
+                Err(e) if records.is_empty() => return Err(e),
+                _ => {}
+            }
         }
+        records.iter_mut().for_each(|r| r.topic = req.topic);
+        Ok(records)
     }
 }
 

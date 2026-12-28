@@ -46,6 +46,7 @@ fn record(product: &Value, base: &Url, currency: &Value) -> Record {
             ("availability", stock.into()),
             ("brand", product["vendor"].clone()),
         ]),
+        ..Record::default()
     }
 }
 

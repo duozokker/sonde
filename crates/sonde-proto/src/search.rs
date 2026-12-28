@@ -34,6 +34,10 @@ impl SearchTopic {
     pub fn is_web(self) -> bool {
         matches!(self, Self::General | Self::News | Self::Finance)
     }
+    /// The most results a request may ask for. Registers list whole trades of a town.
+    pub fn max_results(self) -> usize {
+        if self.is_web() { 20 } else { 1000 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

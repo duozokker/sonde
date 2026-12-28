@@ -255,6 +255,7 @@ fn record(system: &System, name: &str, answer: &Value, job: &Value) -> Record {
             ("remote", at(system.remote)),
             ("salary", at(system.salary)),
         ]),
+        ..Record::default()
     }
 }
 
@@ -381,6 +382,7 @@ async fn anywhere(http: &dyn Fetcher, req: &SearchRequest) -> SondeResult<Vec<Re
             ("location", job["location"]["city"].clone()),
             ("remote", (job["workplace"] == "remote").into()),
         ]),
+        ..Record::default()
     };
     Ok(list.map(job).collect())
 }
