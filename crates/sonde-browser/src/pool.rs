@@ -64,6 +64,8 @@ pub(crate) struct Inner {
     pub refill: Notify,
     pub renderer: tokio::sync::Mutex<Option<Arc<Shared>>>,
     pub render_slots: Semaphore,
+    /// Chromium starts on several threads. Too many at once, and all of them time out.
+    launch_slots: Semaphore,
     pub solver: OnceLock<ChallengeSolver>,
 
     relay: SocketAddr,
@@ -111,6 +113,9 @@ impl ChromiumBrowserPool {
         let inner = Arc::new(Inner {
             relay: listener.local_addr()?,
             render_slots: Semaphore::new(options.max_concurrent_renders.max(1)),
+            launch_slots: Semaphore::new(
+                std::thread::available_parallelism().map_or(2, |n| n.get().max(2)),
+            ),
             config,
             options,
             guard,
@@ -206,7 +211,10 @@ impl Inner {
             stealth,
             user_agent,
         };
-        let launched = self.backend.launch(spec).await;
+        let launched = {
+            let _slot = self.launch_slots.acquire().await;
+            self.backend.launch(spec).await
+        };
         match launched {
             Ok(transport) => Ok(OwnedBrowser {
                 transport,

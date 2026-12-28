@@ -133,6 +133,14 @@ impl Budget {
     }
 }
 
+/// Whether an element is changing its place.
+enum Motion {
+    None,
+    /// A CSS animation that is over in a few seconds.
+    Ending,
+    Endless,
+}
+
 /// Lets go of the mouse button even if the action is aborted.
 struct Held<'a>(Option<&'a Tab>, (f64, f64));
 impl Drop for Held<'_> {
@@ -636,11 +644,13 @@ impl Tab {
     /// Where to point the mouse for this element, once it rests and nothing covers it.
     async fn locate(&self, r: &str) -> SondeResult<(f64, f64)> {
         // Give animations and overlays a moment to clear.
-        let end = Instant::now() + Duration::from_secs(2);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(2);
         loop {
             match self.locate_once(r).await {
                 // Some elements never rest; then their current place has to do.
-                Ok((_, true)) if Instant::now() < end => {}
+                Ok((_, Motion::Endless)) if Instant::now() < end => {}
+                Ok((_, Motion::Ending)) if start.elapsed() < Duration::from_secs(8) => {}
                 Err(e) if e.code == ErrorCode::Conflict && Instant::now() < end => {
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -649,7 +659,7 @@ impl Tab {
         }
     }
 
-    async fn locate_once(&self, r: &str) -> SondeResult<((f64, f64), bool)> {
+    async fn locate_once(&self, r: &str) -> SondeResult<((f64, f64), Motion)> {
         let (mut frame, found) = self.on(r, &format!("locate({})", quote(r))).await?;
         let mut at = point(&found)?;
         while let Some(inner) = frame {
@@ -658,7 +668,12 @@ impl Tab {
             at = point(&check(outer["value"].take(), r)?)?;
             frame = inner.parent.clone();
         }
-        Ok((at, found["moving"] == true))
+        let motion = match (&found["moving"], &found["ends"]) {
+            (Value::Bool(true), Value::Bool(true)) => Motion::Ending,
+            (Value::Bool(true), _) => Motion::Endless,
+            _ => Motion::None,
+        };
+        Ok((at, motion))
     }
 
     async fn hover(&self, r: &str) -> SondeResult<(f64, f64)> {

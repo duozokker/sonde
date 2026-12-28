@@ -320,11 +320,17 @@
     };
   };
 
-  // Hidden tabs draw no frames, hence the timer.
+  // Hidden tabs draw no frames, hence the timer. False if it ran out.
   const nextFrame = () => new Promise((resolve) => {
-    const timer = setTimeout(resolve, 50);
-    requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+    const timer = setTimeout(resolve, 50, false);
+    requestAnimationFrame(() => { clearTimeout(timer); resolve(true); });
   });
+
+  const animationsOf = (el) => {
+    const all = [];
+    for (let n = el; n; n = parentOf(n)) all.push(...n.getAnimations());
+    return all.filter((a) => a.playState === "running");
+  };
 
   // Where to click the element, in viewport coordinates of this window.
   const locate = async (ref) => {
@@ -335,11 +341,20 @@
     const measure = () => [...el.getClientRects()].find((r) => r.width > 0 && r.height > 0);
     await nextFrame();
     const before = measure();
-    await nextFrame();
+    const clock = el.ownerDocument.timeline;
+    const time = clock.currentTime;
+    const drawn = await nextFrame();
     const box = measure();
     if (!box) return { error: "hidden" };
-    const moving = !before || ["x", "y", "width", "height"].some((k) => before[k] !== box[k]);
-    return { ...climb(el, box.left + box.width / 2, box.top + box.height / 2), moving };
+    const running = animationsOf(el);
+    // On a busy machine frames come late, and both measurements can show the same instant
+    // of an animation, or one before its start.
+    const stopped = !drawn || clock.currentTime === time;
+    const waits = (a) => stopped || a.pending || a.currentTime <= 0;
+    const moving = !before || running.some(waits) ||
+      ["x", "y", "width", "height"].some((k) => before[k] !== box[k]);
+    const ends = running.some((a) => a.effect?.getComputedTiming().endTime < 5000);
+    return { ...climb(el, box.left + box.width / 2, box.top + box.height / 2), moving, ends };
   };
 
   // The same for a point inside a frame of another origin.
