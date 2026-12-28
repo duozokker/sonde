@@ -308,6 +308,8 @@ async fn dispatch(
             req.search_depth = a.depth.into();
             req.topic = a.topic;
             req.location = a.location;
+            req.include_suggestions = a.suggest;
+            req.rank_of = a.rank_of;
             req.include_domains = a.include_domain;
             req.exclude_domains = a.exclude_domain;
             Operation::Search(req)

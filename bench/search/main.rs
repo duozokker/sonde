@@ -89,7 +89,7 @@ async fn record(queries: &[Query], file: &Path, only: &[String]) -> Result<(), B
         ..SondeConfig::default()
     };
     let builder = MetaSearchEngine::with_engines(&config, fetcher(&config)?);
-    let engines: Vec<_> = builder
+    let mut engines: Vec<_> = builder
         .engines()
         .iter()
         .filter(|(e, profile)| match only {
@@ -98,6 +98,10 @@ async fn record(queries: &[Query], file: &Path, only: &[String]) -> Result<(), B
         })
         .map(|(e, _)| Arc::clone(e))
         .collect();
+    // All of them together, as a caller meets them. Without a cache.
+    if only.iter().any(|name| name == "sonde") {
+        engines.push(Arc::new(builder.build()));
+    }
     let mut recording: Recording = match std::fs::read(file) {
         Ok(old) => serde_json::from_slice(&old)?,
         Err(_) => Recording::new(),

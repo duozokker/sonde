@@ -59,8 +59,9 @@ impl Engine {
                 ),
         );
         let browser: Arc<dyn BrowserPool> = pool.clone();
-        let web = Arc::new(MetaSearchEngine::from_config(&config, fetcher.clone()));
-        let search = Arc::new(Sources::new(fetcher.clone(), web));
+        let web = MetaSearchEngine::from_config(&config, fetcher.clone())
+            .with_passages(extractor.clone());
+        let search = Arc::new(Sources::new(fetcher.clone(), Arc::new(web)));
         let crawler = DefaultCrawler::builder(fetcher.clone(), extractor.clone())
             .browser(browser.clone())
             .fallback_proxy(config.fallback_proxy.is_some())

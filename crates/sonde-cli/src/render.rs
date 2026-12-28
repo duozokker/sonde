@@ -189,7 +189,15 @@ pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
                     let _ = writeln!(body, "   {}: {}", line(name), line(&text));
                 }
             }
-            out = if r.results.is_empty() {
+            for (name, found) in [("Suggestions", &r.suggestions), ("Questions", &r.questions)] {
+                if !found.is_empty() {
+                    let _ = writeln!(body, "{name}: {}", line(&found.join("; ")));
+                }
+            }
+            if let Some(rank) = &r.rank {
+                let _ = writeln!(body, "{}", line(&rank.to_string()));
+            }
+            out = if body.is_empty() {
                 "No results.\n".into()
             } else {
                 framed(&body)

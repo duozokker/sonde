@@ -12,6 +12,9 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | You have | Run | You get |
 |---|---|---|
 | A question | `sonde search "rust http client" --json` | Ranked results with URLs to cite |
+| A question whose answer is in the pages | `sonde search "opening hours pool nuremberg" --depth advanced` | The same, with the matching passages of the best pages |
+| Exact words that must be on the page | `sonde search '"client portal" accountant leeds'` | Only pages with the quoted phrase |
+| A keyword, for SEO | `sonde search "heat pump" --suggest --rank-of example.com` | Longer keywords, questions people ask, and the domain's place on Google |
 | One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
 | A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |

@@ -9,6 +9,7 @@ mod parallel;
 mod searxng;
 mod serper;
 mod startpage;
+pub(crate) mod tonline;
 mod wikipedia;
 
 pub use arxiv::ArxivEngine;
@@ -20,10 +21,13 @@ pub use parallel::ParallelEngine;
 pub use searxng::SearxngEngine;
 pub use serper::SerperApiEngine;
 pub use startpage::StartpageHtmlEngine;
+pub use tonline::TonlineEngine;
 pub use wikipedia::WikipediaEngine;
 
 use crate::{
     canonical::{DomainFilter, canonicalize_url, clean_url},
+    passage,
+    relevance::Coverage,
     text,
 };
 use scraper::Selector;
@@ -178,6 +182,7 @@ impl Client {
         started: Instant,
     ) -> SondeResult<SearchResponse> {
         let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
+        let words = Coverage::of(&req.query);
         let results: Vec<SearchHit> = raw
             .into_iter()
             .filter_map(|raw| Some((clean_url(&raw.url)?, raw)))
@@ -190,7 +195,9 @@ impl Client {
                     t => t,
                 },
                 url: url.into(),
-                snippet: text::snippet(&raw.snippet),
+                snippet: passage::best(&words, &raw.snippet, "", text::SNIPPET_CHARS)
+                    .filter(|_| raw.snippet.chars().count() > text::SNIPPET_CHARS)
+                    .unwrap_or_else(|| text::snippet(&raw.snippet)),
                 score: 1.0 / f64::from(rank),
                 engine: self.engine.to_owned(),
                 engines_matched: vec![self.engine.to_owned()],
@@ -201,8 +208,7 @@ impl Client {
                 })
                 .chain(raw.sources)
                 .collect(),
-                raw_content: None,
-                fields: Default::default(),
+                ..SearchHit::default()
             })
             .collect();
         Ok(SearchResponse {
@@ -211,6 +217,7 @@ impl Client {
             engines_used: vec![self.engine.to_owned()],
             engines_failed: Vec::new(),
             response_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..SearchResponse::default()
         })
     }
 
@@ -263,6 +270,20 @@ async fn parse_answer(body: Bytes, parse: Parser) -> SondeResult<Vec<RawHit>> {
     })
     .await
     .map_err(|_| gone())?
+}
+
+/// Split off the date some result pages put before the text: `19 Oct 2026 ... The text`.
+fn dated(snippet: String) -> (Option<String>, String) {
+    let snippet = snippet.replace('\u{a0}', " ");
+    let parts = [" ... ", " · "].iter().find_map(|s| snippet.split_once(s));
+    if let Some((head, rest)) = parts.filter(|(head, _)| head.trim().len() <= 14) {
+        let head = head.trim().replace("Sept", "Sep");
+        let date = text::date(&head.replacen(". ", " ", 1)).unwrap_or_default();
+        if chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").is_ok() {
+            return (Some(date), rest.to_owned());
+        }
+    }
+    (None, snippet)
 }
 
 fn unreadable(engine: &str) -> SondeError {

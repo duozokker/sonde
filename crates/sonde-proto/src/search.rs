@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum SearchDepth {
     #[default]
     Basic,
-    /// More engines, slower.
+    /// More engines, and snippets quoted from the pages. Slower.
     Advanced,
 }
 
@@ -61,13 +61,19 @@ pub struct SearchRequest {
     pub topic: SearchTopic,
     #[serde(default)]
     pub time_range: Option<TimeRange>,
-    /// Town, region or country, for topics other than the web ones.
+    /// Town, region or country.
     #[serde(default)]
     pub location: Option<String>,
     /// The search engine leaves `raw_content` empty; `sonde-api` and `sonde-mcp`
     /// fill it through `Crawler::scrape`.
     #[serde(default)]
     pub include_raw_content: bool,
+    /// Also return what people search for around the query.
+    #[serde(default)]
+    pub include_suggestions: bool,
+    /// Also report where this domain ranks for the query on Google.
+    #[serde(default)]
+    pub rank_of: Option<String>,
     /// Engine names; empty selects every configured one.
     #[serde(default)]
     pub engines: Vec<String>,
@@ -89,6 +95,8 @@ impl SearchRequest {
             time_range: None,
             location: None,
             include_raw_content: false,
+            include_suggestions: false,
+            rank_of: None,
             engines: Vec::new(),
         }
     }
@@ -129,6 +137,29 @@ pub struct EngineFailure {
     pub error: SondeError,
 }
 
+/// Answer to `SearchRequest::rank_of`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainRank {
+    pub domain: String,
+    /// 1-based; `None` when the domain is not among the first `checked` results.
+    pub position: Option<u32>,
+    pub url: Option<String>,
+    pub checked: usize,
+}
+
+impl std::fmt::Display for DomainRank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            domain, checked, ..
+        } = self;
+        match (self.position, &self.url) {
+            (Some(at), Some(url)) => write!(f, "{domain} is number {at} on Google with {url}"),
+            _ => write!(f, "{domain} is not among the first {checked} on Google"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchResponse {
@@ -139,6 +170,16 @@ pub struct SearchResponse {
     /// Engines that failed while others answered.
     pub engines_failed: Vec<EngineFailure>,
     pub response_time_ms: u64,
+    /// Longer searches that start with the query. This and the next two are only filled on
+    /// request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    /// Questions people ask about it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<String>,
+    /// `None` also when the rank could not be determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<DomainRank>,
 }
 
 /// Implemented by each backend and by the fusing metasearch that

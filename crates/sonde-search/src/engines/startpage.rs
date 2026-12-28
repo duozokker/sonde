@@ -1,4 +1,6 @@
-use super::{Client, RawHit, page_request, query_with_sites, selector, static_url, unreadable};
+use super::{
+    Client, RawHit, dated, page_request, query_with_sites, selector, static_url, unreadable,
+};
 use crate::text::Language;
 use scraper::{Html, Selector};
 use sonde_proto::{
@@ -45,15 +47,7 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                 .next()
                 .map(|s| s.text().collect())
                 .unwrap_or_default();
-            // "19 Oct 2026 ... The text"
-            let (published, snippet) = match snippet.split_once(" ... ") {
-                Some((date, rest))
-                    if date.len() <= 14 && date.starts_with(|c: char| c.is_ascii_digit()) =>
-                {
-                    (Some(date.replace("Sept", "Sep")), rest.to_owned())
-                }
-                _ => (None, snippet),
-            };
+            let (published, snippet) = dated(snippet);
             Some(RawHit {
                 title: link.select(&TITLE).next()?.text().collect(),
                 url: url.to_owned(),

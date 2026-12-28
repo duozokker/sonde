@@ -125,12 +125,19 @@ pub struct SearchArgs {
     /// Maximum results.
     #[arg(long, default_value_t = 10, value_parser = positive)]
     pub max: usize,
+    /// advanced reads the best pages and quotes what they say about the query.
     #[arg(long, value_enum, default_value_t = Depth::Basic)]
     pub depth: Depth,
+    /// Also list what people search for around the query.
+    #[arg(long)]
+    pub suggest: bool,
+    /// Also report where this domain ranks for the query on Google.
+    #[arg(long, value_name = "DOMAIN")]
+    pub rank_of: Option<String>,
     /// general, news, finance, company, person, job, place, post, product or ad.
     #[arg(long, default_value = "general", value_parser = topic)]
     pub topic: SearchTopic,
-    /// Town, region or country, for topics from company on.
+    /// Town, region or country.
     #[arg(long)]
     pub location: Option<String>,
     /// Keep only this domain and its subdomains; repeatable.
