@@ -1,0 +1,1381 @@
+//! The fusing metasearch: picks engines, queries them in parallel, merges the answers.
+
+use crate::{
+    ArxivEngine, BingHtmlEngine, BraveApiEngine, BreakerConfig, CacheConfig, DuckDuckGoHtmlEngine,
+    EngineHealth, GitHubSearchEngine, RankedList, SearchCache, SearxngEngine, SerperApiEngine,
+    WikipediaEngine,
+    canonical::{DomainFilter, canonicalize_url},
+    fusion::fuse_allowed,
+    health::Breaker,
+    relevance::Relevance,
+};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use sonde_proto::{
+    EngineFailure, ErrorCode, Fetcher, SearchDepth, SearchEngine, SearchHit, SearchRequest,
+    SearchResponse, SearchTopic, SondeConfig, SondeError, SondeResult, TimeRange, async_trait,
+};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::time::{self, timeout, timeout_at};
+
+/// Name of the metasearch itself.
+const NAME: &str = "sonde";
+/// Reported in `engines_used` when only the local index could answer.
+const LOCAL_INDEX: &str = "cache";
+const MAX_RESULTS: usize = 50;
+const MAX_QUERY_CHARS: usize = 1000;
+const PARTIAL_TTL: Duration = Duration::from_secs(60);
+const NEWS_TTL: Duration = Duration::from_secs(120);
+/// Below what a web engine's tenth result scores, so that single-site engines add to web
+/// results and confirm them but do not outrank them.
+const SITE_WEIGHT: f64 = 0.4;
+const NO_WEB_ENGINE: &str = "No general web engine answered, so results are missing or thin. \
+    Search engines often refuse datacenter addresses: set SONDE_BRAVE_API_KEY, \
+    SONDE_SERPER_API_KEY, SONDE_SEARXNG_URL or SONDE_DEFAULT_PROXY.";
+
+/// When an engine is queried. Naming it in `SearchRequest::engines` always works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineRole {
+    /// General web engine: every search.
+    Web,
+    /// Paid API: when the web engines are blocked or come up short, and in advanced searches.
+    Fallback,
+    /// Fast single-site engine: every search its site can contribute to.
+    Reference,
+    /// Slow or tightly limited single-site engine: advanced searches, or when
+    /// `include_domains` asks for its site.
+    Specialist,
+}
+
+impl EngineRole {
+    /// Searches the whole web.
+    const fn is_general(self) -> bool {
+        matches!(self, Self::Web | Self::Fallback)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineProfile {
+    pub role: EngineRole,
+    /// Influence on the ranking; 1.0 is a general web engine.
+    pub weight: f64,
+    /// Set when every result comes from this domain.
+    pub site: Option<&'static str>,
+    pub supports_time_range: bool,
+    pub supports_news: bool,
+    /// News of the past year; shorter ranges fall under `supports_time_range`.
+    pub supports_news_year: bool,
+}
+
+impl EngineProfile {
+    pub const fn new(role: EngineRole) -> Self {
+        Self {
+            role,
+            weight: 1.0,
+            site: None,
+            supports_time_range: true,
+            supports_news: true,
+            supports_news_year: true,
+        }
+    }
+    const fn site(role: EngineRole, site: &'static str) -> Self {
+        Self {
+            role,
+            weight: SITE_WEIGHT,
+            site: Some(site),
+            supports_time_range: true,
+            supports_news: false,
+            supports_news_year: false,
+        }
+    }
+
+    fn honours_time_range(&self, req: &SearchRequest) -> bool {
+        match req.time_range {
+            None => true,
+            Some(TimeRange::Year) if req.topic == SearchTopic::News && self.supports_news => {
+                self.supports_news_year
+            }
+            Some(_) => self.supports_time_range,
+        }
+    }
+}
+
+struct Member {
+    engine: Arc<dyn SearchEngine>,
+    profile: EngineProfile,
+    breaker: Breaker,
+}
+
+/// One search, shared with the tasks that query the engines.
+struct Question {
+    req: SearchRequest,
+    relevance: Relevance,
+    limit: Duration,
+}
+
+impl Member {
+    fn is(&self, role: EngineRole) -> bool {
+        self.profile.role == role
+    }
+
+    async fn answer(&self, question: &Question) -> SondeResult<Vec<SearchHit>> {
+        let Question {
+            req,
+            relevance,
+            limit,
+        } = question;
+        let name = self.engine.name();
+        let permit = self.breaker.acquire(Instant::now(), *limit * 2)?;
+        let outcome = match timeout(*limit, self.engine.search(req)).await {
+            Ok(Ok(response))
+                if self.is(EngineRole::Web) && relevance.is_unrelated(&response.results) =>
+            {
+                Err(SondeError::new(
+                    ErrorCode::UpstreamFailed,
+                    format!("{name} answered with results unrelated to the query"),
+                ))
+            }
+            Ok(answer) => answer.map(|response| response.results),
+            Err(_) => Err(SondeError::timeout(name, millis(*limit))),
+        };
+        match &outcome {
+            Ok(_) => self.breaker.success(permit),
+            Err(error) => {
+                tracing::debug!(engine = name, code = %error.code, "search engine failed");
+                self.breaker.failure(permit, Instant::now(), error);
+            }
+        }
+        outcome
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub struct MetaSearchBuilder {
+    engines: Vec<(Arc<dyn SearchEngine>, EngineProfile)>,
+    basic_timeout: Duration,
+    advanced_timeout: Duration,
+    breaker: BreakerConfig,
+    cache: Option<SearchCache>,
+}
+
+impl MetaSearchBuilder {
+    /// Names must be unique; a later engine replaces an earlier one of the same name.
+    #[must_use]
+    pub fn engine(mut self, engine: Arc<dyn SearchEngine>, profile: EngineProfile) -> Self {
+        self.engines.retain(|(e, _)| e.name() != engine.name());
+        self.engines.push((engine, profile));
+        self
+    }
+    /// Longest wait for all engines together, per search depth.
+    #[must_use]
+    pub fn timeouts(mut self, basic: Duration, advanced: Duration) -> Self {
+        self.basic_timeout = basic;
+        self.advanced_timeout = advanced;
+        self
+    }
+    #[must_use]
+    pub fn breaker(mut self, config: BreakerConfig) -> Self {
+        self.breaker = config;
+        self
+    }
+    #[must_use]
+    pub fn cache(mut self, cache: SearchCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+    pub fn build(self) -> MetaSearchEngine {
+        let breaker = self.breaker;
+        MetaSearchEngine {
+            members: self
+                .engines
+                .into_iter()
+                .map(|(engine, profile)| {
+                    Arc::new(Member {
+                        engine,
+                        profile,
+                        breaker: Breaker::new(breaker.clone()),
+                    })
+                })
+                .collect(),
+            basic_timeout: self.basic_timeout,
+            advanced_timeout: self.advanced_timeout,
+            cache: self.cache,
+        }
+    }
+}
+
+/// Implements [`SearchEngine`] on top of all the others.
+pub struct MetaSearchEngine {
+    members: Vec<Arc<Member>>,
+    basic_timeout: Duration,
+    advanced_timeout: Duration,
+    cache: Option<SearchCache>,
+}
+
+/// Engines for one request, as indexes into `members`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    first: Vec<usize>,
+    /// Only queried when the first wave comes up short.
+    fallback: Vec<usize>,
+}
+
+/// What the engines returned so far, by index into `members`.
+#[derive(Default)]
+struct Collected {
+    lists: Vec<(usize, Vec<SearchHit>)>,
+    failed: Vec<(usize, SondeError)>,
+}
+
+impl Collected {
+    fn distinct_pages(&self) -> usize {
+        let hits = self.lists.iter().flat_map(|(_, hits)| hits);
+        let pages: HashSet<_> = hits.filter_map(|h| canonicalize_url(&h.url)).collect();
+        pages.len()
+    }
+}
+
+impl MetaSearchEngine {
+    /// No engines, no cache.
+    pub fn builder() -> MetaSearchBuilder {
+        MetaSearchBuilder {
+            engines: Vec::new(),
+            basic_timeout: Duration::from_secs(4),
+            advanced_timeout: Duration::from_secs(8),
+            breaker: BreakerConfig::default(),
+            cache: None,
+        }
+    }
+
+    /// Every engine the configuration allows, cached in `data_dir/search_cache.db`.
+    /// Brave, Serper and SearXNG join when their key or address is set.
+    pub fn from_config(config: &SondeConfig, fetcher: Arc<dyn Fetcher>) -> Self {
+        let on_disk = CacheConfig {
+            path: Some(config.data_dir.join("search_cache.db")),
+            ..CacheConfig::default()
+        };
+        // A read-only disk or a damaged file costs persistence, not search.
+        let cache = SearchCache::open(on_disk).or_else(|error| {
+            tracing::warn!(%error, "keeping the search cache in memory");
+            SearchCache::open(CacheConfig::default())
+        });
+        let mut builder = Self::with_engines(config, fetcher);
+        builder.cache = cache.ok();
+        builder.build()
+    }
+
+    /// The engines of [`Self::from_config`], without a cache.
+    pub fn with_engines(config: &SondeConfig, fetcher: Arc<dyn Fetcher>) -> MetaSearchBuilder {
+        use EngineRole::{Fallback, Reference, Specialist, Web};
+        let f = || Arc::clone(&fetcher);
+        let mut b = Self::builder()
+            .engine(
+                Arc::new(BingHtmlEngine::new(f())),
+                EngineProfile {
+                    supports_news_year: false,
+                    ..EngineProfile::new(Web)
+                },
+            )
+            .engine(
+                Arc::new(DuckDuckGoHtmlEngine::new(f())),
+                EngineProfile {
+                    supports_news: false,
+                    ..EngineProfile::new(Web)
+                },
+            )
+            .engine(
+                Arc::new(WikipediaEngine::new(f())),
+                EngineProfile {
+                    supports_time_range: false,
+                    ..EngineProfile::site(Reference, "wikipedia.org")
+                },
+            )
+            .engine(
+                Arc::new(GitHubSearchEngine::new(f())),
+                EngineProfile::site(Specialist, "github.com"),
+            )
+            .engine(
+                Arc::new(ArxivEngine::new(f())),
+                EngineProfile::site(Specialist, "arxiv.org"),
+            );
+        if let Some(url) = &config.searxng_url {
+            b = b.engine(
+                Arc::new(SearxngEngine::new(f(), url)),
+                EngineProfile::new(Web),
+            );
+        }
+        if let Some(key) = config.brave_api_key.as_ref().filter(|k| !k.is_empty()) {
+            b = b.engine(
+                Arc::new(BraveApiEngine::new(f(), key.clone())),
+                EngineProfile::new(Fallback),
+            );
+        }
+        if let Some(key) = config.serper_api_key.as_ref().filter(|k| !k.is_empty()) {
+            b = b.engine(
+                Arc::new(SerperApiEngine::new(f(), key.clone())),
+                EngineProfile::new(Fallback),
+            );
+        }
+        b
+    }
+
+    /// Circuit-breaker state of every engine, for status pages.
+    pub fn health(&self) -> Vec<EngineHealth> {
+        let now = Instant::now();
+        self.members
+            .iter()
+            .map(|m| m.breaker.snapshot(m.engine.name(), now))
+            .collect()
+    }
+
+    fn plan(&self, req: &SearchRequest, filter: &DomainFilter) -> SondeResult<Plan> {
+        let mut plan = Plan::default();
+        if !req.engines.is_empty() {
+            for name in &req.engines {
+                let at = self
+                    .members
+                    .iter()
+                    .position(|m| m.engine.name().eq_ignore_ascii_case(name.trim()))
+                    .ok_or_else(|| self.unknown_engine(name))?;
+                if !plan.first.contains(&at) {
+                    plan.first.push(at);
+                }
+            }
+            return Ok(plan);
+        }
+        let advanced = req.search_depth == SearchDepth::Advanced;
+        for (i, member) in self.members.iter().enumerate() {
+            let profile = &member.profile;
+            if !profile.honours_time_range(req)
+                || profile.site.is_some_and(|s| !filter.may_match(s))
+            {
+                continue;
+            }
+            if req.topic == SearchTopic::News && !profile.supports_news {
+                // Ordinary web results are better than none.
+                if profile.role == EngineRole::Web {
+                    plan.fallback.push(i);
+                }
+                continue;
+            }
+            let first = match profile.role {
+                EngineRole::Web | EngineRole::Reference => true,
+                EngineRole::Fallback if advanced => true,
+                EngineRole::Fallback => {
+                    plan.fallback.push(i);
+                    false
+                }
+                EngineRole::Specialist => advanced || !filter.include().is_empty(),
+            };
+            if first {
+                plan.first.push(i);
+            }
+        }
+        // With every web engine paused, waiting for a second wave is wasted time.
+        let now = Instant::now();
+        let web_available = plan.first.iter().any(|&i| {
+            let m = &self.members[i];
+            m.profile.role == EngineRole::Web && !m.breaker.is_open(now)
+        });
+        if !web_available {
+            plan.first.append(&mut plan.fallback);
+        }
+        if plan.first.is_empty() {
+            return Err(SondeError::new(
+                ErrorCode::NotConfigured,
+                "no configured search engine supports this combination of filters",
+            )
+            .with_fix("Drop time_range, topic or the domain filters."));
+        }
+        Ok(plan)
+    }
+
+    fn unknown_engine(&self, name: &str) -> SondeError {
+        let setting = match name.trim().to_ascii_lowercase().as_str() {
+            "brave" => Some("SONDE_BRAVE_API_KEY"),
+            "serper" => Some("SONDE_SERPER_API_KEY"),
+            "searxng" => Some("SONDE_SEARXNG_URL"),
+            _ => None,
+        };
+        if let Some(setting) = setting {
+            return SondeError::new(
+                ErrorCode::NotConfigured,
+                "a requested search engine is not configured",
+            )
+            .with_fix(format!("Set {setting}, or leave `engines` empty."));
+        }
+        let names: Vec<_> = self.members.iter().map(|m| m.engine.name()).collect();
+        SondeError::invalid("unknown search engine in `engines`").with_fix(format!(
+            "Use any of: {}. Leave it empty for all.",
+            names.join(", ")
+        ))
+    }
+
+    /// Query one engine in a task of its own: an answer that arrives after the search has
+    /// moved on still reaches the engine's breaker.
+    fn ask(
+        &self,
+        at: usize,
+        question: &Arc<Question>,
+    ) -> impl Future<Output = (usize, SondeResult<Vec<SearchHit>>)> + use<> {
+        let member = Arc::clone(&self.members[at]);
+        let question = Arc::clone(question);
+        let task = tokio::spawn(async move { member.answer(&question).await });
+        async move {
+            let crashed = |_| Err(SondeError::internal("the search engine adapter crashed"));
+            (at, task.await.unwrap_or_else(crashed))
+        }
+    }
+
+    /// Query the planned engines until all have answered, the time is up, or enough has
+    /// arrived and the rest had a moment to catch up.
+    async fn collect(&self, plan: Plan, question: &Arc<Question>) -> Collected {
+        let (req, limit) = (&question.req, question.limit);
+        let started = time::Instant::now();
+        let mut stop_at = started + limit;
+        // Late enough for a slow engine, early enough for the fallback to answer in time.
+        let impatient_at = started + limit / 2;
+        let Plan {
+            first: mut waiting,
+            mut fallback,
+        } = plan;
+        let mut answers: FuturesUnordered<_> =
+            waiting.iter().map(|&i| self.ask(i, question)).collect();
+        let mut got = Collected::default();
+        let mut enough = false;
+        loop {
+            let impatient = time::Instant::now() >= impatient_at;
+            if !enough && self.needs_fallback(&got, &waiting, req, impatient) {
+                for i in fallback.drain(..) {
+                    waiting.push(i);
+                    answers.push(self.ask(i, question));
+                }
+            }
+            if waiting.is_empty() {
+                break;
+            }
+            let wake_at = if impatient || fallback.is_empty() {
+                stop_at
+            } else {
+                stop_at.min(impatient_at)
+            };
+            let Ok(Some((at, answer))) = timeout_at(wake_at, answers.next()).await else {
+                if time::Instant::now() >= stop_at {
+                    break;
+                }
+                continue;
+            };
+            waiting.retain(|i| *i != at);
+            match answer {
+                Ok(mut hits) => {
+                    if req.engines.is_empty() && self.members[at].profile.site.is_some() {
+                        hits.retain(|h| question.relevance.supports(h));
+                    }
+                    got.lists.push((at, hits));
+                }
+                Err(error) => got.failed.push((at, error)),
+            }
+            if !enough && self.is_enough(&got, req) {
+                enough = true;
+                stop_at = stop_at.min(time::Instant::now() + limit / 4);
+            }
+        }
+        let waited = millis(started.elapsed());
+        got.failed.extend(waiting.into_iter().map(|i| {
+            let name = self.members[i].engine.name();
+            (i, SondeError::timeout(name, waited))
+        }));
+        // Answers arrive in any order; the response should not depend on it.
+        got.lists.sort_unstable_by_key(|(i, _)| *i);
+        got.failed.sort_unstable_by_key(|(i, _)| *i);
+        got
+    }
+
+    /// The web engines have nothing, or some are missing and the others came up short.
+    /// `impatient`: do not wait any longer to find out.
+    fn needs_fallback(
+        &self,
+        got: &Collected,
+        waiting: &[usize],
+        req: &SearchRequest,
+        impatient: bool,
+    ) -> bool {
+        let web = |i: usize| self.members[i].is(EngineRole::Web);
+        let web_waiting = waiting.iter().any(|&i| web(i));
+        if !got
+            .lists
+            .iter()
+            .any(|(i, hits)| web(*i) && !hits.is_empty())
+        {
+            return impatient || !web_waiting;
+        }
+        let web_missing = web_waiting || got.failed.iter().any(|(i, _)| web(*i));
+        // `req` holds the size of the cache entry. Deciding by the size the caller asked
+        // for would leave a short answer behind for callers who want more.
+        web_missing && (impatient || waiting.is_empty()) && got.distinct_pages() < req.max_results
+    }
+
+    /// A full page of results that more than one engine had a say in. Engines the caller
+    /// named are always waited for.
+    fn is_enough(&self, got: &Collected, req: &SearchRequest) -> bool {
+        req.engines.is_empty()
+            && got.lists.len() >= 2
+            && got
+                .lists
+                .iter()
+                .any(|(i, hits)| self.members[*i].profile.role.is_general() && !hits.is_empty())
+            && got.lists.iter().map(|(_, hits)| hits.len()).sum::<usize>() >= req.max_results
+    }
+
+    fn fuse(
+        &self,
+        lists: Vec<(usize, Vec<SearchHit>)>,
+        query: &str,
+        filter: &DomainFilter,
+    ) -> Vec<SearchHit> {
+        let lists = lists
+            .into_iter()
+            .map(|(i, hits)| RankedList {
+                engine: self.members[i].engine.name().to_owned(),
+                weight: self.members[i].profile.weight,
+                hits,
+            })
+            .collect();
+        fuse_allowed(lists, query, filter)
+    }
+
+    /// Pages from earlier searches, for when every engine is down.
+    async fn search_local_index(
+        &self,
+        req: &SearchRequest,
+        filter: &DomainFilter,
+    ) -> Option<Vec<SearchHit>> {
+        let cache = self.cache.as_ref()?;
+        if !req.engines.is_empty() || req.time_range.is_some() || req.topic == SearchTopic::News {
+            return None;
+        }
+        let hits = cache.search_pages(&req.query, 200).await.ok()?;
+        let list = RankedList {
+            engine: LOCAL_INDEX.to_owned(),
+            weight: 1.0,
+            hits,
+        };
+        let hits = fuse_allowed(vec![list], &req.query, filter);
+        (!hits.is_empty()).then_some(hits)
+    }
+
+    fn cache_key(&self, req: &SearchRequest, filter: &DomainFilter) -> SondeResult<String> {
+        // Results depend on what is configured, and the file outlives a restart.
+        let configured: Vec<_> = self.members.iter().map(|m| m.engine.name()).collect();
+        let mut engines: Vec<_> = req
+            .engines
+            .iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .collect();
+        engines.sort_unstable();
+        engines.dedup();
+        SearchCache::key(&(
+            env!("CARGO_PKG_VERSION"),
+            configured,
+            engines,
+            (&req.query, req.max_results),
+            (req.search_depth, req.topic, req.time_range),
+            (filter.include(), filter.exclude()),
+        ))
+    }
+}
+
+fn normalized(req: &SearchRequest) -> SondeResult<SearchRequest> {
+    let query = req.query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() {
+        return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(SondeError::invalid(format!(
+            "query is longer than {MAX_QUERY_CHARS} characters"
+        ))
+        .with_fix("Shorten it to the key terms."));
+    }
+    if req.max_results == 0 {
+        return Err(
+            SondeError::invalid("max_results is 0").with_fix(format!("Use 1 to {MAX_RESULTS}."))
+        );
+    }
+    Ok(SearchRequest {
+        query,
+        // Whole tens: engines answer in pages of ten, and requests that differ only a
+        // little share a cache entry.
+        max_results: req.max_results.min(MAX_RESULTS).div_ceil(10) * 10,
+        ..req.clone()
+    })
+}
+
+fn all_failed(failed: &[EngineFailure]) -> SondeError {
+    if let [only] = failed {
+        return only.error.clone();
+    }
+    let codes: Vec<_> = failed
+        .iter()
+        .map(|f| format!("{} ({})", f.engine, f.error.code))
+        .collect();
+    let code = match failed.first().map(|f| f.error.code) {
+        Some(code) if failed.iter().all(|f| f.error.code == code) => code,
+        _ => ErrorCode::UpstreamFailed,
+    };
+    let mut error = SondeError::new(
+        code,
+        format!("every search engine failed: {}", codes.join(", ")),
+    )
+    .with_fix(NO_WEB_ENGINE);
+    error.retry_after_ms = failed.iter().filter_map(|f| f.error.retry_after_ms).min();
+    error
+}
+
+#[async_trait]
+impl SearchEngine for MetaSearchEngine {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    async fn search(&self, original: &SearchRequest) -> SondeResult<SearchResponse> {
+        let started = Instant::now();
+        let req = normalized(original)?;
+        let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
+        let finish = |mut response: SearchResponse| {
+            response.query.clone_from(&original.query);
+            response.results.truncate(original.max_results);
+            response.response_time_ms = millis(started.elapsed());
+            Ok(response)
+        };
+
+        let key = self.cache_key(&req, &filter)?;
+        if let Some(cache) = &self.cache {
+            match cache.get(key.clone()).await {
+                Ok(Some(hit)) => return finish(hit),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "search cache read failed"),
+            }
+        }
+
+        let plan = self.plan(&req, &filter)?;
+        let question = Arc::new(Question {
+            relevance: Relevance::new(&req.query),
+            limit: match req.search_depth {
+                SearchDepth::Basic => self.basic_timeout,
+                SearchDepth::Advanced => self.advanced_timeout,
+            },
+            req,
+        });
+        let req = &question.req;
+        let Collected {
+            mut lists,
+            mut failed,
+        } = self.collect(plan, &question).await;
+
+        let general = |i: usize| self.members[i].profile.role.is_general();
+        let web_answered = lists.iter().any(|(i, _)| general(*i));
+        if !web_answered {
+            // On their own, single-site engines have to be to the point: a list of
+            // biographies is no answer to a search for a local business.
+            if req.engines.is_empty() && filter.include().is_empty() {
+                for (_, hits) in &mut lists {
+                    hits.retain(|h| question.relevance.is_about(h));
+                }
+            }
+            for (i, error) in &mut failed {
+                // These two come with a remedy of their own.
+                let specific =
+                    matches!(error.code, ErrorCode::InvalidRequest | ErrorCode::Forbidden);
+                if self.members[*i].is(EngineRole::Web) && !(specific && error.fix.is_some()) {
+                    error.fix = Some(NO_WEB_ENGINE.to_owned());
+                }
+            }
+        }
+        let name = |i: usize| self.members[i].engine.name().to_owned();
+        let engines_used: Vec<_> = lists.iter().map(|(i, _)| name(*i)).collect();
+        let engines_failed: Vec<_> = failed
+            .into_iter()
+            .map(|(i, error)| EngineFailure {
+                engine: name(i),
+                error,
+            })
+            .collect();
+        let results = self.fuse(lists, &req.query, &filter);
+
+        if results.is_empty() && !web_answered {
+            if let Some(results) = self.search_local_index(req, &filter).await {
+                return finish(SearchResponse {
+                    results,
+                    engines_used: vec![LOCAL_INDEX.to_owned()],
+                    engines_failed,
+                    ..SearchResponse::default()
+                });
+            }
+            if engines_used.is_empty() {
+                return Err(all_failed(&engines_failed));
+            }
+        }
+
+        let mut response = SearchResponse {
+            query: req.query.clone(),
+            results,
+            engines_used,
+            engines_failed,
+            response_time_ms: 0,
+        };
+        if let Some(cache) = &self.cache {
+            let fresh = req.topic == SearchTopic::News || req.time_range == Some(TimeRange::Day);
+            let ttl = if !response.engines_failed.is_empty() || response.results.is_empty() {
+                cache.ttl().min(PARTIAL_TTL)
+            } else if fresh {
+                cache.ttl().min(NEWS_TTL)
+            } else {
+                cache.ttl()
+            };
+            if let Err(error) = cache.put(key, &response, ttl).await {
+                tracing::warn!(%error, "search cache write failed");
+            }
+            let shown = response.results.iter().take(original.max_results);
+            let shown = shown.cloned().collect();
+            let pages = std::mem::replace(&mut response.results, shown);
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                if let Err(error) = cache.index(pages).await {
+                    tracing::warn!(%error, "search index write failed");
+                }
+            });
+        }
+        finish(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EngineStatus,
+        testing::{DENTISTS_ELSEWHERE, FIRMS_IN_MAINZ, MockFetcher, bing_page, blocked, reply},
+    };
+    use sonde_proto::{ChallengeKind, FetchResponse, Url};
+
+    const BING: &str = include_str!("../fixtures/bing.html");
+    const BING_NEWS: &str = include_str!("../fixtures/bing_news.html");
+    const DDG: &str = include_str!("../fixtures/duckduckgo.html");
+    const WIKI: &str = include_str!("../fixtures/wikipedia.json");
+    const GITHUB: &str = include_str!("../fixtures/github.json");
+    const ARXIV: &str = include_str!("../fixtures/arxiv.xml");
+    const SEARXNG: &str = include_str!("../fixtures/searxng.json");
+    const BRAVE: &str = include_str!("../fixtures/brave.json");
+    const SERPER: &str = include_str!("../fixtures/serper.json");
+
+    fn web() -> MockFetcher {
+        MockFetcher::new()
+            .on("www.bing.com/search", reply(200, BING))
+            .on("www.bing.com/news", reply(200, BING_NEWS))
+            .on("html.duckduckgo.com", reply(200, DDG))
+            .on("wikipedia.org", reply(200, WIKI))
+            .on("api.github.com", reply(200, GITHUB))
+            .on("export.arxiv.org", reply(200, ARXIV))
+            .on("localhost", reply(200, SEARXNG))
+            .on("api.search.brave.com", reply(200, BRAVE))
+            .on("google.serper.dev", reply(200, SERPER))
+    }
+    fn full_config() -> SondeConfig {
+        SondeConfig {
+            searxng_url: Some(Url::parse("http://localhost:8888").unwrap()),
+            brave_api_key: Some("b".into()),
+            serper_api_key: Some("s".into()),
+            ..SondeConfig::default()
+        }
+    }
+    fn with_brave() -> SondeConfig {
+        SondeConfig {
+            brave_api_key: Some("b".into()),
+            ..SondeConfig::default()
+        }
+    }
+    fn memory_cache() -> SearchCache {
+        SearchCache::open(CacheConfig::default()).unwrap()
+    }
+    fn engine(config: &SondeConfig, mock: &MockFetcher) -> MetaSearchEngine {
+        MetaSearchEngine::with_engines(config, mock.shared()).build()
+    }
+    fn query() -> SearchRequest {
+        SearchRequest::new("rust tokio tutorial")
+    }
+    fn failed(r: &SearchResponse) -> Vec<(&str, ErrorCode)> {
+        r.engines_failed
+            .iter()
+            .map(|f| (f.engine.as_str(), f.error.code))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fuses_the_free_engines_by_default() {
+        let mock = web();
+        let r = engine(&with_brave(), &mock).search(&query()).await.unwrap();
+        assert_eq!(r.engines_used, ["bing", "duckduckgo", "wikipedia"]);
+        assert_eq!(mock.requests().len(), 3, "paid and slow engines stay idle");
+        assert_eq!(r.results.len(), 4, "articles on other topics are left out");
+        let top = &r.results[0];
+        assert_eq!(top.engines_matched, ["bing", "duckduckgo"]);
+        assert!(top.url.starts_with("https://tokio.rs/tokio/tutorial"));
+        assert_eq!(top.citations.len(), 2);
+        assert!(r.results.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(r.results.iter().all(|h| h.raw_content.is_none()));
+    }
+
+    #[tokio::test]
+    async fn advanced_uses_everything() {
+        let mock = web();
+        let mut req = query();
+        req.search_depth = SearchDepth::Advanced;
+        req.max_results = 50;
+        let r = engine(&full_config(), &mock).search(&req).await.unwrap();
+        assert_eq!(r.engines_used.len(), 8);
+        let tokio = r
+            .results
+            .iter()
+            .find(|h| h.url == "https://tokio.rs/")
+            .unwrap();
+        assert_eq!(tokio.engines_matched, ["searxng", "brave", "serper"]);
+    }
+
+    #[tokio::test]
+    async fn a_captcha_fails_over_and_pauses_the_engine() {
+        let mock = web().on("bing.com", blocked(ChallengeKind::CloudflareTurnstile));
+        let meta = engine(&with_brave(), &mock);
+        let r = meta.search(&query()).await.unwrap();
+        assert_eq!(failed(&r), [("bing", ErrorCode::ChallengeBlocked)]);
+        assert_eq!(r.engines_used, ["duckduckgo", "wikipedia", "brave"]);
+        assert!(!r.results.is_empty());
+
+        let bing = &meta.health()[0];
+        assert_eq!(bing.status, EngineStatus::CoolingDown);
+        assert_eq!(bing.last_error, Some(ErrorCode::ChallengeBlocked));
+
+        let r = meta.search(&query()).await.unwrap();
+        assert_eq!(mock.count("bing.com"), 1, "not asked again while paused");
+        assert!(r.engines_failed[0].error.retry_after_ms.unwrap() > 50_000);
+    }
+
+    #[tokio::test]
+    async fn paid_engines_join_at_once_when_all_web_engines_are_paused() {
+        let mock = web()
+            .on("bing.com", blocked(ChallengeKind::CloudflareTurnstile))
+            .on("duckduckgo.com", reply(429, ""));
+        let meta = engine(&with_brave(), &mock);
+        let filter = DomainFilter::default();
+        assert_eq!(meta.plan(&query(), &filter).unwrap().fallback.len(), 1);
+        meta.search(&query()).await.unwrap();
+        assert!(meta.plan(&query(), &filter).unwrap().fallback.is_empty());
+        let r = meta.search(&query()).await.unwrap();
+        assert_eq!(r.engines_used, ["wikipedia", "brave"]);
+    }
+
+    #[tokio::test]
+    async fn an_engine_recovers_after_the_pause() {
+        let pause = Duration::from_millis(30);
+        let breaker = BreakerConfig {
+            block_backoff: pause,
+            ..BreakerConfig::default()
+        };
+        let mock = web().on("bing.com", blocked(ChallengeKind::HCaptcha));
+        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+            .breaker(breaker)
+            .build();
+        meta.search(&query()).await.unwrap();
+        let _ = mock.on("www.bing.com/search", reply(200, BING));
+        tokio::time::sleep(pause * 2).await;
+        let r = meta.search(&query()).await.unwrap();
+        assert!(r.engines_failed.is_empty());
+        assert_eq!(meta.health()[0].status, EngineStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_engine_is_cut_off() {
+        let mock = web().slow("bing.com", Duration::from_secs(60), reply(200, BING));
+        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+            .timeouts(Duration::from_millis(100), Duration::from_millis(100))
+            .build();
+        let started = Instant::now();
+        let r = meta.search(&query()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(failed(&r), [("bing", ErrorCode::Timeout)]);
+    }
+
+    /// `n` pages that fit [`query`].
+    fn many(site: &str, n: usize) -> String {
+        let pages: Vec<_> = (0..n)
+            .map(|i| format!("https://{site}{i}.example/"))
+            .collect();
+        let found: Vec<_> = pages
+            .iter()
+            .map(|url| ("Rust Tokio tutorial", url.as_str(), "Learn the runtime"))
+            .collect();
+        bing_page(&found)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_straggler_gets_a_moment_but_does_not_set_the_pace() {
+        let secs = Duration::from_secs;
+        for (delay, waited, used) in [
+            (secs(60), Duration::from_secs(1), &["bing", "wikipedia"][..]),
+            (
+                Duration::from_millis(900),
+                Duration::from_millis(900),
+                &["bing", "duckduckgo", "wikipedia"],
+            ),
+        ] {
+            let mock = web()
+                .on("www.bing.com/search", reply(200, &many("a", 10)))
+                .slow("duckduckgo.com", delay, reply(200, DDG));
+            let meta = engine(&with_brave(), &mock);
+            let started = time::Instant::now();
+            let r = meta.search(&query()).await.unwrap();
+            let took = started.elapsed();
+            assert!(
+                took >= waited && took < waited + Duration::from_millis(50),
+                "{took:?}"
+            );
+            assert_eq!(r.engines_used, used);
+            assert_eq!(r.engines_failed.len(), 3 - used.len());
+            assert_eq!(mock.count("brave"), 0, "enough without the paid engine");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_answer_alone_is_not_enough_and_named_engines_are_waited_for() {
+        let slow = Duration::from_secs(3);
+        let mock = web()
+            .on("www.bing.com/search", reply(200, &many("a", 10)))
+            .slow("duckduckgo.com", slow, reply(200, DDG))
+            .slow("wikipedia.org", slow, reply(200, WIKI));
+        let meta = engine(&SondeConfig::default(), &mock);
+        let r = meta.search(&query()).await.unwrap();
+        assert_eq!(r.engines_used.len(), 3);
+
+        let mock = mock.on("wikipedia.org", reply(200, WIKI));
+        let mut req = query();
+        req.engines = vec!["bing".into(), "wikipedia".into(), "duckduckgo".into()];
+        let r = engine(&SondeConfig::default(), &mock)
+            .search(&req)
+            .await
+            .unwrap();
+        assert_eq!(r.engines_used.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fallback_shares_the_deadline() {
+        let forever = Duration::from_secs(60);
+        let mock = web()
+            .slow("bing.com", forever, reply(200, BING))
+            .slow("duckduckgo.com", forever, reply(200, DDG))
+            .slow("brave.com", Duration::from_millis(500), reply(200, BRAVE));
+        let started = time::Instant::now();
+        let r = engine(&with_brave(), &mock).search(&query()).await.unwrap();
+        assert!(started.elapsed() <= Duration::from_millis(4050));
+        assert_eq!(r.engines_used, ["wikipedia", "brave"]);
+        assert_eq!(
+            failed(&r),
+            [
+                ("bing", ErrorCode::Timeout),
+                ("duckduckgo", ErrorCode::Timeout)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_was_not_waited_for_still_reports_its_health() {
+        let mock = web()
+            .on("www.bing.com/search", reply(200, &many("a", 10)))
+            .slow("duckduckgo.com", Duration::from_secs(2), reply(429, ""));
+        let meta = engine(&SondeConfig::default(), &mock);
+        meta.search(&query()).await.unwrap();
+        assert_eq!(meta.health()[1].status, EngineStatus::Healthy);
+        time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(meta.health()[1].last_error, Some(ErrorCode::RateLimited));
+    }
+
+    #[tokio::test]
+    async fn the_size_of_the_first_request_does_not_limit_later_ones() {
+        let mock = web().on("duckduckgo.com", reply(500, ""));
+        let meta = MetaSearchEngine::with_engines(&with_brave(), mock.shared())
+            .cache(memory_cache())
+            .build();
+        let mut req = query();
+        req.max_results = 1;
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.results.len(), 1);
+        assert_eq!(r.engines_used, ["bing", "wikipedia", "brave"]);
+        req.max_results = 10;
+        let cached = meta.search(&req).await.unwrap();
+        assert_eq!(mock.count("bing.com"), 1);
+        let fresh = engine(&with_brave(), &mock).search(&req).await.unwrap();
+        assert_eq!(cached.results, fresh.results);
+    }
+
+    #[tokio::test]
+    async fn unrelated_answers_count_as_a_failure() {
+        for (text, answer) in [
+            ("zahnarzt hamburg altona", DENTISTS_ELSEWHERE),
+            ("steuerberater münchen", FIRMS_IN_MAINZ),
+        ] {
+            let mock = web()
+                .on("www.bing.com/search", reply(200, &bing_page(answer)))
+                .on("duckduckgo.com", reply(429, ""));
+            let r = engine(&with_brave(), &mock)
+                .search(&SearchRequest::new(text))
+                .await
+                .unwrap();
+            assert_eq!(r.engines_used, ["wikipedia", "brave"], "{text}");
+            assert_eq!(r.engines_failed[0].engine, "bing");
+            let error = &r.engines_failed[0].error;
+            assert!(error.message.contains("unrelated to the query"));
+            assert!(r.results.iter().all(|h| h.engines_matched == ["brave"]));
+        }
+    }
+
+    /// Two articles in the shape of MediaWiki's answer.
+    fn articles(found: [(&str, &str); 2]) -> FetchResponse {
+        let pages: Vec<_> = found
+            .iter()
+            .zip(1..)
+            .map(|((title, extract), index)| {
+                serde_json::json!({
+                    "title": title, "index": index, "extract": extract,
+                    "fullurl": format!("https://de.wikipedia.org/wiki/{index}"),
+                })
+            })
+            .collect();
+        reply(
+            200,
+            &serde_json::json!({ "query": { "pages": pages } }).to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn without_web_engines_an_empty_answer_beats_nonsense() {
+        let biographies = articles([
+            (
+                "Max Huber",
+                "Max Huber ist ein Politiker und Steuerberater aus München.",
+            ),
+            ("Deckname", "Liste von Decknamen des Zweiten Weltkriegs."),
+        ]);
+        let mock = web()
+            .on(
+                "www.bing.com/search",
+                reply(200, &bing_page(FIRMS_IN_MAINZ)),
+            )
+            .on("duckduckgo.com", reply(429, ""))
+            .on("wikipedia.org", biographies);
+        let mut req = SearchRequest::new("steuerberater münchen");
+        let meta = engine(&SondeConfig::default(), &mock);
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.results, []);
+        assert_eq!(
+            failed(&r),
+            [
+                ("bing", ErrorCode::UpstreamFailed),
+                ("duckduckgo", ErrorCode::RateLimited)
+            ]
+        );
+        for f in &r.engines_failed {
+            let fix = f.error.fix.as_deref().unwrap();
+            for setting in [
+                "BRAVE_API_KEY",
+                "SERPER_API_KEY",
+                "SEARXNG_URL",
+                "DEFAULT_PROXY",
+            ] {
+                assert!(fix.contains(&format!("SONDE_{setting}")), "{fix}");
+            }
+        }
+
+        // Asking for Wikipedia gets whatever Wikipedia says.
+        req.engines = vec!["wikipedia".into()];
+        assert_eq!(meta.search(&req).await.unwrap().results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_article_on_the_topic_survives_without_web_engines() {
+        let mock = web()
+            .on("bing.com", blocked(ChallengeKind::HCaptcha))
+            .on("duckduckgo.com", reply(429, ""))
+            .on(
+                "wikipedia.org",
+                articles([
+                    ("Hamburg-Altona", "Altona ist ein Bezirk von Hamburg."),
+                    ("Operation Gomorrha", "Luftangriffe auf Hamburg."),
+                ]),
+            );
+        let r = engine(&SondeConfig::default(), &mock)
+            .search(&SearchRequest::new("hamburg altona"))
+            .await
+            .unwrap();
+        assert_eq!(r.results.len(), 1);
+        assert_eq!(r.results[0].title, "Hamburg-Altona");
+    }
+
+    #[tokio::test]
+    async fn single_site_engines_do_not_outrank_the_web() {
+        let mock = web()
+            .on("www.bing.com/search", reply(200, &many("a", 10)))
+            .on(
+                "wikipedia.org",
+                articles([
+                    ("Tokio (Rust)", "A runtime for Rust, with a tutorial."),
+                    ("Rust", "Tutorial for Tokio."),
+                ]),
+            );
+        let mut req = query();
+        req.max_results = 20;
+        let r = engine(&SondeConfig::default(), &mock)
+            .search(&req)
+            .await
+            .unwrap();
+        let first = r
+            .results
+            .iter()
+            .position(|h| h.engine == "wikipedia")
+            .unwrap();
+        assert!(first >= 10, "{first}");
+    }
+
+    #[tokio::test]
+    async fn engines_run_in_parallel() {
+        let delay = Duration::from_millis(50);
+        let mock = MockFetcher::new()
+            .slow("bing.com", delay, reply(200, BING))
+            .slow("duckduckgo.com", delay, reply(200, DDG))
+            .slow("wikipedia.org", delay, reply(200, WIKI));
+        engine(&SondeConfig::default(), &mock)
+            .search(&query())
+            .await
+            .unwrap();
+        assert_eq!(mock.peak_in_flight(), 3);
+    }
+
+    #[tokio::test]
+    async fn domain_filters_are_strict() {
+        let mock = web();
+        let meta = engine(&full_config(), &mock);
+        let mut req = query();
+        req.max_results = 50;
+        req.search_depth = SearchDepth::Advanced;
+        req.include_domains = vec!["tokio.rs".into(), "github.com".into()];
+        req.exclude_domains = vec!["gist.github.com".into()];
+        let r = meta.search(&req).await.unwrap();
+        assert!(r.results.len() >= 3);
+        let filter = DomainFilter::new(&req.include_domains, &[]).unwrap();
+        for h in &r.results {
+            assert!(filter.allows(&Url::parse(&h.url).unwrap()), "{}", h.url);
+        }
+        assert_eq!(mock.count("wikipedia.org"), 0, "cannot contribute");
+
+        let mut req = query();
+        req.max_results = 50;
+        req.exclude_domains = vec!["tokio.rs".into(), "wikipedia.org".into()];
+        let r = meta.search(&req).await.unwrap();
+        assert!(!r.results.is_empty());
+        assert!(
+            r.results
+                .iter()
+                .all(|h| !h.url.contains("tokio.rs/") && !h.url.contains("wikipedia.org"))
+        );
+    }
+
+    #[tokio::test]
+    async fn include_domains_wakes_the_matching_specialist() {
+        let mock = web();
+        let mut req = query();
+        req.include_domains = vec!["github.com".into()];
+        let r = engine(&SondeConfig::default(), &mock)
+            .search(&req)
+            .await
+            .unwrap();
+        assert!(r.engines_used.contains(&"github".to_owned()));
+        assert_eq!(mock.count("arxiv"), 0);
+    }
+
+    #[tokio::test]
+    async fn news_and_time_range_skip_engines_that_cannot_filter() {
+        let mock = web();
+        let meta = engine(&SondeConfig::default(), &mock);
+        let mut req = query();
+        req.topic = SearchTopic::News;
+        assert_eq!(meta.search(&req).await.unwrap().engines_used, ["bing"]);
+        assert_eq!(mock.count("bing.com/news"), 1);
+
+        let mut req = query();
+        req.time_range = Some(TimeRange::Week);
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.engines_used, ["bing", "duckduckgo"]);
+
+        // Bing has no filter for a year of news; web results of the past year do.
+        let news = mock.count("bing.com/news");
+        req.topic = SearchTopic::News;
+        req.time_range = Some(TimeRange::Year);
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.engines_used, ["duckduckgo"]);
+        assert_eq!(mock.count("bing.com/news"), news);
+
+        // Named engines that cannot filter say so.
+        req.engines = vec!["bing".into(), "wikipedia".into(), "duckduckgo".into()];
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.engines_used, ["duckduckgo"]);
+        assert_eq!(
+            failed(&r),
+            [
+                ("bing", ErrorCode::InvalidRequest),
+                ("wikipedia", ErrorCode::InvalidRequest)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_engines() {
+        let mock = web();
+        let meta = engine(&SondeConfig::default(), &mock);
+        let mut req = query();
+        req.engines = vec!["GitHub".into(), "arxiv".into(), "github".into()];
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.engines_used, ["github", "arxiv"]);
+        assert_eq!(mock.requests().len(), 2);
+
+        req.engines = vec!["brave".into()];
+        let e = meta.search(&req).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotConfigured);
+        req.engines = vec!["altavista".into()];
+        let e = meta.search(&req).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        assert!(e.fix.unwrap().contains("duckduckgo"));
+    }
+
+    #[tokio::test]
+    async fn repeated_searches_come_from_the_cache_in_under_a_millisecond() {
+        let mock = web();
+        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+            .cache(memory_cache())
+            .build();
+        let fresh = meta.search(&query()).await.unwrap();
+        let sent = mock.requests().len();
+        let mut fastest = Duration::MAX;
+        for _ in 0..100 {
+            let started = Instant::now();
+            let cached = meta.search(&query()).await.unwrap();
+            fastest = fastest.min(started.elapsed());
+            assert_eq!(cached.results, fresh.results);
+        }
+        assert_eq!(mock.requests().len(), sent, "no traffic");
+        assert!(fastest < Duration::from_millis(1), "{fastest:?}");
+
+        // Same entry for a smaller page or untidy spacing, another one for new filters.
+        let mut req = SearchRequest::new("  rust   tokio tutorial ");
+        req.max_results = 2;
+        assert_eq!(meta.search(&req).await.unwrap().results, fresh.results[..2]);
+        assert_eq!(mock.requests().len(), sent);
+        req.exclude_domains = vec!["tokio.rs".into()];
+        meta.search(&req).await.unwrap();
+        assert!(mock.requests().len() > sent);
+    }
+
+    #[tokio::test]
+    async fn the_local_index_answers_when_nothing_else_does() {
+        let cache = memory_cache();
+        let config = SondeConfig::default();
+        let mock = web();
+        MetaSearchEngine::with_engines(&config, mock.shared())
+            .cache(cache.clone())
+            .build()
+            .search(&query())
+            .await
+            .unwrap();
+        // Written in the background, after the answer.
+        while cache.search_pages("tokio", 1).await.unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        let down = MockFetcher::new().fails("", SondeError::timeout("fetch", 1));
+        let meta = MetaSearchEngine::with_engines(&config, down.shared())
+            .cache(cache)
+            .build();
+        let r = meta
+            .search(&SearchRequest::new("tokio runtime"))
+            .await
+            .unwrap();
+        assert_eq!(r.engines_used, ["cache"]);
+        assert_eq!(r.engines_failed.len(), 3);
+        assert!(r.results.iter().any(|h| h.url.contains("tokio")));
+
+        let e = meta
+            .search(&SearchRequest::new("zebra crossing"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Timeout);
+        assert!(e.message.contains("bing (timeout)"));
+        assert!(e.fix.unwrap().contains("SONDE_BRAVE_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn config_decides_engines_and_a_bad_cache_path_is_survivable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = web();
+        let names =
+            |m: &MetaSearchEngine| m.health().into_iter().map(|h| h.engine).collect::<Vec<_>>();
+        let mut config = SondeConfig {
+            data_dir: dir.path().to_owned(),
+            serper_api_key: Some("".into()),
+            ..with_brave()
+        };
+        let meta = MetaSearchEngine::from_config(&config, mock.shared());
+        assert_eq!(
+            names(&meta),
+            [
+                "bing",
+                "duckduckgo",
+                "wikipedia",
+                "github",
+                "arxiv",
+                "brave"
+            ]
+        );
+        meta.search(&query()).await.unwrap();
+        assert!(dir.path().join("search_cache.db").exists());
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        config.data_dir = file;
+        let meta = MetaSearchEngine::from_config(&config, mock.shared());
+        meta.search(&query()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_requests_never_reach_an_engine() {
+        let mock = web();
+        let meta = engine(&SondeConfig::default(), &mock);
+        let mut zero = query();
+        zero.max_results = 0;
+        let mut path = query();
+        path.include_domains = vec!["docs.rs/tokio".into()];
+        for req in [
+            SearchRequest::new("  "),
+            SearchRequest::new("x".repeat(1001)),
+            zero,
+            path,
+        ] {
+            let e = meta.search(&req).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest);
+            assert!(e.fix.is_some());
+        }
+        assert!(mock.requests().is_empty());
+    }
+}

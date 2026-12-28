@@ -1,0 +1,32 @@
+[package]
+name = "sonde-proto"
+description = "Frozen contracts shared by every Sonde crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Deterministic in-memory implementation of every trait, for tests.
+mock = []
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Turns the mock on for this crate's own tests.
+sonde-proto = { path = ".", features = ["mock"] }
+proptest.workspace = true

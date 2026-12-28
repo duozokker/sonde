@@ -1,0 +1,7 @@
+# Changes on top of SearXNG's defaults. Sonde reads its JSON API.
+use_default_settings: true
+server:
+  limiter: false # reachable only from the private compose network
+  image_proxy: false
+search:
+  formats: [html, json]

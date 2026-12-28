@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sonde live view</title>
+<style>
+  :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  form { display: flex; gap: 8px; }
+  input, button { font: inherit; padding: 7px 12px; }
+  canvas { max-width: 100%; height: auto; border: 1px solid #8886; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<span id="status" role="status">Connecting…</span>
+<form id="login" hidden>
+  <input id="token" type="password" placeholder="API token" autocomplete="off">
+  <button>Watch</button>
+</form>
+<canvas id="screen"></canvas>
+<script>
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const id = location.pathname.replace(/\/+$/, "").split("/").pop();
+  let token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  const canvas = $("screen"), ctx = canvas.getContext("2d");
+  const status = text => { $("status").textContent = text; };
+  let meta = null;
+
+  function connect() {
+    const url = new URL(`${id}/ws`, location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token }));
+    ws.onmessage = async ev => {
+      if (typeof ev.data !== "string") {
+        const frame = meta;
+        const image = await createImageBitmap(new Blob([ev.data], { type: "image/jpeg" }));
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+        ctx.drawImage(image, 0, 0, frame.width, frame.height);
+        image.close();
+        return;
+      }
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "frame") meta = msg;
+      else if (msg.type === "ready") status("Watching. The view pauses while a human has control.");
+      else if (msg.type === "ended") status(`Ended: ${msg.reason}`);
+    };
+    ws.onclose = ev => {
+      if (ev.code === 4401) { $("login").hidden = false; status("Enter the API token."); }
+    };
+  }
+
+  $("login").onsubmit = e => {
+    e.preventDefault();
+    token = $("token").value;
+    $("login").hidden = true;
+    connect();
+  };
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,509 @@
+mod common;
+
+use common::{Reply, Server, TestGuard};
+use sonde_fetch::WreqFetcher;
+use sonde_proto::{
+    BrowserProfile, ChallengeKind, EgressTrust, ErrorCode, FetchRequest, Fetcher, HeaderList,
+    HttpMethod, ProxyConfig, Url,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+fn fetcher(guard: Arc<TestGuard>) -> WreqFetcher {
+    WreqFetcher::new(guard, None).unwrap()
+}
+
+/// A guarded fetcher that sees `server` as the public site `site.test`.
+fn site(server: &Server) -> (WreqFetcher, Arc<TestGuard>) {
+    let guard = TestGuard::with(&[("site.test", server.addr)]);
+    (fetcher(guard.clone()), guard)
+}
+
+#[tokio::test]
+async fn fetches_with_a_browser_fingerprint_and_fills_the_response() {
+    let server = Server::start(|_| Reply::html("<h1>Hi</h1>").header("X-A", "1")).await;
+    let (fetcher, _) = site(&server);
+    let url = server.url_for("site.test", "/p?q=1#frag");
+    let got = fetcher.fetch(FetchRequest::new(url.clone())).await.unwrap();
+
+    assert_eq!((got.status, &got.final_url), (200, &url));
+    assert_eq!(got.body, "<h1>Hi</h1>");
+    assert_eq!(got.content_type(), Some("text/html"));
+    assert_eq!(got.headers.get("x-a"), Some("1"));
+    assert!(!got.truncated && got.redirects.is_empty() && !got.challenge.is_blocked());
+
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.target.as_str()),
+        ("GET", "/p?q=1")
+    );
+    assert!(seen.header("user-agent").unwrap().contains("Chrome/149"));
+    assert_eq!(
+        seen.header("accept-encoding"),
+        Some("gzip, deflate, br, zstd")
+    );
+    assert_eq!(seen.header("cookie"), None);
+}
+
+#[tokio::test]
+async fn every_profile_works_and_reuses_its_connection() {
+    let server = Server::start(|_| Reply::html("ok")).await;
+    let (fetcher, _) = site(&server);
+    for (profile, agent) in [
+        (BrowserProfile::Chrome149, "Chrome/149"),
+        (BrowserProfile::Firefox151, "Firefox/151"),
+        (BrowserProfile::Safari26, "Version/26"),
+        (BrowserProfile::Raw, "sonde/"),
+    ] {
+        for _ in 0..2 {
+            let mut req = FetchRequest::new(server.url_for("site.test", "/"));
+            req.profile = profile;
+            assert_eq!(fetcher.fetch(req).await.unwrap().status, 200);
+        }
+        let seen = server.seen();
+        let [.., first, second] = seen.as_slice() else {
+            panic!()
+        };
+        assert!(first.header("user-agent").unwrap().contains(agent));
+        assert_eq!(first.connection, second.connection, "{agent}");
+    }
+}
+
+#[tokio::test]
+async fn sends_method_body_and_overriding_headers() {
+    let server = Server::start(|_| Reply::new(201, "{}")).await;
+    let (fetcher, _) = site(&server);
+    let mut req = FetchRequest::new(server.url_for("site.test", "/api"));
+    req.method = HttpMethod::Post;
+    req.body = Some("{\"a\":1}".into());
+    req.headers = HeaderList::from_iter([
+        ("Content-Type", "application/json"),
+        ("User-Agent", "custom"),
+        ("Host", "other.test"),
+        ("Content-Length", "1"),
+    ]);
+    assert_eq!(fetcher.fetch(req).await.unwrap().status, 201);
+
+    let seen = &server.seen()[0];
+    assert_eq!(
+        (seen.method.as_str(), seen.body.as_str()),
+        ("POST", "{\"a\":1}")
+    );
+    assert_eq!(seen.header("user-agent"), Some("custom"));
+    assert_eq!(seen.header("content-type"), Some("application/json"));
+    assert!(seen.header("host").unwrap().starts_with("site.test"));
+}
+
+#[tokio::test]
+async fn decompresses_gzip_brotli_and_zstd() {
+    const GZIP: &str =
+        "1f8b08000000000000034bcecf2d284a2d2e4e4d512848acccc94f4c0100241ad8d512000000";
+    const BROTLI: &str = "8b0880636f6d70726573736564207061796c6f616403";
+    const ZSTD: &str = "28b52ffd2412910000636f6d70726573736564207061796c6f6164ea65b8a9";
+    let server = Server::start(|seen| {
+        let (hex, encoding) = match seen.target.as_str() {
+            "/gzip" => (GZIP, "gzip"),
+            "/br" => (BROTLI, "br"),
+            _ => (ZSTD, "zstd"),
+        };
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        Reply::new(200, bytes).header("Content-Encoding", encoding)
+    })
+    .await;
+    let (fetcher, _) = site(&server);
+    for path in ["/gzip", "/br", "/zstd"] {
+        let req = FetchRequest::new(server.url_for("site.test", path));
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!(got.body, "compressed payload", "{path}");
+        // The limit counts decompressed bytes.
+        let mut req = FetchRequest::new(server.url_for("site.test", path));
+        req.max_bytes = 10;
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!(
+            (got.body.as_ref(), got.truncated),
+            (&b"compressed"[..], true)
+        );
+    }
+    // A HEAD reply names an encoding but has no body to decode.
+    let mut req = FetchRequest::new(server.url_for("site.test", "/gzip"));
+    req.method = HttpMethod::Head;
+    assert!(fetcher.fetch(req).await.unwrap().body.is_empty());
+}
+
+#[tokio::test]
+async fn caps_the_body() {
+    let server = Server::start(|_| Reply::new(200, vec![b'x'; 300_000])).await;
+    let (fetcher, _) = site(&server);
+    for (max, len, truncated) in [
+        (1000, 1000, true),
+        (0, 0, true),
+        (299_999, 299_999, true),
+        (300_000, 300_000, false),
+        (usize::MAX, 300_000, false),
+    ] {
+        let mut req = FetchRequest::new(server.url_for("site.test", "/big"));
+        req.max_bytes = max;
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!((got.body.len(), got.truncated), (len, truncated), "{max}");
+    }
+}
+
+#[tokio::test]
+async fn times_out_as_a_whole() {
+    let slow = Duration::from_secs(30);
+    let server = Server::start(move |_| Reply::html("late").delayed(slow)).await;
+    let (fetcher, _) = site(&server);
+    let mut req = FetchRequest::new(server.url_for("site.test", "/"));
+    req.timeout_ms = 100;
+    let error = fetcher.fetch(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+}
+
+#[tokio::test]
+async fn refuses_private_targets_and_other_schemes() {
+    let server = Server::start(|_| Reply::html("secret")).await;
+    let fetcher = fetcher(TestGuard::with(&[]));
+    for url in [server.url("/"), Url::parse("file:///etc/passwd").unwrap()] {
+        let error = fetcher.fetch(FetchRequest::new(url)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::EgressBlocked);
+    }
+    assert!(server.seen().is_empty());
+}
+
+#[tokio::test]
+async fn refuses_a_redirect_to_a_private_address() {
+    let internal = Server::start(|_| Reply::html("secret")).await;
+    let target = internal.url("/admin").to_string();
+    let server = Server::start(move |seen| match seen.target.as_str() {
+        "/direct" => Reply::redirect(302, &target),
+        "/scheme" => Reply::redirect(302, "gopher://127.0.0.1/"),
+        _ => Reply::redirect(302, "/direct"),
+    })
+    .await;
+    let (fetcher, guard) = site(&server);
+    for path in ["/direct", "/two-hops", "/scheme"] {
+        let req = FetchRequest::new(server.url_for("site.test", path));
+        let error = fetcher.fetch(req).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::EgressBlocked, "{path}");
+    }
+    assert!(internal.seen().is_empty());
+    let calls = guard.calls.lock().unwrap();
+    assert_eq!(
+        *calls,
+        [
+            "site.test",
+            "127.0.0.1",
+            "site.test",
+            "site.test",
+            "127.0.0.1",
+            "site.test"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn operator_trust_covers_only_the_configured_origin() {
+    let other = Server::start(|_| Reply::html("other")).await;
+    let elsewhere = other.url("/").to_string();
+    let server = Server::start(move |seen| match seen.target.as_str() {
+        "/away" => Reply::redirect(302, &elsewhere),
+        "/moved" => Reply::redirect(302, "/search"),
+        _ => Reply::html("results"),
+    })
+    .await;
+    // The guard refuses everything, and a default proxy must not capture localhost.
+    let dead_proxy = ProxyConfig::parse("http://127.0.0.1:1").unwrap();
+    let fetcher = WreqFetcher::new(TestGuard::with(&[]), Some(dead_proxy)).unwrap();
+    for host in ["127.0.0.1", "localhost"] {
+        let mut req = FetchRequest::new(server.url_for(host, "/moved"));
+        req.trust = EgressTrust::Operator;
+        req.profile = BrowserProfile::Raw;
+        assert_eq!(fetcher.fetch(req).await.unwrap().body, "results");
+    }
+    let mut req = FetchRequest::new(server.url("/away"));
+    req.trust = EgressTrust::Operator;
+    let error = fetcher.fetch(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::EgressBlocked);
+    assert!(other.seen().is_empty());
+}
+
+#[tokio::test]
+async fn untrusted_requests_cannot_reuse_operator_connections() {
+    let server = Server::start(|_| Reply::html("ok")).await;
+    let fetcher = fetcher(TestGuard::with(&[]));
+    let mut req = FetchRequest::new(server.url("/"));
+    req.trust = EgressTrust::Operator;
+    fetcher.fetch(req).await.unwrap();
+    let error = fetcher
+        .fetch(FetchRequest::new(server.url("/")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::EgressBlocked);
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn follows_redirects_up_to_the_limit() {
+    let server = Server::start(|seen| {
+        let hop: u32 = seen.target[1..].parse().unwrap();
+        Reply::redirect(302, &format!("/{}", hop + 1))
+    })
+    .await;
+    let (fetcher, _) = site(&server);
+    for limit in [0, 3] {
+        let mut req = FetchRequest::new(server.url_for("site.test", "/0"));
+        req.max_redirects = limit;
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!(got.status, 302);
+        assert_eq!(got.redirects.len(), usize::from(limit));
+        assert_eq!(got.final_url.path(), format!("/{limit}"));
+    }
+    // Redirect bodies are drained, so one connection serves the whole chain.
+    assert!(server.seen().iter().all(|s| s.connection == 0));
+}
+
+#[tokio::test]
+async fn cross_origin_redirects_drop_credentials_and_post_becomes_get() {
+    let target = Server::start(|_| Reply::html("done")).await;
+    let next = target.url_for("other.test", "/in").to_string();
+    let server = Server::start(move |seen| match seen.target.as_str() {
+        "/same" => Reply::redirect(307, "/hop"),
+        _ => Reply::redirect(302, &next),
+    })
+    .await;
+    let guard = TestGuard::with(&[("site.test", server.addr), ("other.test", target.addr)]);
+    let mut url = server.url_for("site.test", "/same");
+    url.set_username("me").unwrap();
+    url.set_password(Some("hunter2")).unwrap();
+    let mut req = FetchRequest::new(url);
+    req.method = HttpMethod::Post;
+    req.body = Some("x=1".into());
+    req.headers = HeaderList::from_iter([
+        ("Cookie", "session=1"),
+        ("X-Api-Key", "k"),
+        ("X-Trace", "t"),
+        ("Content-Type", "text/plain"),
+    ]);
+    let got = fetcher(guard).fetch(req).await.unwrap();
+    assert!(!format!("{got:?}").contains("hunter2"));
+
+    let first = server.seen();
+    assert_eq!(first.len(), 2);
+    for seen in &first {
+        assert_eq!((seen.method.as_str(), seen.body.as_str()), ("POST", "x=1"));
+        assert_eq!(seen.header("cookie"), Some("session=1"));
+        assert_eq!(seen.header("authorization"), Some("Basic bWU6aHVudGVyMg=="));
+    }
+    let last = &target.seen()[0];
+    assert_eq!((last.method.as_str(), last.body.as_str()), ("GET", ""));
+    for gone in ["cookie", "authorization", "x-api-key", "content-type"] {
+        assert_eq!(last.header(gone), None, "{gone}");
+    }
+    assert_eq!(last.header("x-trace"), Some("t"));
+}
+
+#[tokio::test]
+async fn redirect_cookies_are_opt_in_and_never_shared() {
+    let server = Server::start(|seen| match seen.target.as_str() {
+        "/in" => Reply::redirect(302, "/out").header("Set-Cookie", "gate=1; Path=/"),
+        _ => Reply::html("ok"),
+    })
+    .await;
+    let (plain, guard) = site(&server);
+    let keeping = fetcher(guard).with_redirect_cookies(true);
+    let fetch = |f, path| Fetcher::fetch(f, FetchRequest::new(server.url_for("site.test", path)));
+    fetch(&plain, "/in").await.unwrap();
+    fetch(&keeping, "/in").await.unwrap();
+    fetch(&keeping, "/out").await.unwrap();
+    let cookies: Vec<_> = server
+        .seen()
+        .iter()
+        .filter(|s| s.target == "/out")
+        .map(|s| s.header("cookie").map(str::to_owned))
+        .collect();
+    assert_eq!(cookies, [None, Some("gate=1".to_owned()), None]);
+}
+
+#[tokio::test]
+async fn http_proxy_receives_credentials_and_errors_hide_them() {
+    let proxy = Server::start(|seen| match seen.header("proxy-authorization") {
+        Some("Basic dXNlcjpwQHNzOncvcmQ=") => Reply::html("via proxy"),
+        _ => Reply::new(407, ""),
+    })
+    .await;
+    let guard = TestGuard::with(&[("site.test", proxy.addr), ("proxy.test", proxy.addr)]);
+    let fetcher = fetcher(guard);
+    let port = proxy.addr.port();
+    let fetch = |proxy: String, url: &str| {
+        let mut req = FetchRequest::new(Url::parse(url).unwrap());
+        req.proxy = Some(ProxyConfig::parse(&proxy).unwrap());
+        fetcher.fetch(req)
+    };
+
+    let good = format!("http://user:p%40ss%3Aw%2Frd@proxy.test:{port}");
+    let got = fetch(good, "http://site.test/x").await.unwrap();
+    assert_eq!(got.body, "via proxy");
+    assert_eq!(proxy.seen()[0].target, "http://site.test/x");
+
+    // Plain HTTP gets a 407 response, HTTPS a refused CONNECT.
+    for url in ["http://site.test/", "https://site.test/"] {
+        let bad = format!("http://user:hunter2@proxy.test:{port}");
+        let error = fetch(bad, url).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProxyFailed, "{url}");
+        assert!(!format!("{error:?}{error}").contains("hunter2"));
+    }
+    let connect = proxy.seen().pop().unwrap();
+    assert_eq!(
+        (connect.method.as_str(), connect.target.as_str()),
+        ("CONNECT", "site.test:443")
+    );
+
+    // A proxy named by the request passes the guard as well.
+    let error = fetch(format!("http://127.0.0.1:{port}"), "http://site.test/")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::EgressBlocked);
+}
+
+#[tokio::test]
+async fn default_proxy_may_be_internal() {
+    let proxy = Server::start(|_| Reply::html("via default")).await;
+    let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
+    let guard = TestGuard::with(&[("site.test", "192.0.2.1:80".parse().unwrap())]);
+    let fetcher = WreqFetcher::new(guard, Some(config)).unwrap();
+    let req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
+    assert_eq!(fetcher.fetch(req).await.unwrap().body, "via default");
+}
+
+/// SOCKS5 server with user/password auth that forwards one connection to `upstream`
+/// and returns the destination address bytes it was asked for.
+async fn socks5(upstream: std::net::SocketAddr) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let count = [s.read_u8().await.unwrap(), s.read_u8().await.unwrap()][1];
+        let mut methods = vec![0; count.into()];
+        s.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&2));
+        s.write_all(&[5, 2]).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), 1);
+        for want in ["user", "p@ss"] {
+            let mut got = vec![0; s.read_u8().await.unwrap().into()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, want.as_bytes());
+        }
+        s.write_all(&[1, 0]).await.unwrap();
+        let mut head = [0; 4];
+        s.read_exact(&mut head).await.unwrap();
+        let len = match head[3] {
+            1 => 4,
+            _ => s.read_u8().await.unwrap().into(),
+        };
+        let mut destination = vec![0; len];
+        s.read_exact(&mut destination).await.unwrap();
+        s.read_u16().await.unwrap();
+        s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut target = tokio::net::TcpStream::connect(upstream).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut s, &mut target).await;
+        destination
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn socks5_proxies_authenticate_and_resolve_where_asked() {
+    let server = Server::start(|_| Reply::html("tunnelled")).await;
+    for (scheme, destination) in [("socks5", &[192, 0, 2, 7][..]), ("socks5h", b"site.test")] {
+        let (port, proxy) = socks5(server.addr).await;
+        let guard = TestGuard::with(&[
+            ("site.test", "192.0.2.7:80".parse().unwrap()),
+            ("proxy.test", ([127, 0, 0, 1], port).into()),
+        ]);
+        let fetcher = fetcher(guard);
+        let mut req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
+        let proxy_url = format!("{scheme}://user:p%40ss@proxy.test:{port}");
+        req.proxy = Some(ProxyConfig::parse(&proxy_url).unwrap());
+        assert_eq!(fetcher.fetch(req).await.unwrap().body, "tunnelled");
+        drop(fetcher); // closes the pooled tunnel
+        assert_eq!(proxy.await.unwrap(), destination, "{scheme}");
+    }
+}
+
+#[tokio::test]
+async fn unreachable_hosts_are_retryable_errors() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let fetcher = fetcher(TestGuard::with(&[("site.test", addr)]));
+    let url = format!("http://site.test:{}/", addr.port());
+    let error = fetcher
+        .fetch(FetchRequest::new(Url::parse(&url).unwrap()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConnectFailed);
+    assert!(error.message.contains("connection refused"), "{error}");
+}
+
+#[tokio::test]
+async fn challenges_are_attached_to_the_response() {
+    let server = Server::start(|seen| match seen.target.as_str() {
+        "/cf" => Reply::new(403, "").header("cf-mitigated", "challenge"),
+        "/limit" => Reply::new(429, "").header("Retry-After", "9"),
+        _ => Reply::html(r#"<div class="cf-turnstile" data-sitekey="0x4AAAAAAA"></div>"#),
+    })
+    .await;
+    let (fetcher, _) = site(&server);
+    for (path, kind, browser) in [
+        ("/cf", ChallengeKind::CloudflareInterstitial, true),
+        ("/limit", ChallengeKind::RateLimited, false),
+        ("/widget", ChallengeKind::CloudflareTurnstile, true),
+    ] {
+        let req = FetchRequest::new(server.url_for("site.test", path));
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!(
+            (got.challenge.kind, got.challenge.needs_browser()),
+            (kind, browser)
+        );
+        assert_eq!(
+            got.challenge,
+            fetcher.classify(got.status, &got.headers, &got.body)
+        );
+    }
+}
+
+/// Real TLS and HTTP/2. Run with `cargo test -p sonde-fetch -- --ignored`.
+#[tokio::test]
+#[ignore = "needs internet access"]
+async fn live_https() {
+    use std::net::ToSocketAddrs;
+    let addr = "www.cloudflare.com:443"
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let fetcher = fetcher(TestGuard::with(&[("www.cloudflare.com", addr)]));
+    for profile in [
+        BrowserProfile::Chrome149,
+        BrowserProfile::Firefox151,
+        BrowserProfile::Safari26,
+        BrowserProfile::Raw,
+    ] {
+        let mut req =
+            FetchRequest::new(Url::parse("https://www.cloudflare.com/cdn-cgi/trace").unwrap());
+        req.profile = profile;
+        let got = fetcher.fetch(req).await.unwrap();
+        assert_eq!((got.status, got.challenge.kind), (200, ChallengeKind::None));
+        // The endpoint reports what was negotiated.
+        let trace = String::from_utf8_lossy(&got.body);
+        for want in ["http=http/2", "tls=TLSv1.3"] {
+            assert!(trace.contains(want), "{profile:?} did not negotiate {want}");
+        }
+    }
+}

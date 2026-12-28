@@ -1,0 +1,26 @@
+[package]
+name = "sonde-extract"
+description = "HTML to Markdown, metadata, links and sitemaps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Its `dom_query` re-export is the DOM used here, so pages are not parsed an extra time.
+dom_smoothie.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
+htmd.workspace = true
+quick-xml.workspace = true
+serde_json.workspace = true
+sonde-proto.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

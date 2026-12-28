@@ -1,0 +1,14 @@
+# BuildKit reads this file for docker/Dockerfile. Only what cargo needs goes in,
+# so a local .env can never reach a layer.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo
+!crates
+!skills
+!docker/healthcheck.sh
+!docker/browser-entrypoint.sh
+**/target
+**/.env
+**/.env.*

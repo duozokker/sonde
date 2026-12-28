@@ -1,0 +1,9 @@
+{"total_count": 2, "incomplete_results": false, "items": [
+  {"id": 57734967, "full_name": "tokio-rs/tokio", "private": false, "html_url": "https://github.com/tokio-rs/tokio",
+   "description": "A runtime for writing reliable asynchronous applications with Rust.", "fork": false,
+   "pushed_at": "2026-12-20T10:00:00Z", "stargazers_count": 31000, "language": "Rust", "archived": false,
+   "topics": ["asynchronous", "networking", "rust"], "score": 1.0},
+  {"id": 2, "full_name": "someone/tokio-notes", "private": false, "html_url": "https://github.com/someone/tokio-notes",
+   "description": null, "fork": false, "pushed_at": "2020-01-01T00:00:00Z", "stargazers_count": 3,
+   "language": null, "archived": true, "topics": [], "score": 1.0}
+]}

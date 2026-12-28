@@ -1,0 +1,521 @@
+//! `wreq`-backed [`Fetcher`].
+
+use crate::{
+    challenge,
+    dns::{Pin, PinnedResolver},
+    error::{proxy_auth_error, transport_error},
+    headers::{request_headers, response_headers, strip_body_headers, strip_credentials},
+};
+use futures_util::StreamExt;
+use sonde_proto::{
+    BrowserProfile, Bytes, ChallengeVerdict, EgressGuard, EgressTrust, ErrorCode, FetchRequest,
+    FetchResponse, Fetcher, HeaderList, HttpMethod, ProxyConfig, SondeConfig, SondeError,
+    SondeResult, Url, async_trait,
+};
+use std::{
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use wreq::{
+    Client, Method, Proxy, Response,
+    cookie::Jar,
+    header::{HeaderMap, HeaderValue, LOCATION},
+    tls::TlsVersion,
+};
+use wreq_util::Profile;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IDLE_PER_HOST: usize = 32;
+/// Redirect bodies up to this size are read so the connection can be reused.
+const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
+const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
+
+/// One pooled client per [`BrowserProfile`], built when first needed: a command usually
+/// needs one of eight.
+struct Clients {
+    resolver: Option<PinnedResolver>,
+    chrome: OnceLock<Client>,
+    firefox: OnceLock<Client>,
+    safari: OnceLock<Client>,
+    raw: OnceLock<Client>,
+}
+
+impl Clients {
+    fn new(resolver: Option<PinnedResolver>) -> Self {
+        Self {
+            resolver,
+            chrome: OnceLock::new(),
+            firefox: OnceLock::new(),
+            safari: OnceLock::new(),
+            raw: OnceLock::new(),
+        }
+    }
+
+    fn get(&self, profile: BrowserProfile) -> SondeResult<&Client> {
+        let slot = match profile {
+            BrowserProfile::Chrome149 => &self.chrome,
+            BrowserProfile::Firefox151 => &self.firefox,
+            BrowserProfile::Safari26 => &self.safari,
+            BrowserProfile::Raw => &self.raw,
+        };
+        if let Some(client) = slot.get() {
+            return Ok(client);
+        }
+        let built = client(profile, self.resolver.as_ref())
+            .map_err(|_| SondeError::internal("could not initialise the HTTP client"))?;
+        // Of two racing first requests, one client wins and serves both.
+        Ok(slot.get_or_init(|| built))
+    }
+}
+
+fn client(profile: BrowserProfile, resolver: Option<&PinnedResolver>) -> wreq::Result<Client> {
+    let mut builder = Client::builder()
+        // Ignore HTTP_PROXY and friends: proxies come from SondeConfig only.
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(MAX_IDLE_PER_HOST);
+    if let Some(resolver) = resolver {
+        builder = builder.dns_resolver(resolver.clone());
+    }
+    let emulated = match profile {
+        BrowserProfile::Chrome149 => Some(Profile::Chrome149),
+        BrowserProfile::Firefox151 => Some(Profile::Firefox151),
+        BrowserProfile::Safari26 => Some(Profile::Safari26),
+        BrowserProfile::Raw => None,
+    };
+    match emulated {
+        Some(profile) => builder.emulation(profile),
+        None => {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", HeaderValue::from_static("*/*"));
+            builder
+                .default_headers(headers)
+                .user_agent(concat!("sonde/", env!("CARGO_PKG_VERSION")))
+                .tls_min_version(TlsVersion::TLS_1_2)
+        }
+    }
+    .build()
+}
+
+/// Client for operator-configured APIs, without the SSRF guard.
+pub(crate) fn operator_client() -> SondeResult<Client> {
+    client(BrowserProfile::Raw, None)
+        .map_err(|_| SondeError::internal("could not initialise the HTTP client"))
+}
+
+/// Pooled, browser-fingerprinted HTTP client behind the SSRF guard.
+///
+/// Guarded and operator-trusted traffic use separate connection pools, so an
+/// untrusted URL can never ride on a connection opened to an internal service.
+///
+/// Captchas are recognised but not solved here: a token has to be submitted by the page
+/// that asked for it, which needs a browser. The verdict carries the `site_key` and
+/// `action` a `CaptchaSolver` wants.
+pub struct WreqFetcher {
+    guard: Arc<dyn EgressGuard>,
+    default_proxy: Option<ProxyConfig>,
+    redirect_cookies: bool,
+    resolver: PinnedResolver,
+    guarded: Clients,
+    operator: Clients,
+}
+
+impl WreqFetcher {
+    /// `default_proxy` serves requests without their own.
+    pub fn new(
+        guard: Arc<dyn EgressGuard>,
+        default_proxy: Option<ProxyConfig>,
+    ) -> SondeResult<Self> {
+        let resolver = PinnedResolver::default();
+        Ok(Self {
+            guarded: Clients::new(Some(resolver.clone())),
+            operator: Clients::new(None),
+            guard,
+            default_proxy,
+            redirect_cookies: false,
+            resolver,
+        })
+    }
+
+    pub fn from_config(config: &SondeConfig, guard: Arc<dyn EgressGuard>) -> SondeResult<Self> {
+        Self::new(guard, config.default_proxy.clone())
+    }
+
+    /// Carry cookies set by one redirect hop to the next. Each fetch gets its own jar,
+    /// which is discarded afterwards. Off by default. An explicit `Cookie` header wins.
+    #[must_use]
+    pub fn with_redirect_cookies(mut self, enabled: bool) -> Self {
+        self.redirect_cookies = enabled;
+        self
+    }
+
+    async fn run(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let started = Instant::now();
+        let mut headers = request_headers(&req.headers)?;
+        let mut method = method(req.method);
+        let mut body = req.body.as_ref().map(|b| b.expose().to_owned());
+        let mut url = req.url.clone();
+        let mut redirects = Vec::new();
+        let jar = self.redirect_cookies.then(|| Arc::new(Jar::default()));
+        let mut proxy_pin = None;
+
+        let response = loop {
+            require_http(&url)?;
+            let host = url.host_str().unwrap_or_default().to_owned();
+            // Trust covers the configured origin only, not wherever it redirects.
+            let trusted = req.trust == EgressTrust::Operator && url.origin() == req.url.origin();
+            let _target_pin = if trusted {
+                None
+            } else {
+                let approved = self.guard.resolve_and_validate(&url).await?;
+                Some(self.resolver.pin(&host, approved.addrs))
+            };
+
+            let proxy = match &req.proxy {
+                Some(proxy) => Some((proxy, req.trust)),
+                // A remote proxy cannot reach a SearXNG on this machine.
+                None if trusted && is_local(&url) => None,
+                None => self
+                    .default_proxy
+                    .as_ref()
+                    .map(|proxy| (proxy, EgressTrust::Operator)),
+            };
+            if let (None, Some((proxy, chosen_by))) = (&proxy_pin, proxy) {
+                proxy_pin = Some(self.approve_proxy(proxy, chosen_by).await?);
+            }
+
+            let clients = if trusted {
+                &self.operator
+            } else {
+                &self.guarded
+            };
+            let response = send(
+                clients.get(req.profile)?,
+                &url,
+                &method,
+                &headers,
+                body.as_deref(),
+                proxy.map(|(proxy, _)| proxy),
+                jar.as_ref(),
+            )
+            .await?;
+
+            let status = response.status().as_u16();
+            let next = if redirects.len() < usize::from(req.max_redirects) {
+                redirect_target(status, response.headers(), &url)
+            } else {
+                None
+            };
+            let Some(next) = next else {
+                break response;
+            };
+            drain(response).await;
+
+            if rewrites_to_get(status, &method) {
+                method = Method::GET;
+                body = None;
+                strip_body_headers(&mut headers);
+            }
+            if !keeps_credentials(&url, &next) {
+                strip_credentials(&mut headers);
+            }
+            redirects.push(without_userinfo(url));
+            url = next;
+        };
+
+        let status = response.status().as_u16();
+        let headers = response_headers(response.headers());
+        let has_body = method != Method::HEAD && !matches!(status, 204 | 304);
+        let (body, truncated) = if has_body {
+            let host = url.host_str().unwrap_or_default();
+            read_body(response, req.max_bytes, host).await?
+        } else {
+            (Bytes::new(), false)
+        };
+        let challenge = challenge::classify_unrendered(status, &headers, &body);
+        let elapsed_ms = millis(started.elapsed());
+        tracing::debug!(
+            host = url.host_str(),
+            status,
+            redirects = redirects.len(),
+            bytes = body.len(),
+            truncated,
+            challenge = ?challenge.kind,
+            elapsed_ms,
+            "fetched"
+        );
+        Ok(FetchResponse {
+            final_url: without_userinfo(url),
+            status,
+            headers,
+            body,
+            truncated,
+            redirects,
+            challenge,
+            elapsed_ms,
+        })
+    }
+
+    /// Make a proxy's hostname resolvable. Only operators may name an internal one.
+    async fn approve_proxy(&self, proxy: &ProxyConfig, trust: EgressTrust) -> SondeResult<Pin> {
+        let addrs = match trust {
+            EgressTrust::Untrusted => self.guard.validate_proxy(proxy).await?.addrs,
+            EgressTrust::Operator => {
+                let host = proxy.host.trim_matches(['[', ']']);
+                tokio::net::lookup_host((host, proxy.port))
+                    .await
+                    .map_err(|_| {
+                        SondeError::new(ErrorCode::ProxyFailed, "could not resolve the proxy host")
+                            .with_fix("Check the proxy hostname.")
+                    })?
+                    .collect()
+            }
+        };
+        Ok(self.resolver.pin(&proxy.host, addrs))
+    }
+}
+
+#[async_trait]
+impl Fetcher for WreqFetcher {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let ms = req.timeout_ms;
+        tokio::time::timeout(Duration::from_millis(ms), self.run(req))
+            .await
+            .unwrap_or_else(|_| {
+                Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
+            })
+    }
+
+    fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
+        challenge::classify(status, headers, body)
+    }
+}
+
+async fn send(
+    client: &Client,
+    url: &Url,
+    method: &Method,
+    headers: &HeaderMap,
+    body: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    jar: Option<&Arc<Jar>>,
+) -> SondeResult<Response> {
+    let host = url.host_str().unwrap_or_default();
+    let mut target = url.clone();
+    target.set_fragment(None);
+    let mut request = client
+        .request(method.clone(), target.as_str())
+        .headers(headers.clone());
+    if let Some(body) = body {
+        request = request.body(body.to_owned());
+    }
+    if let Some(proxy) = proxy {
+        // The error text would contain the proxy URL.
+        let proxy = Proxy::all(proxy.expose_url())
+            .map_err(|_| SondeError::invalid("invalid proxy address"))?;
+        request = request.proxy(proxy);
+    }
+    if let Some(jar) = jar {
+        request = request.cookie_provider(Arc::clone(jar));
+    }
+    let request = request
+        .build()
+        .map_err(|e| transport_error(&e, host, proxy.is_some()))?;
+    // The guard judged `url`. Refuse to connect if the client parsed another host.
+    if request.uri().host() != Some(host) {
+        return Err(SondeError::invalid("the URL host is ambiguous"));
+    }
+    let response = client
+        .execute(request)
+        .await
+        .map_err(|e| transport_error(&e, host, proxy.is_some()))?;
+    // Plain HTTP is forwarded, not tunnelled, so the proxy itself answers.
+    if proxy.is_some() && response.status().as_u16() == 407 {
+        return Err(proxy_auth_error());
+    }
+    Ok(response)
+}
+
+/// Read at most `max` decompressed bytes. The flag tells whether more followed.
+pub(crate) async fn read_body(
+    response: Response,
+    max: usize,
+    host: &str,
+) -> SondeResult<(Bytes, bool)> {
+    let expected = response.content_length().unwrap_or(0);
+    let capacity = usize::try_from(expected)
+        .unwrap_or(max)
+        .min(max)
+        .min(1 << 20);
+    let mut body = Vec::with_capacity(capacity);
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| transport_error(&e, host, false))?;
+        let room = max - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body.into(), true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body.into(), false))
+}
+
+async fn drain(response: Response) {
+    let small = response
+        .content_length()
+        .is_some_and(|n| n <= REDIRECT_DRAIN_BYTES as u64);
+    if small {
+        let read = read_body(response, REDIRECT_DRAIN_BYTES, "");
+        let _ = tokio::time::timeout(REDIRECT_DRAIN_TIME, read).await;
+    }
+}
+
+fn method(method: HttpMethod) -> Method {
+    match method {
+        HttpMethod::Get => Method::GET,
+        HttpMethod::Head => Method::HEAD,
+        HttpMethod::Post => Method::POST,
+        HttpMethod::Put => Method::PUT,
+        HttpMethod::Patch => Method::PATCH,
+        HttpMethod::Delete => Method::DELETE,
+    }
+}
+
+fn require_http(url: &Url) -> SondeResult<()> {
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(());
+    }
+    Err(SondeError::new(
+        ErrorCode::EgressBlocked,
+        "only http and https can be fetched",
+    )
+    .with_fix("Pass an http:// or https:// URL."))
+}
+
+/// Where a redirect leads. `None` means the response is final.
+fn redirect_target(status: u16, headers: &HeaderMap, base: &Url) -> Option<Url> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = String::from_utf8_lossy(headers.get(LOCATION)?.as_bytes());
+    let mut next = base.join(&location).ok()?;
+    if next.fragment().is_none() {
+        next.set_fragment(base.fragment());
+    }
+    Some(next)
+}
+
+/// Fetch standard: 303 drops the body, 301 and 302 do so for POST.
+fn rewrites_to_get(status: u16, method: &Method) -> bool {
+    match status {
+        303 => !matches!(*method, Method::GET | Method::HEAD),
+        301 | 302 => *method == Method::POST,
+        _ => false,
+    }
+}
+
+/// Same origin, or the same host upgraded from http to https on default ports.
+fn keeps_credentials(from: &Url, to: &Url) -> bool {
+    from.origin() == to.origin()
+        || (from.host() == to.host()
+            && (from.scheme(), from.port()) == ("http", None)
+            && (to.scheme(), to.port()) == ("https", None))
+}
+
+/// Loopback, private address or a name without a dot, such as `searxng` in Docker.
+fn is_local(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => !name.contains('.') || name.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => is_private(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_private(ip.into()),
+        None => false,
+    }
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+/// Reported URLs reach agents and logs, so credentials are cut out.
+pub(crate) fn without_userinfo(mut url: Url) -> Url {
+    // Both only fail for URLs without a host, which cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
+}
+
+pub(crate) fn millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn redirect_targets_resolve_like_a_browser() {
+        let base = url("https://a.test/x/y?q#frag");
+        let target = |status, location: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_static(location));
+            redirect_target(status, &headers, &base).map(String::from)
+        };
+        assert_eq!(target(302, "../z").unwrap(), "https://a.test/z#frag");
+        assert_eq!(target(308, "//b.test/#new").unwrap(), "https://b.test/#new");
+        assert_eq!(target(200, "/z"), None);
+        assert_eq!(target(304, "/z"), None);
+        assert_eq!(target(302, "http://[bad"), None);
+        assert_eq!(redirect_target(302, &HeaderMap::new(), &base), None);
+    }
+
+    #[test]
+    fn method_rewrites_follow_the_fetch_standard() {
+        assert!(rewrites_to_get(302, &Method::POST));
+        assert!(rewrites_to_get(303, &Method::PUT));
+        assert!(!rewrites_to_get(302, &Method::PUT));
+        assert!(!rewrites_to_get(303, &Method::HEAD));
+        assert!(!rewrites_to_get(307, &Method::POST));
+    }
+
+    #[test]
+    fn credentials_survive_only_safe_hops() {
+        let keeps = |a, b| keeps_credentials(&url(a), &url(b));
+        assert!(keeps("https://a.test/1", "https://a.test/2"));
+        assert!(keeps("http://a.test/", "https://a.test/"));
+        assert!(!keeps("https://a.test/", "http://a.test/"));
+        assert!(!keeps("https://a.test/", "https://b.a.test/"));
+        assert!(!keeps("http://a.test:8080/", "https://a.test/"));
+    }
+
+    #[test]
+    fn local_hosts_are_recognised() {
+        for local in [
+            "http://localhost:8080",
+            "http://searxng:8080",
+            "http://127.0.0.1",
+            "http://10.1.2.3",
+            "http://[::1]:9",
+            "http://[fd00::1]",
+        ] {
+            assert!(is_local(&url(local)), "{local}");
+        }
+        for remote in ["https://example.com", "http://8.8.8.8", "http://[2606::1]"] {
+            assert!(!is_local(&url(remote)), "{remote}");
+        }
+    }
+
+    #[test]
+    fn userinfo_is_removed() {
+        let clean = without_userinfo(url("https://me:pw@a.test/x"));
+        assert_eq!(clean.as_str(), "https://a.test/x");
+    }
+}

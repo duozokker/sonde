@@ -1,0 +1,7 @@
+{"query": {"original": "tokio", "more_results_available": true}, "mixed": {"type": "mixed"}, "type": "search",
+ "web": {"type": "search", "results": [
+  {"title": "<strong>Tokio</strong> - An asynchronous Rust runtime", "url": "https://tokio.rs/", "is_source_local": false,
+   "description": "<strong>Tokio</strong> is a runtime for writing reliable &amp; fast apps.", "page_age": "2025-11-05T13:21:09",
+   "profile": {"name": "Tokio"}, "language": "en", "family_friendly": true, "age": "November 5, 2025"},
+  {"title": "tokio - Rust", "url": "https://docs.rs/tokio", "description": "A runtime for writing reliable network applications."}
+ ], "family_friendly": true}}

@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=overlays-content">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<title>Browser takeover</title>
+<style>
+:root {
+  --bg: #101214; --bar: #181b1e; --line: #2b3035; --text: #eceef0; --muted: #9ba3ab;
+  --accent: #f2b84b; --on-accent: #1d1503; --bad: #ff8f80;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, sans-serif;
+}
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  padding: 10px 16px; background: var(--bar); border-bottom: 1px solid var(--line);
+}
+#banner { flex: 1 1 280px; min-width: 0; }
+#reason {
+  margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere;
+  max-height: 4.4em; overflow-y: auto;
+}
+#status { margin: 0; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+#status.bad { color: var(--bad); }
+#controls { display: flex; flex: 0 1 auto; gap: 8px; }
+#controls[hidden] { display: none; }
+input, button { font: inherit; height: 38px; border-radius: 6px; border: 1px solid var(--line); }
+#note { flex: 1 1 210px; min-width: 0; padding: 0 10px; background: var(--bg); color: var(--text); }
+#note::placeholder { color: var(--muted); }
+button { flex: none; padding: 0 14px; background: var(--bar); color: var(--text); cursor: pointer; }
+#done { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+#done:hover:enabled { background: #ffcb66; }
+button:disabled { opacity: .6; cursor: default; }
+#done:focus-visible, #note:focus-visible, #keyboard:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+#keyboard { display: none; }
+main { flex: 1; min-height: 0; position: relative; display: grid; place-items: center; overflow: hidden; }
+canvas { display: block; touch-action: pinch-zoom; }
+canvas.live { outline: 1px solid var(--line); }
+#keys {
+  position: fixed; left: 0; top: 50%; width: 1px; height: 1px; padding: 0; border: 0;
+  opacity: 0; resize: none; font-size: 16px; pointer-events: none;
+}
+#overlay {
+  position: absolute; inset: 0; display: grid; place-content: center; justify-items: center;
+  padding: 24px; text-align: center; background: var(--bg);
+}
+#overlay.dim { background: rgb(16 18 20 / .82); }
+#overlay[hidden] { display: none; }
+#overlay h1 { margin: 0 0 6px; font-size: 21px; font-weight: 600; }
+#overlay p { margin: 0; max-width: 44ch; color: var(--muted); }
+@media (pointer: coarse) {
+  #keyboard { display: block; }
+  input, button { height: 44px; }
+}
+@media (max-width: 640px) {
+  #controls { flex: 1 1 100%; flex-wrap: wrap; }
+  #note { flex: 1 1 100%; order: 1; }
+  #done { flex: 1; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div id="banner">
+    <p id="reason">Browser takeover</p>
+    <p id="status" role="status">Connecting</p>
+  </div>
+  <div id="controls" hidden>
+    <button id="keyboard" type="button">Keyboard</button>
+    <input id="note" type="text" maxlength="2000" autocomplete="off" placeholder="Note for the agent" aria-label="Note for the agent (optional)">
+    <button id="done" type="button">Done — Return to Agent</button>
+  </div>
+</header>
+<main id="stage">
+  <canvas id="screen" width="1" height="1" role="img" aria-label="Remote browser. Your mouse and keyboard control it. Press F6 to leave it."></canvas>
+  <textarea id="keys" aria-label="Keyboard input for the remote browser" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+  <div id="overlay" role="status"><div><h1 id="title">Connecting</h1><p id="detail"></p></div></div>
+</main>
+<noscript>This page needs JavaScript.</noscript>
+<script>
+'use strict';
+(() => {
+  // The ticket lives in the URL fragment, which browsers never send to a server.
+  // Take it out of the address bar and history before doing anything else.
+  let ticket = '';
+  function takeTicket() {
+    const found = new URLSearchParams(window.location.hash.slice(1)).get('ticket');
+    if (window.location.hash) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    return found || '';
+  }
+  ticket = takeTicket();
+  // Opening the same link again in this tab only changes the fragment.
+  window.addEventListener('hashchange', takeTicket);
+
+  const $ = (id) => document.getElementById(id);
+  const canvas = $('screen'), stage = $('stage'), keys = $('keys');
+  const context = canvas.getContext('2d', { alpha: false });
+  const coarse = matchMedia('(pointer: coarse)').matches;
+
+  let socket = null, live = false, over = false;
+  let controlToken = '';       // Memory only.
+  let deadline = 0, retries = 0, retryTimer = 0, finishing = false, errorUntil = 0;
+
+  // ---- Messages to the human ----
+
+  function overlay(title, detail, dim) {
+    $('title').textContent = title;
+    $('detail').textContent = detail || '';
+    $('overlay').classList.toggle('dim', Boolean(dim));
+    $('overlay').hidden = false;
+  }
+  function status(text, bad) {
+    $('status').textContent = text;
+    $('status').classList.toggle('bad', Boolean(bad));
+  }
+  function complain(text) {
+    errorUntil = performance.now() + 5000;
+    status(text, true);
+  }
+  function tick() {
+    if (!live || performance.now() < errorUntil) return;
+    const left = Math.max(0, Math.round((deadline - performance.now()) / 1000));
+    const time = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+    status('You have control. The agent is paused. ' + time + ' left', left < 60);
+  }
+  setInterval(tick, 500);
+
+  function end(title, detail) {
+    over = true;
+    live = false;
+    controlToken = ticket = '';
+    clearTimeout(retryTimer);
+    if (socket) socket.close();
+    $('controls').hidden = true;
+    keys.blur();
+    canvas.width = canvas.height = 1;
+    if (picture) { picture.close(); picture = null; }
+    status('Takeover ended');
+    overlay(title, detail);
+  }
+  const ENDINGS = {
+    finished: ['The agent has control again', 'You can close this tab.'],
+    expired: ['Time ran out', 'The agent has control again. If you were not done, it can ask for a new link.'],
+    cancelled: ['This takeover was cancelled', 'You can close this tab.'],
+  };
+
+  // ---- Connection ----
+
+  function connect() {
+    clearTimeout(retryTimer);
+    if (over || (socket && socket.readyState <= WebSocket.OPEN)) return;
+    const scheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const path = window.location.pathname.replace(/\/+$/, '') + '/ws';
+    const ws = new WebSocket(scheme + window.location.host + path);
+    ws.binaryType = 'arraybuffer';
+    socket = ws;
+    ws.onopen = () => {
+      if (controlToken) {
+        send({ type: 'resume', control_token: controlToken });
+      } else {
+        send({ type: 'redeem', ticket });
+      }
+    };
+    ws.onmessage = (message) => {
+      if (ws !== socket || over) return;
+      if (typeof message.data === 'string') receive(JSON.parse(message.data));
+      else showFrame(message.data);
+    };
+    ws.onclose = () => {
+      if (ws !== socket || over) return;
+      live = false;
+      held.clear();
+      buttonDown = 'none';
+      finishing = false;
+      $('done').disabled = true;
+      if (controlToken && performance.now() > deadline) return end(...ENDINGS.expired);
+      status('Connection lost', true);
+      overlay('Reconnecting', 'The connection dropped. You keep control of the browser.', true);
+      retryTimer = setTimeout(connect, Math.min(5000, 400 * 2 ** retries++));
+    };
+  }
+  function send(message) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  }
+  function receive(message) {
+    if (message.type === 'granted') {
+      controlToken = message.control_token;
+      ticket = '';
+      retries = 0;
+      deadline = performance.now() + message.expires_in_ms;
+      live = true;
+      $('reason').textContent = message.reason || 'The agent needs your help';
+      $('controls').hidden = false;
+      $('done').disabled = false;
+      $('done').textContent = 'Done — Return to Agent';
+      overlay('Waiting for the page', '', Boolean(picture));
+      if (picture) $('overlay').hidden = true;
+      tick();
+      focusRemote();
+    } else if (message.type === 'ended') {
+      end(...(ENDINGS[message.state] || ENDINGS.cancelled));
+    } else if (message.type === 'error') {
+      if (!live) {
+        if (message.code === 'ticket_invalid') {
+          end('This link no longer works', 'It was already used or has expired. Ask the agent for a new one.');
+        } else {
+          end('Could not start the takeover', message.message);
+        }
+        return;
+      }
+      finishing = false;
+      $('done').disabled = false;
+      $('done').textContent = 'Done — Return to Agent';
+      complain(message.message);
+    }
+  }
+  // Phones suspend the page while you look up a code in another app.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !live) connect(); });
+  window.addEventListener('online', connect);
+  window.addEventListener('beforeunload', (e) => { if (live) e.preventDefault(); });
+
+  $('done').addEventListener('click', () => {
+    if (!live || finishing) return;
+    releaseAll();
+    finishing = true;
+    $('done').disabled = true;
+    $('done').textContent = 'Returning…';
+    send({ type: 'finish', note: $('note').value.trim() || null });
+  });
+  $('note').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) $('done').click();
+  });
+
+  // ---- Picture ----
+
+  let picture = null, frameWidth = 0, frameHeight = 0;
+  let waiting = null, decoding = false;
+
+  // Decode one frame at a time and skip any that were overtaken meanwhile.
+  async function showFrame(buffer) {
+    waiting = buffer;
+    if (decoding) return;
+    decoding = true;
+    while (waiting) {
+      const next = waiting;
+      waiting = null;
+      try {
+        const head = new DataView(next, 0, 16);
+        const image = new Uint8Array(next, 16);
+        const type = image[0] === 0x89 ? 'image/png' : 'image/jpeg';
+        const bitmap = await createImageBitmap(new Blob([image], { type }));
+        if (over) { bitmap.close(); break; }
+        if (picture) picture.close();
+        picture = bitmap;
+        frameWidth = head.getUint32(0) || bitmap.width;
+        frameHeight = head.getUint32(4) || bitmap.height;
+        if (live) $('overlay').hidden = true;
+        draw();
+      } catch { /* A damaged frame; the next one replaces it. */ }
+    }
+    decoding = false;
+  }
+
+  // One canvas pixel per physical pixel, never enlarged, so text stays sharp.
+  function draw() {
+    if (!picture) return;
+    const ratio = window.devicePixelRatio || 1;
+    const scale = Math.min(1, stage.clientWidth / frameWidth, stage.clientHeight / frameHeight);
+    let width = Math.max(1, Math.round(frameWidth * scale * ratio));
+    let height = Math.max(1, Math.round(frameHeight * scale * ratio));
+    canvas.style.width = width / ratio + 'px';
+    canvas.style.height = height / ratio + 'px';
+    if (coarse && picture.width > width) {
+      width = picture.width;   // Keep detail for pinch zoom.
+      height = picture.height;
+    }
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    context.imageSmoothingEnabled = picture.width !== width || picture.height !== height;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(picture, 0, 0, width, height);
+    canvas.classList.add('live');
+  }
+  new ResizeObserver(draw).observe(stage);
+
+  // ---- Mouse, wheel, touch ----
+
+  const BUTTONS = ['left', 'middle', 'right'];
+  let buttonDown = 'none', move = null, wheel = null, scheduled = false;
+
+  function input(event) {
+    if (live && !finishing) send({ type: 'input', event });
+  }
+  function point(e) {
+    const box = canvas.getBoundingClientRect();
+    const clamp = (value, max) => Math.min(Math.max(value, 0), Math.max(0, max - 1));
+    return {
+      x: clamp((e.clientX - box.left) * frameWidth / box.width, frameWidth),
+      y: clamp((e.clientY - box.top) * frameHeight / box.height, frameHeight),
+    };
+  }
+  // Moves and wheel steps are merged into one message per display frame.
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(flushPointer);
+  }
+  function flushPointer() {
+    scheduled = false;
+    if (move) input({ type: 'mouse_move', ...move, buttons_down: buttonDown });
+    if (wheel) input({ type: 'scroll', ...wheel });
+    move = wheel = null;
+  }
+  function scrollBy(at, dx, dy) {
+    wheel = { ...at, delta_x: (wheel ? wheel.delta_x : 0) + dx, delta_y: (wheel ? wheel.delta_y : 0) + dy };
+    schedule();
+  }
+  canvas.addEventListener('mousedown', (e) => {
+    if (!picture || !BUTTONS[e.button]) return;
+    e.preventDefault();
+    if (!coarse) focusRemote();
+    flushPointer();
+    buttonDown = BUTTONS[e.button];
+    input({ type: 'mouse_down', ...point(e), button: buttonDown, click_count: Math.min(e.detail || 1, 3) });
+  });
+  // On the window, so a drag that leaves the picture still ends.
+  window.addEventListener('mouseup', (e) => {
+    if (buttonDown === 'none' || BUTTONS[e.button] !== buttonDown) return;
+    flushPointer();
+    input({ type: 'mouse_up', ...point(e), button: buttonDown, click_count: Math.min(e.detail || 1, 3) });
+    buttonDown = 'none';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!picture || (e.target !== canvas && buttonDown === 'none')) return;
+    move = point(e);
+    schedule();
+  });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('auxclick', (e) => e.preventDefault());
+  canvas.addEventListener('wheel', (e) => {
+    if (!picture) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? frameHeight : 1;
+    scrollBy(point(e), e.deltaX * unit, e.deltaY * unit);
+  }, { passive: false });
+
+  // A tap arrives as mouse events; one finger dragging scrolls the page.
+  let finger = null;
+  canvas.addEventListener('touchstart', (e) => {
+    finger = e.touches.length === 1 ? point(e.touches[0]) : null;
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    if (!finger || !picture || e.touches.length !== 1) return;
+    e.preventDefault();
+    const now = point(e.touches[0]);
+    scrollBy(now, finger.x - now.x, finger.y - now.y);
+    finger = now;
+  }, { passive: false });
+
+  // ---- Keyboard ----
+  // Focus sits in an invisible text field, which also gives us paste, input methods
+  // and phone keyboards. It always holds one filler character: phones report
+  // backspace only by deleting something.
+
+  const FILLER = '\u200b';
+  const held = new Map();
+  const MODIFIERS = ['Alt', 'Control', 'Meta', 'Shift'];
+
+  function resetKeys() {
+    keys.value = FILLER;
+    keys.setSelectionRange(1, 1);
+  }
+  function focusRemote() {
+    if (coarse && document.activeElement !== keys) return;
+    keys.focus({ preventScroll: true });
+  }
+  function modifiers(e) {
+    return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  }
+  function press(key, code) {
+    input({ type: 'key_down', key, code, modifiers: 0 });
+    input({ type: 'key_up', key, code, modifiers: 0 });
+  }
+  function releaseAll() {
+    for (const [code, key] of held) input({ type: 'key_up', key, code, modifiers: 0 });
+    held.clear();
+  }
+  keys.addEventListener('keydown', (e) => {
+    if (e.key === 'F6') { e.preventDefault(); releaseAll(); $('note').focus(); return; }
+    // Composed text arrives through the text field instead.
+    if (e.isComposing || e.keyCode === 229 || ['Dead', 'Process', 'Unidentified'].includes(e.key)) return;
+    const command = e.ctrlKey || e.metaKey;
+    // Let the paste event happen; it carries the text of this computer's clipboard.
+    if (command && !e.altKey && e.key.toLowerCase() === 'v') return;
+    if (e.shiftKey && e.key === 'Insert') return;
+    e.preventDefault();
+    // Characters typed with AltGr or Option, such as @ or €, are text, not shortcuts.
+    const viaAltGr = e.getModifierState('AltGraph') || (e.altKey && !command);
+    if (e.key.length === 1 && viaAltGr) {
+      releaseAll();
+      input({ type: 'text', text: e.key });
+      return;
+    }
+    held.set(e.code, e.key);
+    input({ type: 'key_down', key: e.key, code: e.code, modifiers: modifiers(e) });
+  });
+  keys.addEventListener('keyup', (e) => {
+    if (!held.has(e.code)) return;
+    e.preventDefault();
+    held.delete(e.code);
+    input({ type: 'key_up', key: e.key, code: e.code, modifiers: modifiers(e) });
+    // macOS does not report releases of other keys while Command is down.
+    if (e.key === 'Meta') {
+      for (const [code, key] of [...held]) {
+        if (MODIFIERS.includes(key)) continue;
+        input({ type: 'key_up', key, code, modifiers: 0 });
+        held.delete(code);
+      }
+    }
+  });
+  function readKeys() {
+    const value = keys.value;
+    if (value === FILLER) return;
+    if (value === '') press('Backspace', 'Backspace');
+    else if (value.replace(FILLER, '') === '\n') press('Enter', 'Enter');
+    else input({ type: 'text', text: value.replace(FILLER, '') });
+    resetKeys();
+  }
+  keys.addEventListener('input', (e) => { if (!e.isComposing) readKeys(); });
+  keys.addEventListener('compositionend', readKeys);
+  keys.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = e.clipboardData.getData('text/plain');
+    if (!text) return;
+    releaseAll();
+    if (text.length > 50000) complain('That text is too long to paste');
+    else input({ type: 'text', text });
+  });
+  keys.addEventListener('focus', resetKeys);
+  keys.addEventListener('blur', releaseAll);
+  $('keyboard').addEventListener('click', () => {
+    if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true });
+  });
+  // Keep the phone keyboard open when its button is tapped again to close it.
+  $('keyboard').addEventListener('mousedown', (e) => e.preventDefault());
+
+  // ---- Start ----
+
+  if (!ticket) {
+    end('This link is incomplete', 'Open the full link you were given. A link works only once, and reloading the page ends its use.');
+  } else if (document.prerendering) {
+    // Do not spend the ticket on a page nobody is looking at.
+    document.addEventListener('prerenderingchange', connect, { once: true });
+  } else {
+    connect();
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sonde takeover</title>
+<style>
+  :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #reason { flex: 1; min-width: 12em; font-weight: 600; }
+  button, input { font: inherit; padding: 7px 12px; }
+  #note { flex: 1; min-width: 12em; }
+  canvas { max-width: 100%; height: auto; border: 1px solid #8886; touch-action: none; cursor: default; }
+  canvas:focus-within { outline: 2px solid #48f; }
+  #keys { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span id="reason">An agent asks you to take over its browser.</span>
+  <span id="status" role="status"></span>
+  <button id="take">Take control</button>
+</header>
+<header id="controls" hidden>
+  <input id="note" placeholder="Message to the agent (optional)" maxlength="2000">
+  <button id="done">Done, hand back</button>
+  <button id="abort">Cancel</button>
+</header>
+<canvas id="screen" hidden></canvas>
+<textarea id="keys" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+<script>
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const id = location.pathname.replace(/\/+$/, "").split("/").pop();
+  const api = path => new URL(`../v1/takeover/${id}/${path}`, location.href);
+  const store = `sonde-takeover-${id}`;
+  let ticket = new URLSearchParams(location.hash.slice(1)).get("ticket");
+  // Keep the ticket out of the address bar and history.
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  let grant = JSON.parse(sessionStorage.getItem(store) || "null");
+  let ws = null, meta = null, over = false;
+  const canvas = $("screen"), ctx = canvas.getContext("2d"), keys = $("keys");
+  const status = text => { $("status").textContent = text; };
+
+  async function post(path, body) {
+    const res = await fetch(api(path), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
+    return json;
+  }
+
+  function ended(text) {
+    over = true;
+    sessionStorage.removeItem(store);
+    grant = null;
+    $("controls").hidden = canvas.hidden = $("take").hidden = true;
+    status(text);
+    ws?.close();
+  }
+
+  function connect() {
+    const url = api("ws");
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", control_token: grant.control_token }));
+    ws.onmessage = async ev => {
+      if (typeof ev.data !== "string") {
+        const frame = meta;
+        const image = await createImageBitmap(new Blob([ev.data], { type: "image/jpeg" }));
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          canvas.width = frame.width;
+          canvas.height = frame.height;
+        }
+        ctx.drawImage(image, 0, 0, frame.width, frame.height);
+        image.close();
+        return;
+      }
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "frame") meta = msg;
+      else if (msg.type === "ready") status("You are in control. The agent cannot see this.");
+      else if (msg.type === "ended") ended("Control has ended. You can close this tab.");
+    };
+    ws.onclose = ev => {
+      if (over) return;
+      if (ev.code === 4401) return ended("This takeover is no longer valid.");
+      status("Reconnecting…");
+      setTimeout(() => { if (!over) connect(); }, 2000);
+    };
+  }
+
+  function control() {
+    $("reason").textContent = grant.reason;
+    $("take").hidden = true;
+    $("controls").hidden = canvas.hidden = false;
+    status("Connecting…");
+    connect();
+    keys.focus();
+  }
+
+  $("take").onclick = async () => {
+    $("take").disabled = true;
+    try {
+      grant = await post("redeem", { ticket });
+      ticket = null;
+      sessionStorage.setItem(store, JSON.stringify(grant));
+      control();
+    } catch (e) {
+      status(e.message);
+      $("take").disabled = false;
+    }
+  };
+  $("done").onclick = async () => {
+    try {
+      await post("finish", { control_token: grant.control_token, note: $("note").value || null });
+      ended("Handed back. You can close this tab.");
+    } catch (e) { status(e.message); }
+  };
+  $("abort").onclick = async () => {
+    try {
+      await post("cancel", { control_token: grant.control_token });
+      ended("Cancelled. You can close this tab.");
+    } catch (e) { status(e.message); }
+  };
+
+  const send = event => { if (ws?.readyState === 1) ws.send(JSON.stringify(event)); };
+  const point = e => {
+    const box = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - box.left) * canvas.width / box.width,
+      y: (e.clientY - box.top) * canvas.height / box.height,
+    };
+  };
+  const button = n => ["left", "middle", "right"][n] || "none";
+  let move = null;
+  canvas.addEventListener("pointermove", e => {
+    const first = !move;
+    move = { type: "mouse_move", ...point(e), buttons_down: e.buttons & 1 ? "left" : e.buttons & 2 ? "right" : e.buttons & 4 ? "middle" : "none" };
+    if (first) requestAnimationFrame(() => { if (move) send(move); move = null; });
+  });
+  let clicks = 0, last = 0;
+  canvas.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    keys.focus();
+    canvas.setPointerCapture(e.pointerId);
+    clicks = e.timeStamp - last < 400 ? clicks + 1 : 1;
+    last = e.timeStamp;
+    move = null;
+    send({ type: "mouse_down", ...point(e), button: button(e.button), click_count: Math.min(clicks, 3) });
+  });
+  canvas.addEventListener("pointerup", e => {
+    send({ type: "mouse_up", ...point(e), button: button(e.button), click_count: Math.min(clicks, 3) });
+  });
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    send({ type: "scroll", ...point(e), delta_x: e.deltaX, delta_y: e.deltaY });
+  }, { passive: false });
+
+  const modifiers = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const isPaste = e => (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v";
+  // IME and mobile keyboards report no usable key; their text arrives as `input`.
+  const isComposed = e => e.isComposing || e.key === "Unidentified" || e.key === "Process";
+  for (const [dom, type] of [["keydown", "key_down"], ["keyup", "key_up"]]) {
+    keys.addEventListener(dom, e => {
+      if (isPaste(e) || isComposed(e)) return;
+      e.preventDefault();
+      send({ type, key: e.key, code: e.code, modifiers: modifiers(e) });
+    });
+  }
+  const text = value => { if (value) send({ type: "text", text: value }); keys.value = ""; };
+  keys.addEventListener("paste", e => { e.preventDefault(); text(e.clipboardData.getData("text")); });
+  keys.addEventListener("input", e => { if (!e.isComposing) text(keys.value); });
+  keys.addEventListener("compositionend", () => text(keys.value));
+
+  if (grant) control();
+  else if (!ticket) { $("take").hidden = true; status("This link has no ticket. Ask the agent for a new one."); }
+})();
+</script>
+</body>
+</html>

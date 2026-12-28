@@ -1,0 +1,97 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Frozen after Wave 0. Crates opt in with `foo.workspace = true`.
+[workspace.dependencies]
+# Internal
+sonde-proto = { path = "crates/sonde-proto" }
+sonde-egress = { path = "crates/sonde-egress" }
+sonde-fetch = { path = "crates/sonde-fetch" }
+sonde-extract = { path = "crates/sonde-extract" }
+sonde-crawl = { path = "crates/sonde-crawl" }
+sonde-search = { path = "crates/sonde-search" }
+sonde-browser = { path = "crates/sonde-browser" }
+sonde-takeover = { path = "crates/sonde-takeover" }
+sonde-mcp = { path = "crates/sonde-mcp" }
+sonde-api = { path = "crates/sonde-api" }
+
+# Async + runtime
+async-trait = "0.1"
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+# Data
+base64 = "0.22"
+bytes = { version = "1", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+hex = "0.4"
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+
+# Errors, telemetry, utilities
+dashmap = "6"
+libc = "0.2"
+rand = "0.9"
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# sonde-fetch ONLY: browser-grade TLS/HTTP2 fingerprints. Keep these two in lockstep.
+wreq = { version = "0.16.5", features = ["brotli", "cookies", "deflate", "gzip", "socks", "stream", "zstd"] }
+wreq-util = "0.2.1"
+
+# sonde-extract (html5ever tracks the version scraper uses)
+dom_smoothie = "0.20"
+encoding_rs = "0.8"
+flate2 = "1"
+htmd = "0.8"
+quick-xml = "0.38"
+scraper = "0.29"
+
+# Storage
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# HTTP server + WebSocket (tokio-tungstenite matches axum 0.8 and wreq)
+axum = { version = "0.8", features = ["macros", "ws"] }
+http-body-util = "0.1"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+
+# sonde-mcp ONLY
+psychoscript = { version = "=0.10.3", default-features = false, features = ["compiler"] }
+
+# sonde-cli
+clap = { version = "4", features = ["derive", "env"] }
+
+# Tests
+proptest = "1"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Keep the shared target/ small.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

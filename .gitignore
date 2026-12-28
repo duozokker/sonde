@@ -1,0 +1,10 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+bench/results.local.json
+trailer/target
+*.mp4
+*.png

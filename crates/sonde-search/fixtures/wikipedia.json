@@ -1,0 +1,48 @@
+{
+ "batchcomplete": true,
+ "continue": {
+  "gsroffset": 5,
+  "continue": "gsroffset||"
+ },
+ "query": {
+  "pages": [
+   {
+    "pageid": 14524675,
+    "ns": 0,
+    "title": "Channel (programming)",
+    "index": 5,
+    "extract": "In computing, a channel is a model for inter-thread communication and synchronization via message passing. A message may be sent over a channel, and another process or thread is able to receive messages sent over a channel it has a reference to, as a stream. Different implementations of channels may be buffered or not, and either synchronous or asynchronous.",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "pagelanguagehtmlcode": "en",
+    "pagelanguagedir": "ltr",
+    "touched": "2026-12-23T21:05:55Z",
+    "lastrevid": 1391842141,
+    "length": 16296,
+    "fullurl": "https://en.wikipedia.org/wiki/Channel_(programming)",
+    "editurl": "https://en.wikipedia.org/w/index.php?title=Channel_(programming)&action=edit",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Channel_(programming)"
+   },
+   {
+    "pageid": 29414838,
+    "ns": 0,
+    "title": "Rust (programming language)",
+    "index": 3,
+    "extract": "Rust is a general-purpose programming language that emphasizes performance, type safety, concurrency, and memory safety. Rust supports multiple programming paradigms. It was influenced by ideas from functional programming, including immutability, higher-order functions, algebraic data types, and pattern matching. Rust also provides structs, enums, traits, and methods as alternatives to traditional...",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "pagelanguagehtmlcode": "en",
+    "pagelanguagedir": "ltr",
+    "touched": "2026-12-25T14:07:13Z",
+    "lastrevid": 1393141492,
+    "length": 120612,
+    "fullurl": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    "editurl": "https://en.wikipedia.org/w/index.php?title=Rust_(programming_language)&action=edit",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+   }
+  ]
+ },
+ "limits": {
+  "extracts": 20
+ }
+}

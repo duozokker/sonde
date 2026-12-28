@@ -1,0 +1,277 @@
+//! The one scrape path: fetch, escalate to Chromium if needed, extract.
+
+use crate::{
+    politeness::{Slot, Slots},
+    urls::{is_hash_route, is_web},
+};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use sonde_proto::{
+    BrowserPool, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
+    ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
+    ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
+    SondeError, SondeResult,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout};
+use url::Url;
+
+/// Slack on top of the fetcher's own timeout before we give up on it.
+const FETCH_GRACE: Duration = Duration::from_secs(1);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+pub(crate) struct Pipeline {
+    pub fetcher: Arc<dyn Fetcher>,
+    pub extractor: Arc<dyn Extractor>,
+    pub browser: Option<Arc<dyn BrowserPool>>,
+    pub egress: Option<Arc<dyn EgressGuard>>,
+    /// Pages fetched or extracted at the same time, whoever asked for them.
+    pub slots: Slots,
+}
+
+pub(crate) struct Scraped {
+    pub response: ScrapeResponse,
+    /// Every link on the page; only filled when discovery was asked for.
+    pub links: Vec<PageLink>,
+    pub final_url: Url,
+    pub retry_after: Option<Duration>,
+}
+
+impl Pipeline {
+    /// Reject what can be rejected without any I/O. The fetcher and the browser resolve
+    /// and check the target and an explicit proxy before they connect.
+    pub fn check(&self, url: &Url, options: &ScrapeOptions) -> SondeResult<()> {
+        self.check_url(url)?;
+        if options.render == RenderMode::Always && self.browser.is_none() {
+            return Err(SondeError::new(
+                ErrorCode::NotConfigured,
+                "rendering was requested but no browser is configured",
+            )
+            .with_fix("Set render to `auto` or `never`, or configure Chromium."));
+        }
+        Ok(())
+    }
+
+    pub fn check_url(&self, url: &Url) -> SondeResult<()> {
+        if !is_web(url) {
+            return Err(
+                SondeError::invalid("only http and https URLs can be scraped")
+                    .with_fix("Pass an absolute URL such as https://example.com/path."),
+            );
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(SondeError::invalid("URL must not contain credentials")
+                .with_fix("Send an Authorization header instead."));
+        }
+        match &self.egress {
+            Some(guard) => guard.validate_url(url),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether hash routes can be told apart: over HTTP they all are the same document.
+    pub fn shows_routes(&self, render: RenderMode) -> bool {
+        render != RenderMode::Never && self.browser.is_some()
+    }
+
+    /// Call [`Self::check`] first.
+    pub async fn scrape(
+        &self,
+        req: ScrapeRequest,
+        discover_links: bool,
+        slot: Slot,
+    ) -> SondeResult<Scraped> {
+        let started = Instant::now();
+        let ScrapeRequest { url, options } = req;
+        let budget = Duration::from_millis(options.timeout_ms);
+
+        let (got, rendered) = if options.render == RenderMode::Always {
+            (self.render(&url, &options, budget).await?, true)
+        } else {
+            let mut fetch = FetchRequest::new(url.clone());
+            fetch.headers = options.headers.clone();
+            fetch.profile = options.profile;
+            fetch.proxy = options.proxy.clone();
+            fetch.timeout_ms = options.timeout_ms;
+            let got = timeout(
+                budget.saturating_add(FETCH_GRACE),
+                self.fetcher.fetch(fetch),
+            )
+            .await
+            .map_err(|_| SondeError::timeout("fetch", options.timeout_ms))??;
+
+            let remaining = budget.saturating_sub(started.elapsed());
+            let route = is_hash_route(&url) && got.challenge.kind != ChallengeKind::RateLimited;
+            let escalate = options.render == RenderMode::Auto
+                && (got.challenge.needs_browser() || route)
+                && self.browser.is_some()
+                && !remaining.is_zero();
+            if escalate {
+                match self.render(&url, &options, remaining).await {
+                    Ok(page) => (page, true),
+                    // The caller paid for a solution and should learn why there is none.
+                    Err(e)
+                        if options.solve_challenges
+                            && matches!(
+                                e.code,
+                                ErrorCode::NotConfigured
+                                    | ErrorCode::CaptchaFailed
+                                    | ErrorCode::Timeout
+                            ) =>
+                    {
+                        return Err(e);
+                    }
+                    // The plain response is another page and does not say so.
+                    Err(e) if !got.challenge.is_blocked() => return Err(e),
+                    // The plain response still carries its verdict, so nothing is hidden.
+                    Err(e) => {
+                        tracing::warn!(code = %e.code, "browser escalation failed");
+                        (got, false)
+                    }
+                }
+            } else {
+                (got, false)
+            }
+        };
+
+        let retry_after = got
+            .headers
+            .get("retry-after")
+            .and_then(|v| parse_retry_after(v, Utc::now()))
+            .map(|pause| pause.min(MAX_RETRY_AFTER));
+        let status = got.status;
+        let challenge = got.challenge.clone();
+        let final_url = got.final_url.clone();
+        let (page, links) = self
+            .extract(url, got, options.extract, discover_links, slot)
+            .await?;
+
+        Ok(Scraped {
+            response: ScrapeResponse {
+                page,
+                status,
+                challenge,
+                rendered,
+                elapsed_ms: millis(started.elapsed()),
+            },
+            links,
+            final_url,
+            retry_after,
+        })
+    }
+
+    async fn render(
+        &self,
+        url: &Url,
+        options: &ScrapeOptions,
+        budget: Duration,
+    ) -> SondeResult<FetchResponse> {
+        let browser = self
+            .browser
+            .as_ref()
+            .ok_or_else(|| SondeError::new(ErrorCode::NotConfigured, "no browser is configured"))?;
+        // Chromium has its own egress proxy; this refuses bad targets before a tab opens.
+        if let Some(guard) = &self.egress {
+            if options.proxy.is_none() {
+                guard.resolve_and_validate(url).await?;
+            } else {
+                guard.validate_url(url)?;
+            }
+        }
+        let request = RenderRequest {
+            url: url.clone(),
+            headers: options.headers.clone(),
+            profile: options.profile,
+            proxy: options.proxy.clone(),
+            wait_ms: options.wait_ms,
+            timeout_ms: millis(budget),
+            solve_challenges: options.solve_challenges,
+        };
+        let mut page = timeout(budget, browser.render(request))
+            .await
+            .map_err(|_| SondeError::timeout("render", millis(budget)))??;
+        page.challenge = self
+            .fetcher
+            .classify(page.status, &page.headers, &page.body);
+        Ok(page)
+    }
+
+    async fn extract(
+        &self,
+        url: Url,
+        got: FetchResponse,
+        mut options: ExtractOptions,
+        discover_links: bool,
+        slot: Slot,
+    ) -> SondeResult<(ExtractedPage, Vec<PageLink>)> {
+        let extractor = self.extractor.clone();
+        let content_type = got.content_type().map(str::to_owned);
+        // The extractor lists the links of the whole page, whatever content was selected,
+        // so one pass serves the caller and the crawl.
+        let add_links = discover_links && !options.formats.contains(&ExtractFormat::Links);
+        if add_links {
+            options.formats.push(ExtractFormat::Links);
+        }
+        let request = ExtractRequest {
+            url,
+            final_url: got.final_url,
+            body: got.body,
+            content_type,
+            options,
+        };
+        tokio::task::spawn_blocking(move || {
+            // Extraction goes on when the caller gives up, and so does its claim on a slot.
+            let _slot = slot;
+            let mut page = extractor.extract(&request)?;
+            let mut links = Vec::new();
+            if add_links {
+                links = std::mem::take(&mut page.links);
+                page.metadata.remove("links_internal");
+                page.metadata.remove("links_external");
+            } else if discover_links {
+                links.clone_from(&page.links);
+            }
+            Ok((page, links))
+        })
+        .await
+        .map_err(|_| SondeError::new(ErrorCode::ExtractFailed, "extractor crashed"))?
+    }
+}
+
+/// Seconds or any of the three HTTP date formats (RFC 9110). The past gives zero.
+pub(crate) fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Only overflow can fail here.
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let at = DateTime::parse_from_rfc2822(value)
+        .map(|date| date.to_utc())
+        .ok()
+        .or_else(|| {
+            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+                .iter()
+                .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+                .map(|date| date.and_utc())
+        })?;
+    Some((at - now).to_std().unwrap_or_default())
+}
+
+pub(crate) fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Header names that carry credentials.
+pub(crate) fn is_credential_header(name: &str) -> bool {
+    const HINTS: [&str; 6] = ["auth", "cookie", "token", "key", "secret", "password"];
+    let lower = name.to_ascii_lowercase();
+    HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// Proxy requests leave from the proxy the caller picked.
+pub(crate) fn net_options(proxy: Option<ProxyConfig>, timeout_ms: u64) -> ScrapeOptions {
+    ScrapeOptions {
+        proxy,
+        timeout_ms,
+        ..ScrapeOptions::default()
+    }
+}

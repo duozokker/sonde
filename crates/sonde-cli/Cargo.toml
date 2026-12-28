@@ -1,0 +1,47 @@
+[package]
+name = "sonde-cli"
+description = "The sonde binary: CLI and daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sonde"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+sonde-api.workspace = true
+sonde-browser.workspace = true
+sonde-crawl.workspace = true
+sonde-egress.workspace = true
+sonde-extract.workspace = true
+sonde-fetch.workspace = true
+sonde-mcp.workspace = true
+sonde-proto.workspace = true
+sonde-search.workspace = true
+sonde-takeover.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+# `sonde install` only: parse agent configs to prove an edit changed nothing else.
+# Both MIT/Apache-2.0 and used by no other crate, so they are not workspace deps.
+toml = "1"
+yaml-rust2 = "0.13"
+
+[dev-dependencies]
+futures-util.workspace = true
+proptest.workspace = true
+rusqlite.workspace = true
+sonde-proto = { workspace = true, features = ["mock"] }
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

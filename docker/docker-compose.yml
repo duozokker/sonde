@@ -1,0 +1,100 @@
+# From the repository root:
+#   cp docker/.env.example docker/.env    # set SONDE_API_TOKEN
+#   docker compose -f docker/docker-compose.yml up -d --build --wait
+# COMPOSE_PROFILES in docker/.env selects engine or browser, plus searxng.
+name: sonde
+
+x-sonde: &sonde
+  restart: unless-stopped
+  ports:
+    - "${SONDE_HOST_IP:-127.0.0.1}:${SONDE_HOST_PORT:-7317}:7317"
+  environment: &sonde-env
+    SONDE_API_TOKEN: ${SONDE_API_TOKEN:?set SONDE_API_TOKEN in docker/.env}
+    # CDP, live-view and takeover links are built from this origin.
+    SONDE_PUBLIC_URL: ${SONDE_PUBLIC_URL:-http://127.0.0.1:${SONDE_HOST_PORT:-7317}}
+    SONDE_DEFAULT_PROXY: ${SONDE_DEFAULT_PROXY:-}
+    SONDE_BRAVE_API_KEY: ${SONDE_BRAVE_API_KEY:-}
+    SONDE_SERPER_API_KEY: ${SONDE_SERPER_API_KEY:-}
+    SONDE_TWOCAPTCHA_KEY: ${SONDE_TWOCAPTCHA_KEY:-}
+    SONDE_SEARXNG_URL: ${SONDE_SEARXNG_URL:-}
+    SONDE_ALLOW_PRIVATE_EGRESS: ${SONDE_ALLOW_PRIVATE_EGRESS:-}
+    SONDE_CRAWL_RETENTION_HOURS: ${SONDE_CRAWL_RETENTION_HOURS:-}
+    SONDE_CRAWL_STORE_MAX_MB: ${SONDE_CRAWL_STORE_MAX_MB:-}
+  volumes:
+    - data:/data # SQLite, crawl state, browser profiles
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,size=512m
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 30s
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  sonde:
+    <<: *sonde
+    profiles: [engine]
+    image: sonde:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: engine
+    mem_limit: 1g
+    pids_limit: 512
+
+  # The same server with Chromium. It owns the same port and volume as `sonde`,
+  # so run one of the two.
+  sonde-browser:
+    <<: *sonde
+    profiles: [browser]
+    image: sonde-browser:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: browser
+    environment:
+      <<: *sonde-env
+      SONDE_MAX_SESSIONS: ${SONDE_MAX_SESSIONS:-10}
+    # Chromium keeps bitmaps in /dev/shm; Docker's 64 MB default crashes tabs.
+    # Same as `docker run --shm-size=2g`.
+    shm_size: 2g
+    # Chromium's sandbox needs user namespaces, which Docker's default seccomp
+    # profile blocks. This profile is that default plus clone, unshare and
+    # chroot. It replaces --no-sandbox, --privileged and CAP_SYS_ADMIN.
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-chromium.json
+    mem_limit: ${SONDE_BROWSER_MEMORY:-8g}
+    pids_limit: 4096
+
+  # Unmodified AGPL-3.0 service, reached over HTTP only. Not published.
+  searxng:
+    image: searxng/searxng:2026.12.26-34c191342
+    profiles: [searxng]
+    restart: unless-stopped
+    user: "977:977"
+    # The secret only signs SearXNG's own links, so every start gets a new one.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        SEARXNG_SECRET="$$(head -c 32 /dev/urandom | base64)" \
+          exec /usr/local/searxng/entrypoint.sh
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    logging: *logging
+
+volumes:
+  data:

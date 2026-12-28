@@ -1,0 +1,759 @@
+/// Contact. The Sonde launch film: a probe touches dark glass and the page inside lights up.
+/// 36 s, 120 BPM, 1080p60. Every figure on screen comes from bench/results.json or --set.
+/// Stage coordinates: 960 x 540 points. One 3D unit is 100 mm. See trailer/README.md.
+namespace contact
+
+priv const INK: ui.Color = ui.Color.srgb(10u8, 10u8, 12u8, 1.0)
+priv const CARD: ui.Color = ui.Color.srgb(24u8, 24u8, 28u8, 1.0)
+priv const EDGE: ui.Color = ui.Color.srgb(52u8, 51u8, 56u8, 1.0)
+priv const DULL: ui.Color = ui.Color.srgb(150u8, 146u8, 138u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(244u8, 238u8, 224u8, 1.0)
+/// The accent. It appears only where something makes contact.
+priv const BLOOD: ui.Color = ui.Color.srgb(238u8, 70u8, 62u8, 1.0)
+
+priv const MONO: u8 = 40u8
+priv const POSTER: u8 = 41u8
+priv const MONO_FILE: str = "assets/fonts/ibm-plex-mono-400.ttf"
+priv const POSTER_FILE: str = "assets/fonts/anton.ttf"
+
+priv const COMMAND: str = "sonde scrape https://example.com"
+priv const BLANK: str = "—"
+/// Tiles the grid can draw: 12 x 12. A larger measured count still prints in full.
+priv const TILE_CAP: u64 = 144
+
+// ── One clock. Picture and sound both read beats from here ─────────────────────────────────────
+
+priv const FILM_END: u64 = 72
+priv const TOUCH: u64 = 10
+priv const TOUCH_AGAIN: u64 = 66
+priv const CUTS: [u64; 7] = [6, 14, 24, 34, 48, 56, 64]
+priv const SWAPS: [u64; 3] = [26, 28, 30]
+priv const GROWS: [u64; 3] = [36, 38, 40]
+priv const WAYS: [u64; 4] = [57, 58, 59, 60]
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+priv fn at(beat: u64) -> u64 { clock().beat_ns(beat) }
+
+/// When key `i` of the command goes down: 52 ms apart with a small fixed swing.
+priv fn key_ns(i: u64) -> u64 { at(1) + bloodshot.ms(52 * i + (i * 7) % 5 * 6) }
+
+/// 0 before `on`, 1 from 100 ms after it. Brightness only, never position.
+priv fn rise(t: u64, on: u64) -> f32 { bloodshot.ramp(t, on, bloodshot.ms(100)) }
+
+/// Fast arrival that is at rest `ms` after `on`.
+priv fn settle(t: u64, on: u64, ms: u64) -> f32 {
+    bloodshot.curve_window(t, on, bloodshot.ms(ms), bloodshot.Ease.snap())
+}
+
+// ── Figures ────────────────────────────────────────────────────────────────────────────────────
+
+/// One benchmark slot, already formatted. `text` is the number exactly as the runner wrote it.
+priv struct Figure {
+    text: str
+    unit: str
+    /// Where the number comes from, printed under it.
+    source: str
+    count: u64
+}
+
+priv struct Figures {
+    markdown: Figure
+    sessions: Figure
+    size: Figure
+}
+
+/// What the command line decides, before any file is read.
+priv struct Settings {
+    results: str
+    preview: bool
+    markdown: str
+    sessions: str
+    size: str
+    camera_drift: f32
+}
+
+priv fn slot_param(mut p: bloodshot.FilmParams, name: str, help: str) -> str fails { bloodshot.Error } {
+    p.text(bloodshot.TextParam { name: name.clone(), domain: .Edit, initial: "", max_bytes: 12, help: help.clone() })?
+}
+
+priv fn settings(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let results = p.text(bloodshot.TextParam {
+        name: "results", domain: .Edit, initial: "bench/results.json", min_bytes: 1, max_bytes: 512
+        help: "Path of the benchmark results file"
+    })?
+    let slots = p.choice(bloodshot.ChoiceParam {
+        name: "slots", domain: .Edit, initial: "measured", choices: ["measured", "preview"]
+        help: "measured stops on a missing figure; preview prints a dash and the slot name"
+    })?
+    let markdown = slot_param(mut p, "html_to_md_p50", "Median HTML to Markdown time in ms, instead of the results file")?
+    let sessions = slot_param(mut p, "sessions", "Concurrent sessions that passed the task, instead of the results file")?
+    let size = slot_param(mut p, "binary_mb", "Stripped release binary in MB, instead of the results file")?
+    let drift = p.float(bloodshot.FloatParam {
+        name: "camera_drift", domain: .Camera, initial: 1.0, min: 0.0, max: 2.0
+        help: "Length of the push in both 3D shots; 0 locks the camera"
+    })?
+    Settings { results, preview: slots == "preview", markdown, sessions, size, camera_drift: drift.to_f32() }
+}
+
+priv fn bad(detail: str) -> bloodshot.Error { bloodshot.err(bloodshot.ErrorKind.Cli, detail) }
+
+priv fn number(name: str, text: str) -> f64 fails { bloodshot.Error } {
+    let n = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => fail bad("$name: '$text' is not a number")
+    }
+    if !std.f64.is_finite(n) || n <= 0.0 { fail bad("$name: expected a positive number, got '$text'") }
+    n
+}
+
+priv fn json_text(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Number { value } => .Some(value.text.clone())
+        std.json.Value.Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// The text at `measurements.<name>.<field>`, or `.None` when any step is absent or null.
+priv fn measured(root: std.json.Value, name: str, field: str) -> Option<str> {
+    try { json_text(root.get("measurements")?.get(name)?.get(field)?) } catch { _ => .None }
+}
+
+priv fn figure(root: Option<std.json.Value>, set: str, name: str, unit: str, preview: bool) -> Figure fails { bloodshot.Error } {
+    let whole = name == "sessions"
+    let from_file: Option<str> = match root {
+        .Some(doc) => measured(doc, name, "value")
+        .None => .None
+    }
+    if set.len == 0 && from_file.is_none() {
+        if !preview {
+            fail bad("$name is not measured. Run the benchmark (bench/README.md), pass --set $name=VALUE, or use --set slots=preview")
+        }
+        return Figure { text: BLANK, unit: unit.clone(), source: "benchmark slot: $name", count: 16 }
+    }
+    let text = if set.len > 0 { set.clone() } else { from_file ?? "" }
+    let n = number(name, text)?
+    if whole && n != std.f64.floor(n) { fail bad("sessions: expected a whole number, got '$text'") }
+    let source = if set.len > 0 { "set on the command line: $name" } else {
+        let samples = match root {
+            .Some(doc) => measured(doc, name, "samples") ?? "?"
+            .None => "?"
+        }
+        let noun = if samples == "1" { "sample" } else { "samples" }
+        "bench/results.json: $name, $samples $noun"
+    }
+    Figure { text, unit: unit.clone(), source, count: n.to_u64() }
+}
+
+/// Read once while the film is built. `draw` never touches a file.
+priv fn figures(s: Settings) -> Figures needs { std.sys.Fs } fails { bloodshot.Error } {
+    let all_set = s.markdown.len > 0 && s.sessions.len > 0 && s.size.len > 0
+    let root: Option<std.json.Value> = .None
+    if !all_set {
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(s.results)?) } catch { _ => .None }
+        match text {
+            .Some(body) => {
+                let doc = try { std.json.decode<std.json.Value>(body)? } catch {
+                    std.json.Bad { at, expected, .. } => fail bad("${s.results}: invalid JSON at byte $at (expected $expected)")
+                }
+                let status = try { json_text(doc.get("status")?) ?? "" } catch { _ => "" }
+                if status == "measured" { root = .Some(doc) }
+                else if !s.preview { fail bad("${s.results}: status is '$status', expected 'measured'") }
+            }
+            .None => if !s.preview { fail bad("cannot read ${s.results}; pass --set results=PATH") }
+        }
+    }
+    Figures {
+        markdown: figure(root, s.markdown, "html_to_md_p50", "ms", s.preview)?
+        sessions: figure(root, s.sessions, "sessions", "", s.preview)?
+        size: figure(root, s.size, "binary_mb", "MB", s.preview)?
+    }
+}
+
+// ── The set: a probe, a sheet of dark glass, a page under its surface ──────────────────────────
+
+/// One printed line of the page: left edge, depth from the far edge, width and thickness.
+@derive(Copy)
+priv struct Line { x: f32, z: f32, w: f32, h: f32 }
+
+priv const PAGE: [Line; 15] = [
+    Line { x: -1.30, z: -1.62, w: 1.55, h: 0.150 }, Line { x: -1.30, z: -1.32, w: 0.80, h: 0.060 }
+    Line { x: -1.30, z: -0.98, w: 2.60, h: 0.052 }, Line { x: -1.30, z: -0.82, w: 2.44, h: 0.052 }
+    Line { x: -1.30, z: -0.66, w: 2.55, h: 0.052 }, Line { x: -1.30, z: -0.50, w: 1.35, h: 0.052 }
+    Line { x: -1.30, z: -0.16, w: 1.05, h: 0.095 }, Line { x: -1.30, z: 0.10, w: 2.52, h: 0.052 }
+    Line { x: -1.30, z: 0.26, w: 2.60, h: 0.052 }, Line { x: -1.30, z: 0.42, w: 2.20, h: 0.052 }
+    Line { x: -1.30, z: 0.58, w: 2.48, h: 0.052 }, Line { x: -1.30, z: 0.92, w: 0.92, h: 0.095 }
+    Line { x: -1.30, z: 1.18, w: 2.58, h: 0.052 }, Line { x: -1.30, z: 1.34, w: 2.35, h: 0.052 }
+    Line { x: -1.30, z: 1.50, w: 1.60, h: 0.052 }
+]
+
+@derive(Copy)
+priv struct Props {
+    probe: bloodshot.MeshId
+    collar: bloodshot.MeshId
+    sheet: bloodshot.MeshId
+    line: bloodshot.MeshId
+    sweep: bloodshot.MeshId
+    card: bloodshot.MeshId
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p(radius: f32, height: f32) -> bloodshot.Profile3D { bloodshot.profile3d(radius, height) }
+
+priv fn props(mut g: bloodshot.Geometry3D) -> Props {
+    // Ground tip at the origin, long cone, shoulder, shaft, cap.
+    let probe = bloodshot.Mesh3D.lathe_profile([
+        p(0.0, 0.0), p(0.010, 0.004), p(0.016, 0.018), p(0.060, 0.42), p(0.074, 0.50)
+        p(0.128, 0.56), p(0.136, 0.58), p(0.136, 2.90), p(0.124, 2.94), p(0.0, 2.94)
+    ], bloodshot.LatheOptions { segments: 96u32, crease_deg: 28.0 })
+    Props {
+        probe: g.add(probe)
+        collar: g.add(bloodshot.Mesh3D.ring(0.134, 0.152, 0.05, 0.006, 96))
+        sheet: g.add(bloodshot.Mesh3D.slab(v(3.3, 0.12, 4.0), 0.035))
+        line: g.add(bloodshot.Mesh3D.slab(v(1.0, 1.0, 1.0), 0.0))
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(30.0, 10.0, -8.0, 3.6, 12.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+}
+
+/// One 3D shot: when it starts, when the tip lands, and where the camera travels.
+@derive(Copy)
+priv struct Take {
+    start: u64
+    hit: u64
+    end: u64
+    eye0: bloodshot.V3
+    eye1: bloodshot.V3
+    aim: bloodshot.V3
+    key: u64
+}
+
+priv fn hero() -> Take {
+    Take {
+        start: at(6), hit: at(TOUCH), end: at(14), key: 411u64
+        eye0: v(-2.55, 1.95, 4.70), eye1: v(-1.95, 1.62, 3.95), aim: v(0.0, 0.18, 0.0)
+    }
+}
+
+priv fn reprise() -> Take {
+    // Closer, from the other side. The camera stops at beat 68 so the end card is still.
+    Take {
+        start: at(64), hit: at(TOUCH_AGAIN), end: at(68), key: 977u64
+        eye0: v(1.75, 1.30, 3.05), eye1: v(1.42, 1.12, 2.62), aim: v(-0.62, 0.40, 0.0)
+    }
+}
+
+priv fn camera(k: Take, t: u64, drift: f32) -> bloodshot.Camera3D {
+    let u = bloodshot.ramp(t, k.start, k.end - k.start)
+    // Starts moving on the cut, brakes into rest: no slow start under a cut.
+    let e = (1.0 - (1.0 - u) * (1.0 - u)) * drift
+    let eye = k.eye0.add(k.eye1.sub(k.eye0).mul(e))
+    let distance = v(0.0, 0.0, 0.0).sub(eye).dot(k.aim.sub(eye).unit())
+    bloodshot.Camera3D.photograph(eye, k.aim, distance, 0.24, 0.42, 4.0)
+}
+
+/// Height of the tip above the glass. Speed builds all the way into the stop.
+priv fn gap(k: Take, t: u64) -> f32 {
+    let u = bloodshot.ramp(t, k.start, k.hit - k.start)
+    1.55 * (1.0 - u * u)
+}
+
+/// The light runs outward from the tip: how lit a point `d` away from it is.
+priv fn lit(k: Take, t: u64, d: f32) -> f32 {
+    let front = 3.2 * settle(t, k.hit, 1100)
+    ui.clamp01((front - d) * 2.4) * rise(t, k.hit)
+}
+
+priv fn expose(s0: Props, mut s: bloodshot.Scene3D, k: Take, t: u64, close: u64, drift: f32) {
+    s.begin_shutter(camera(k, t, drift), camera(k, close, drift), bloodshot.Trace3D {
+        spp: 64u32, bounces: 6u32, sample_key: .Some(k.key), denoise_passes: 3u32, coverage_filter: 0.62
+        environment: v(0.010, 0.011, 0.014), exposure: 1.1
+    })
+    s.instance(s0.sweep, bloodshot.Transform3D.at(v(0.0, -0.125, 0.0)), bloodshot.Material3D {
+        albedo: v(0.014, 0.014, 0.017), roughness: 0.72
+    })
+    // A coated dark solid, not refracting glass: it stays clean at low sample counts.
+    let glass = bloodshot.Material3D {
+        albedo: v(0.006, 0.006, 0.008), roughness: 0.34, clearcoat: 1.0, coat_roughness: 0.06, coat_ior: 1.52
+    }
+    s.instance(s0.sheet, bloodshot.Transform3D.at(v(0.0, -0.06, 0.0)), glass)
+
+    for i in 0..15 {
+        let l = PAGE[i]
+        let cx = l.x + l.w * 0.5
+        // Distance to the nearest point of the line, so each one lights from the tip outward.
+        let nx = std.num.clamp<f32>(0.0, l.x, l.x + l.w)
+        let on = lit(k, t, std.f32.sqrt(nx * nx + l.z * l.z))
+        let glow = v(1.0, 0.90, 0.74).mul(2.1 * on)
+        let pose = bloodshot.Transform3D.at(v(cx, 0.0006, l.z)).scaled(l.w, 0.002, l.h)
+        s.instance(s0.line, pose, bloodshot.Material3D { emission: glow, ..glass.clone() })
+    }
+
+    // Lean toward the camera, turning about the tip so contact stays at the origin.
+    let axis = v(-0.17, 1.0, -0.12).unit()
+    let open = bloodshot.Transform3D.align_y(axis.mul(gap(k, t)), axis)
+    let shut = bloodshot.Transform3D.align_y(axis.mul(gap(k, close)), axis)
+    s.moving_instance_trs(s0.probe, open, shut, bloodshot.Material3D {
+        albedo: v(0.60, 0.61, 0.64), metallic: 1.0, roughness: 0.19
+    })
+    let band = v(0.0, 0.74, 0.0)
+    s.moving_instance_trs(s0.collar,
+        bloodshot.Transform3D { origin: open.point(band), ..open }, bloodshot.Transform3D { origin: shut.point(band), ..shut },
+        bloodshot.Material3D { albedo: v(0.05, 0.05, 0.055), metallic: 1.0, roughness: 0.42 })
+
+    let up = v(0.0, 1.0, 0.0)
+    s.area_light(s0.card, v(-3.1, 4.3, 1.4), v(0.0, 0.5, 0.0), up, 2.2, 3.6, v(64.0, 60.0, 52.0))
+    s.area_light(s0.card, v(3.2, 2.7, -2.9), v(0.0, 0.7, 0.0), up, 0.7, 3.2, v(44.0, 52.0, 66.0))
+    let spark = rise(t, k.hit) * (0.16 + 0.84 * bloodshot.flash(t, k.hit, bloodshot.ms(700)))
+    if spark > 0.0 {
+        s.point_light(s0.card, bloodshot.PointLight3D {
+            position: v(-0.05, 0.10, 0.12), softening2: 0.0009, intensity: v(2.6, 0.20, 0.14).mul(spark)
+        })
+    }
+}
+
+// ── 2D helpers ─────────────────────────────────────────────────────────────────────────────────
+
+/// Both measured faces. Anton sets figures and titles, Plex Mono everything a machine reads.
+priv struct Faces { mono: bloodshot.FaceTable, poster: bloodshot.FaceTable }
+
+priv fn alpha(c: ui.Color, a: f32) -> ui.Color { bloodshot.with_alpha(c, c.a * ui.clamp01(a)) }
+
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, r: ui.Rect, radius: f32, fill: ui.Color, border: ui.Color) {
+    let _ = bloodshot.draw_panel_spec(mut v, key, r, bloodshot.PanelSpec { radius, fill, border, border_w: 1.0 })
+}
+
+priv fn set(f: bloodshot.FaceTable, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage,
+            key: str, text: str, x: f32, y: f32, pt: f32, ink: ui.Color) {
+    f.draw_text(mut v, mut stage, key, text, x, y, pt, ink, 0.0, 0)
+}
+
+priv fn centered(f: bloodshot.FaceTable, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage,
+                 key: str, text: str, y: f32, pt: f32, ink: ui.Color) {
+    set(f, mut v, mut stage, key, text, 480.0 - f.advance(text, pt) * 0.5, y, pt, ink)
+}
+
+/// A figure, its unit and where it came from. The digits land on `lock`; the unit is already there.
+priv fn show_figure(faces: Faces, fig: Figure, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage,
+                    key: str, t: u64, on: u64, lock: u64, cx: f32, y: f32, pt: f32) {
+    let w = faces.poster.advance(fig.text, pt)
+    let unit_pt = pt * 0.34
+    let unit_w = if fig.unit.len == 0 { 0.0 } else { faces.poster.advance(fig.unit, unit_pt) + pt * 0.12 }
+    let x = cx - (w + unit_w) * 0.5
+    let settled = settle(t, on, (lock - on) / 1_000_000)
+    let ink = bloodshot.mix_color(PAPER, BLOOD, bloodshot.flash(t, lock, bloodshot.ms(420)))
+    set(faces.poster, mut v, mut stage, "${key}_n", fig.text, x, y + 34.0 * (1.0 - settled), pt, alpha(ink, rise(t, on)))
+    if fig.unit.len > 0 {
+        set(faces.poster, mut v, mut stage, "${key}_u", fig.unit, x + w + pt * 0.12, y + (pt - unit_pt) * 1.10, unit_pt, alpha(DULL, rise(t, on)))
+    }
+    let src_w = faces.mono.advance(fig.source, 11.0)
+    set(faces.mono, mut v, mut stage, "${key}_s", fig.source, cx - src_w * 0.5, 506.0, 11.0, alpha(DULL, rise(t, lock)))
+}
+
+// ── Shot 1 · the command ───────────────────────────────────────────────────────────────────────
+
+priv fn shot_command(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let pt: f32 = 26.0
+    let x = 480.0 - r.faces.mono.advance("$ $COMMAND", pt) * 0.5
+    let start = x + r.faces.mono.advance("$ ", pt)
+    set(r.faces.mono, mut v, mut stage, "prompt", "$", x, 252.0, pt, DULL)
+    let typed: u64 = 0
+    while typed < COMMAND.len && key_ns(typed) <= t { typed += 1 }
+    if typed > 0 { set(r.faces.mono, mut v, mut stage, "command", COMMAND[0..typed], start, 252.0, pt, alpha(PAPER, rise(t, key_ns(0)))) }
+    // Enter lands on beat 5: the caret goes out and everything stops.
+    let lamp = 1.0 - rise(t, at(5))
+    let caret = lamp * lamp
+    if caret > 0.0 {
+        let cx = start + r.faces.mono.edge(COMMAND, typed, pt) + 2.0
+        let _ = bloodshot.draw_panel_spec(mut v, "caret", ui.Rect.new(cx, 254.0, 13.0, 29.0), bloodshot.PanelSpec { fill: alpha(PAPER, caret) })
+    }
+}
+
+// ── Shot 3 · HTML to Markdown ──────────────────────────────────────────────────────────────────
+
+priv const MARKDOWN: [str; 9] = [
+    "# Example Domain", "", "This domain is for use in", "documentation examples", "without needing permission."
+    "", "[Learn more](https://", "  iana.org/domains/", "  example)"
+]
+priv const BARS: [f32; 9] = [190.0, 0.0, 246.0, 214.0, 252.0, 0.0, 206.0, 180.0, 96.0]
+
+priv fn shot_markdown(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    for i in 0..9 {
+        if MARKDOWN[i].len == 0 { continue }
+        let y = 142.0 + 28.0 * i.to_f32()
+        // Top to bottom, 60 ms apart. The bar is gone before its line of text arrives.
+        let turn = at(15) + bloodshot.ms(60 * i)
+        let bar = 1.0 - rise(t, turn)
+        let h: f32 = if i == 0 { 15.0 } else { 7.0 }
+        let rect = ui.Rect.new(72.0, y + 12.0 - h * 0.5, BARS[i], h)
+        if bar > 0.0 { let _ = bloodshot.draw_panel_spec(mut v, "bar$i", rect, bloodshot.PanelSpec { fill: alpha(PAPER, bar * 0.8) }) }
+        let ink = if i == 0 { PAPER } else { DULL }
+        set(r.faces.mono, mut v, mut stage, "md$i", MARKDOWN[i], 72.0, y, 16.0, alpha(ink, rise(t, turn + bloodshot.ms(110))))
+    }
+    show_figure(r.faces, r.figures.markdown, mut v, mut stage, "md", t, at(17), at(18), 676.0, 150.0, 132.0)
+    let label = "HTML to Markdown, median, local"
+    let w = r.faces.mono.advance(label, 16.0)
+    set(r.faces.mono, mut v, mut stage, "md_label", label, 676.0 - w * 0.5, 342.0, 16.0, alpha(PAPER, rise(t, at(18))))
+}
+
+// ── Shot 4 · three SDKs, one changed argument ──────────────────────────────────────────────────
+
+/// `call` up to the opening quote is the client's own code. Only the URL turns over.
+priv struct Swap { name: str, call: str, old: str, new: str }
+
+priv fn swaps() -> Vec<Swap> {
+    let here = "http://localhost:7317\")"
+    [
+        Swap { name: "Tavily", call: "TavilyClient(api_base_url=\"", old: "https://api.tavily.com\")", new: here.clone() }
+        Swap { name: "Firecrawl v2", call: "Firecrawl(api_url=\"", old: "https://api.firecrawl.dev\")", new: here.clone() }
+        Swap { name: "Browserbase v1", call: "Browserbase(base_url=\"", old: "https://api.browserbase.com\")", new: here.clone() }
+    ]
+}
+
+priv fn shot_swaps(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    for i in 0..3 {
+        let s = r.swaps[i]
+        let hit = at(SWAPS[i])
+        let y = 74.0 + 98.0 * i.to_f32()
+        let on = rise(t, hit)
+        let spark = on * bloodshot.flash(t, hit, bloodshot.ms(500))
+        box(mut v, "card$i", ui.Rect.new(130.0, y, 700.0, 80.0), 10.0, CARD, bloodshot.mix_color(EDGE, BLOOD, spark))
+        set(r.faces.mono, mut v, mut stage, "name$i", s.name, 152.0, y + 13.0, 13.0, DULL)
+        set(r.faces.mono, mut v, mut stage, "call$i", s.call, 152.0, y + 38.0, 18.0, PAPER)
+        let x = 152.0 + r.faces.mono.advance(s.call, 18.0)
+        // The old URL leaves before the beat; the new one is seated on it.
+        let out = bloodshot.ramp(t, hit - bloodshot.ms(200), bloodshot.ms(90))
+        let seat = settle(t, hit - bloodshot.ms(100), 100)
+        if out < 1.0 { set(r.faces.mono, mut v, mut stage, "old$i", s.old, x, y + 38.0, 18.0, alpha(DULL, 1.0 - out)) }
+        let hot = bloodshot.mix_color(PAPER, BLOOD, spark)
+        set(r.faces.mono, mut v, mut stage, "new$i", s.new, x, y + 38.0 + 9.0 * (1.0 - seat), 18.0,
+            alpha(hot, bloodshot.ramp(t, hit - bloodshot.ms(100), bloodshot.ms(100))))
+    }
+    centered(r.faces.poster, mut v, mut stage, "stays", "Your code stays.", 408.0, 54.0, alpha(PAPER, rise(t, at(32))))
+}
+
+// ── Shot 5 · the session grid ──────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Cell { x: f32, y: f32, ring: u32 }
+
+/// Cells of a 12 x 12 grid from the centre outward, so 1, 4, 16 and N always nest.
+priv fn cells() -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for ring in 0u32..6u32 {
+        // Middle of each side first, corners last, so any count stays balanced.
+        let far = ring.to_f32() + 0.5
+        for k in 0u32..(ring + 1u32) {
+            let near = k.to_f32() + 0.5
+            for sy in [-1.0f32, 1.0] { for sx in [-1.0f32, 1.0] { out.push(Cell { x: sx * near, y: sy * far, ring }) } }
+            if k < ring { for sy in [-1.0f32, 1.0] { for sx in [-1.0f32, 1.0] { out.push(Cell { x: sx * far, y: sy * near, ring }) } } }
+        }
+    }
+    out
+}
+
+/// Tiles on screen after step `i` of the build-up; never more than were measured.
+priv fn shown(total: u64, i: u64) -> u64 {
+    let n: u64 = if i == 0 { 1 } else if i == 1 { 4 } else if i == 2 { 16 } else { total }
+    std.num.min<u64>(std.num.min<u64>(n, total), TILE_CAP)
+}
+
+/// Grid cells across the frame for `n` tiles: 1, then the smallest even square that holds them.
+priv fn across(n: u64) -> f32 {
+    if n <= 1 { return 1.0 }
+    let side: u64 = 2
+    while side * side < n { side += 2 }
+    side.to_f32()
+}
+
+priv const GRID_H: f32 = 372.0
+priv const GRID_X: f32 = 480.0
+priv const GRID_Y: f32 = 222.0
+/// The tile a person takes over: a cell of the innermost ring.
+priv const TAKEN: u64 = 0
+
+priv fn blend(a: ui.Rect, b: ui.Rect, u: f32) -> ui.Rect {
+    ui.Rect.new(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.w + (b.w - a.w) * u, a.h + (b.h - a.h) * u)
+}
+
+/// One browser tile: a frame, an address bar and three lines of page.
+priv fn tile(mut v: ui.View<bloodshot.PreviewMsg>, i: u64, r: ui.Rect, a: f32, border: ui.Color) {
+    if a <= 0.004 { return }
+    box(mut v, "tile$i", r, std.num.min<f32>(8.0, r.h * 0.06), alpha(CARD, a), alpha(border, a))
+    let ink = alpha(DULL, a * 0.55)
+    let pad = r.w * 0.07
+    let rows: [f32; 4] = [0.86, 0.52, 0.80, 0.66]
+    for k in 0..4 {
+        let y = if k == 0 { 0.10 } else { 0.22 + 0.17 * k.to_f32() }
+        let bar = ui.Rect.new(r.x + pad, r.y + r.h * y, r.w * rows[k], r.h * 0.055)
+        let _ = bloodshot.draw_panel_spec(mut v, "tile${i}_$k", bar, bloodshot.PanelSpec { fill: ink })
+    }
+}
+
+priv fn grid_rect(r: Contact, i: u64, side: f32, nudge: f32) -> ui.Rect {
+    let c = r.cells[i]
+    let h = GRID_H / side
+    let w = h * 1.6
+    let x = GRID_X + (c.x + nudge) * w
+    let y = GRID_Y + (c.y + nudge) * h
+    ui.Rect.new(x - w * 0.46, y - h * 0.46, w * 0.92, h * 0.92)
+}
+
+priv fn shot_sessions(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let total = r.figures.sessions.count
+    // `nudge` centres the first tile while it is alone; the grid itself has no middle cell.
+    let side = across(shown(total, 0))
+    let nudge: f32 = 0.5
+    for g in 0..3 {
+        // The view pulls back first, so the new tiles land on the beat inside the frame.
+        let u = settle(t, at(GROWS[g]) - bloodshot.ms(150), 420)
+        side = side + (across(shown(total, g + 1)) - side) * u
+        if g == 0 && shown(total, 1) > 1 { nudge = 0.5 * (1.0 - u) }
+    }
+    let forward = settle(t, at(43), 480)
+    let click = at(44)
+    let front = ui.Rect.new(230.0, 58.0, 500.0, 312.0)
+    let last = shown(total, 3)
+    for n in 0..last {
+        // Draw the taken tile last so it sits on top.
+        let i = last - 1 - n
+        let born: u64 = if i < 1 { at(34) } else if i < 4 { at(GROWS[0]) } else if i < 16 { at(GROWS[1]) } else { at(GROWS[2]) }
+        let on = if i == TAKEN { 1.0 } else { rise(t, born) * (1.0 - 0.82 * bloodshot.ramp(t, at(43), bloodshot.ms(260))) }
+        let base = grid_rect(r, i, side, nudge)
+        if i == TAKEN {
+            tile(mut v, i, blend(base, front, forward), on, bloodshot.mix_color(EDGE, BLOOD, rise(t, click)))
+        } else {
+            tile(mut v, i, base, on, EDGE)
+        }
+    }
+
+    // The person: a cursor flies in, and its click lands on beat 44.
+    let fly = bloodshot.ramp(t, at(43), at(44) - at(43))
+    if fly > 0.0 {
+        let k = fly * fly
+        let sk = bloodshot.Sketch.new()
+        let press = rise(t, click - bloodshot.ms(50)) * (1.0 - bloodshot.ramp(t, click + bloodshot.ms(60), bloodshot.ms(120)))
+        bloodshot.draw_cursor(mut sk, bloodshot.CursorKind.Arrow, 800.0 - 300.0 * k, 470.0 - 250.0 * k, 1.7, press,
+                              bloodshot.ramp(t, click, bloodshot.ms(520)), BLOOD, ui.clamp01(fly * 5.0))
+        v.canvas("cursor", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => let _ = bloodshot.paint_sketch(sk, mut c) })
+    }
+
+    let handover = bloodshot.ramp(t, at(43), bloodshot.ms(100))
+    let count = rise(t, at(40)) * (1.0 - handover)
+    let line = "${r.figures.sessions.text} sessions. One machine."
+    centered(r.faces.poster, mut v, mut stage, "count", line, 432.0, 44.0, alpha(PAPER, count))
+    centered(r.faces.mono, mut v, mut stage, "count_s", r.figures.sessions.source, 506.0, 11.0, alpha(DULL, count))
+    centered(r.faces.poster, mut v, mut stage, "step", "Step in any time.", 418.0, 44.0, alpha(PAPER, rise(t, click)))
+    centered(r.faces.mono, mut v, mut stage, "step_s", "Agent connections close while a person drives.", 486.0, 14.0,
+             alpha(DULL, rise(t, at(45))))
+}
+
+// ── Shot 6 · one file ──────────────────────────────────────────────────────────────────────────
+
+priv fn shot_binary(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let row = ui.Rect.new(300.0, 96.0, 360.0, 44.0)
+    let u = bloodshot.ramp(t, at(48), at(50) - at(48))
+    let last = shown(r.figures.sessions.count, 3)
+    let side = across(last)
+    if u < 1.0 {
+        // Everything accelerates into the row and arrives together on beat 50.
+        for i in 0..last {
+            let from = grid_rect(r, i, side, 0.0)
+            let to = ui.Rect.new(480.0 - from.w * 0.1, 118.0 - from.h * 0.1, from.w * 0.2, from.h * 0.2)
+            tile(mut v, i, blend(from, to, u * u), 1.0 - bloodshot.ramp(t, at(50) - bloodshot.ms(150), bloodshot.ms(140)), EDGE)
+        }
+    }
+    let seated = rise(t, at(50) - bloodshot.ms(100))
+    box(mut v, "file", row, 8.0, alpha(CARD, seated), alpha(EDGE, seated))
+    centered(r.faces.mono, mut v, mut stage, "file_name", "-rwxr-xr-x  sonde", 107.0, 17.0, alpha(PAPER, seated))
+    show_figure(r.faces, r.figures.size, mut v, mut stage, "size", t, at(51), at(52), 480.0, 168.0, 150.0)
+    centered(r.faces.poster, mut v, mut stage, "one", "One binary.", 378.0, 44.0, alpha(PAPER, rise(t, at(53))))
+    centered(r.faces.mono, mut v, mut stage, "one_s", "Browser sessions use your Chromium.", 446.0, 15.0, alpha(DULL, rise(t, at(54))))
+}
+
+// ── Shot 7 · four ways in ──────────────────────────────────────────────────────────────────────
+
+priv const SURFACE: [str; 4] = ["CLI", "MCP", "REST", "CDP"]
+priv const EXAMPLE: [str; 4] = [
+    "sonde search \"rust http client\" --json", "sonde mcp", "POST /v2/scrape", "connect_over_cdp(session.connect_url)"
+]
+
+priv fn shot_surfaces(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    for i in 0..4 {
+        let on = at(WAYS[i])
+        let y = 96.0 + 88.0 * i.to_f32()
+        let x = 170.0 - 22.0 * (1.0 - settle(t, on, 300))
+        set(r.faces.poster, mut v, mut stage, "way$i", SURFACE[i], x, y, 52.0, alpha(PAPER, rise(t, on)))
+        set(r.faces.mono, mut v, mut stage, "how$i", EXAMPLE[i], 340.0, y + 22.0, 18.0, alpha(DULL, rise(t, on + bloodshot.ms(120))))
+    }
+}
+
+// ── Shot 8 · the end card ──────────────────────────────────────────────────────────────────────
+
+priv fn end_card(r: Contact, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    stage.plate_ground_full(INK)
+    let on = at(67)
+    set(r.faces.poster, mut v, mut stage, "sonde", "Sonde", 64.0, 58.0 + 12.0 * (1.0 - settle(t, on, 500)), 104.0, alpha(PAPER, rise(t, on)))
+    set(r.faces.mono, mut v, mut stage, "repo", "github.com/duozokker/sonde", 68.0, 200.0, 18.0, alpha(PAPER, rise(t, at(68))))
+}
+
+// ── The film ───────────────────────────────────────────────────────────────────────────────────
+
+pub struct Contact {
+    priv figures: Figures
+    priv faces: Faces
+    priv props: Props
+    priv swaps: Vec<Swap>
+    priv cells: Vec<Cell>
+    priv drift: f32
+}
+
+impl bloodshot.Painter for Contact {
+    fn draw(r: Contact, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let solid = (t >= at(6) && t < at(14)) || t >= at(64)
+        // 3D shots leave the root unfilled: the traced plate is the ground.
+        let ground = if solid { v.style(ui.Style {}) } else { v.style(ui.Style { bg: .Some(INK) }) }
+        v.stack("root", ui.Box { style: ground, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if solid {
+                let take = if t < at(14) { hero() } else { reprise() }
+                expose(r.props, mut stage.scene3d, take, t, t + bloodshot.sec(stage.shutter_s.to_f64()), r.drift)
+                stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                    log_contrast: 1.04, bloom_threshold: 1.2, bloom_intensity: 0.05, bloom_radius_px: 22.0
+                    star_intensity: 0.0, vignette: 0.18
+                })
+                if t >= at(64) { end_card(r, t, mut stage, mut v) }
+            } else {
+                stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+                if t < at(6) { shot_command(r, t, mut stage, mut v) }
+                else if t < at(24) { shot_markdown(r, t, mut stage, mut v) }
+                else if t < at(34) { shot_swaps(r, t, mut stage, mut v) }
+                else if t < at(48) { shot_sessions(r, t, mut stage, mut v) }
+                else if t < at(56) { shot_binary(r, t, mut stage, mut v) }
+                else { shot_surfaces(r, t, mut stage, mut v) }
+            }
+        }
+    }
+}
+
+/// Every sound names the picture that causes it. Silence elsewhere: no bed, no room tone.
+priv fn soundtrack() -> audio.Buffer {
+    let g = clock()
+    let s = audio.sfx.Track.new(at(FILM_END), 48000u32)
+    // 1: keys, then Enter.
+    for i in 0..COMMAND.len { s.key_press(key_ns(i), -0.25 + 0.5 * i.to_f32() / COMMAND.len.to_f32(), .Shimmer) }
+    s.key_press(at(5), 0.0, .Hero)
+    s.proof_stamp(at(5), .Shimmer)
+    // 2: contact.
+    s.add_anticipation_riser(g.beat_s(TOUCH), 0.36, -16.0)
+    s.add_cinema_impact(g.beat_s(TOUCH), 1.0, -4.0)
+    s.add_harmonic_tick(g.beat_s(TOUCH), 1174.66, 0.0, -15.0)
+    // 3: lines turn over, the figure locks.
+    for i in 0..9 { if MARKDOWN[i].len > 0 { s.cascade_tick(at(15) + bloodshot.ms(60 * i + 110), i, -0.4, .Bed) } }
+    s.lock_hit(at(18), 587.33, 0.3, .Accent)
+    // 4: three swaps, rising.
+    for i in 0..3 { s.add_harmonic_tick(g.beat_s(SWAPS[i]), [440.0f64, 523.25, 659.25][i], -0.3 + 0.3 * i.to_f32(), -13.0) }
+    s.proof_stamp(at(32), .Tactile)
+    // 5: the grid opens three times, then a click.
+    s.add_harmonic_tick(g.beat_s(34), 293.66, 0.0, -16.0)
+    for i in 0..3 {
+        s.whoosh(at(GROWS[i]), 300.0, 500.0, 1600.0 + 500.0 * i.to_f64(), -0.3, 0.3, .Bed)
+        s.add_harmonic_tick(g.beat_s(GROWS[i]), [349.23f64, 440.0, 587.33][i], 0.0, -14.0)
+    }
+    s.mouse_click(at(44), 0.1, 0.34)
+    s.add_harmonic_tick(g.beat_s(44), 880.0, 0.1, -14.0)
+    // 6: collapse into the row, then the heavy lock.
+    s.whoosh(at(48), 960.0, 2400.0, 320.0, 0.0, 0.0, .Shimmer)
+    s.proof_stamp(at(50), .Tactile)
+    s.add_cinema_impact(g.beat_s(52), 1.25, -9.0)
+    s.lock_hit(at(52), 440.0, 0.0, .Accent)
+    // 7: four quiet ticks.
+    for i in 0..4 { s.cascade_tick(at(WAYS[i]), i, -0.3 + 0.2 * i.to_f32(), .Tactile) }
+    // 8: the same contact, softer, with room to decay.
+    s.add_anticipation_riser(g.beat_s(TOUCH_AGAIN), 0.36, -20.0)
+    s.add_cinema_impact(g.beat_s(TOUCH_AGAIN), 1.0, -7.0)
+    s.add_harmonic_tick(g.beat_s(TOUCH_AGAIN), 1174.66, 0.0, -16.0)
+    s.master_clean(-20.0, -1.6)
+}
+
+priv fn face(path: str, slot: u8) -> bloodshot.FaceTable needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file(path, slot) { fail bad("cannot load $path; run the film from a Bloodshot checkout") }
+    match bloodshot.FaceTable.measure(slot) {
+        .Some(table) => table
+        .None => fail bad("cannot measure $path")
+    }
+}
+
+priv fn build(s: Settings, wav: str) -> bloodshot.Scene<Contact> needs { std.sys.Fs, std.sys.Env, bloodshot.TextHost } fails { bloodshot.Error } {
+    let numbers = figures(s)?
+    let faces = Faces { mono: face(MONO_FILE, MONO)?, poster: face(POSTER_FILE, POSTER)? }
+    let g = bloodshot.Geometry3D {}
+    let set = props(mut g)
+
+    let seq = bloodshot.Seq.new()
+    let names: [str; 8] = ["Command", "Contact", "Markdown", "Swap", "Sessions", "Binary", "Surfaces", "Reprise"]
+    let cuts: Vec<u64> = []
+    for i in 0..8 {
+        if i > 0 {
+            seq.seek(at(CUTS[i - 1]))
+            cuts.push(at(CUTS[i - 1]))
+        }
+        let _ = seq.beat(names[i])
+    }
+    seq.seek(at(FILM_END))
+
+    let clips: Vec<bloodshot.AudioClip> = []
+    if bloodshot.score_requested() {
+        bloodshot.write_wav_i16(wav, soundtrack())?
+        clips.push(bloodshot.AudioClip.single(wav))
+    }
+    bloodshot.Scene<Contact> {
+        title: "Contact", duration_ns: at(FILM_END), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60()
+        rig: Contact { figures: move numbers, faces: move faces, props: set, swaps: swaps(), cells: cells(), drift: s.camera_drift }
+        geometry: move g, audio: move clips, auto_glide: true, cuts: move cuts
+        fonts: [
+            bloodshot.FontSpec { slot: MONO, spec: MONO_FILE }
+            bloodshot.FontSpec { slot: POSTER, spec: POSTER_FILE }
+        ]
+        // Reading time after each landing, and the still end card.
+        holds: [
+            bloodshot.Span.new(at(5), at(6)), bloodshot.Span.new(at(19), at(24)), bloodshot.Span.new(at(33), at(34))
+            bloodshot.Span.new(at(41), at(43)), bloodshot.Span.new(at(46), at(48)), bloodshot.Span.new(at(55), at(56))
+            bloodshot.Span.new(at(61), at(64)), bloodshot.Span.new(at(69), at(FILM_END))
+        ]
+        // The grid zooms and the tile that comes forward are fast on purpose.
+        whips: [
+            bloodshot.Span.new(at(35), at(37)), bloodshot.Span.new(at(37), at(39)), bloodshot.Span.new(at(39), at(41))
+            bloodshot.Span.new(at(43), at(45)), bloodshot.Span.new(at(48), at(50))
+        ]
+    }
+}
+
+/// Run Contact with explicit film CLI arguments, writing its synthesized WAV to a temp file.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let chosen = settings(mut params)?
+        match params.finish()? {
+            .Some(opts) => {
+                let (pid, nonce) = std.sys.Fs.temp_seed("sonde-contact")
+                let wav = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "sonde-contact-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                bloodshot.run_scene_cli(build(chosen, wav)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Contact: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

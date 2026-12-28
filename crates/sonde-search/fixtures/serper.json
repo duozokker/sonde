@@ -1,0 +1,5 @@
+{"searchParameters": {"q": "tokio", "type": "search", "engine": "google"}, "organic": [
+  {"title": "Tokio", "link": "https://tokio.rs/", "snippet": "Tokio is an asynchronous runtime.", "date": "Jan 5, 2026", "position": 1},
+  {"title": "Tokio on Reddit", "link": "https://www.reddit.com/r/tokio/", "snippet": "Discussion", "position": 2},
+  {"title": "tokio crate", "link": "https://crates.io/crates/tokio", "snippet": "An event-driven platform", "position": 3}
+ ], "peopleAlsoAsk": [], "relatedSearches": [], "credits": 1}

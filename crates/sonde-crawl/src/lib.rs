@@ -1,0 +1,507 @@
+//! Scrape pipeline, crawl jobs and site maps.
+//!
+//! [`DefaultCrawler`] implements [`sonde_proto::Crawler`] on top of the engine
+//! traits. [`Crawler::scrape`] is the single scrape path: REST, MCP, the CLI and
+//! crawl jobs all go through the same fetch → escalate → extract pipeline.
+//!
+//! Jobs and their frontier live in SQLite (WAL). Proxy credentials and credential
+//! headers are kept in memory only; a job that needs them fails after a restart.
+//! Processes may share the database: each job is run by the one that holds its lease.
+//!
+//! ```no_run
+//! # fn build(fetcher: std::sync::Arc<dyn sonde_proto::Fetcher>,
+//! #          extractor: std::sync::Arc<dyn sonde_proto::Extractor>)
+//! #          -> sonde_proto::SondeResult<()> {
+//! let crawler = sonde_crawl::DefaultCrawler::builder(fetcher, extractor)
+//!     .data_dir("./data")
+//!     .build()?;
+//! # let _ = crawler; Ok(())
+//! # }
+//! ```
+
+mod discovery;
+mod job;
+mod map;
+mod politeness;
+mod robots;
+mod scrape;
+mod store;
+#[cfg(test)]
+mod tests;
+mod urls;
+
+pub use robots::{ROBOTS_AGENT, Robots};
+pub use urls::{dedup_key, normalize_url};
+
+use dashmap::DashMap;
+use politeness::{HostLimiter, Slots};
+use scrape::{Pipeline, millis};
+use sha2::{Digest, Sha256};
+use sonde_proto::{
+    BrowserPool, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest, Crawler, EgressGuard,
+    ErrorCode, Extractor, Fetcher, MapRequest, MapResponse, ScrapeRequest, ScrapeResponse,
+    SondeError, SondeResult, async_trait, new_id,
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Once},
+    time::{Duration, Instant},
+};
+use store::Store;
+use tokio::{
+    runtime::Handle,
+    sync::broadcast,
+    time::{MissedTickBehavior, interval, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use urls::Identity;
+
+/// Database file inside the data directory.
+pub const DATABASE_FILE: &str = "crawl.db";
+
+const MAX_PAGES: usize = 100_000;
+
+/// Also how soon a job cancelled by another process stops. Far below the lease, so that
+/// a busy machine does not lose its jobs.
+const HEARTBEAT: Duration = Duration::from_secs(2);
+const EVICT_EVERY: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+struct Settings {
+    cache_ttl: Duration,
+    cache_entries: usize,
+    host_delay: Duration,
+    max_crawl_delay: Duration,
+    per_host_concurrency: usize,
+    max_concurrency: usize,
+    max_pages: usize,
+    max_jobs: usize,
+    retention: Option<Duration>,
+    store_max_bytes: Option<u64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cache_ttl: Duration::ZERO,
+            cache_entries: 10_000,
+            host_delay: Duration::from_millis(100),
+            max_crawl_delay: Duration::from_secs(30),
+            per_host_concurrency: 4,
+            max_concurrency: 64,
+            max_pages: 64,
+            max_jobs: 8,
+            retention: None,
+            store_max_bytes: None,
+        }
+    }
+}
+
+/// Configures a [`DefaultCrawler`].
+#[must_use]
+pub struct CrawlerBuilder {
+    pipeline: Pipeline,
+    database: Option<PathBuf>,
+    settings: Settings,
+    resume: bool,
+}
+
+impl CrawlerBuilder {
+    /// Chromium for pages that need it. Without one, `render: auto` stays on HTTP.
+    pub fn browser(mut self, pool: Arc<dyn BrowserPool>) -> Self {
+        self.pipeline.browser = Some(pool);
+        self
+    }
+
+    /// Refuse forbidden targets before any work. The fetcher and the browser enforce
+    /// the SSRF policy themselves; this is the extra, early check.
+    pub fn egress(mut self, guard: Arc<dyn EgressGuard>) -> Self {
+        self.pipeline.egress = Some(guard);
+        self
+    }
+
+    /// Persist to `dir/crawl.db`. The default is an in-memory database.
+    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.database = Some(dir.into().join(DATABASE_FILE));
+        self
+    }
+
+    /// Reuse successful scrapes for `ttl`. Requests with custom headers or a proxy are
+    /// never cached, and crawl jobs always fetch fresh. Off by default.
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.settings.cache_ttl = ttl;
+        self
+    }
+
+    /// Minimum pause between crawl requests to one host. Default 100 ms.
+    pub fn host_delay(mut self, delay: Duration) -> Self {
+        self.settings.host_delay = delay;
+        self
+    }
+
+    /// Parallel requests per host in one job. Default 4.
+    pub fn per_host_concurrency(mut self, n: usize) -> Self {
+        self.settings.per_host_concurrency = n.max(1);
+        self
+    }
+
+    /// Pages fetched or extracted at the same time, by scrapes and all jobs together.
+    /// Default 64.
+    pub fn max_concurrent_pages(mut self, n: usize) -> Self {
+        self.settings.max_pages = n;
+        self
+    }
+
+    /// Jobs running at the same time; more stay `queued`. Default 8.
+    pub fn max_running_jobs(mut self, n: usize) -> Self {
+        self.settings.max_jobs = n;
+        self
+    }
+
+    /// Delete finished jobs after this many hours. 0, the default, keeps them. Only a
+    /// crawler that resumes jobs deletes any.
+    pub fn retention_hours(mut self, hours: u64) -> Self {
+        self.settings.retention =
+            (hours > 0).then(|| Duration::from_secs(hours.saturating_mul(3600)));
+        self
+    }
+
+    /// Delete the oldest finished jobs while all stored results together exceed this
+    /// many MiB. 0, the default, is unlimited. Only a crawler that resumes jobs deletes
+    /// any.
+    pub fn store_max_mb(mut self, mb: u64) -> Self {
+        self.settings.store_max_bytes = (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+        self
+    }
+
+    /// Whether to run unfinished jobs whose process is gone, now and later. Default true;
+    /// turn it off in one-shot processes that share a data directory with a server.
+    pub fn resume(mut self, resume: bool) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Open the database and resume unfinished jobs.
+    ///
+    /// Resuming needs a Tokio runtime.
+    pub fn build(mut self) -> SondeResult<DefaultCrawler> {
+        if self.resume && Handle::try_current().is_err() {
+            return Err(SondeError::internal(
+                "resuming crawl jobs needs a Tokio runtime",
+            ));
+        }
+        let store = Store::open(self.database.as_deref())?;
+        self.pipeline.slots = Slots::new(self.settings.max_pages);
+        let inner = Arc::new(Inner {
+            pipeline: self.pipeline,
+            store,
+            job_slots: Slots::new(self.settings.max_jobs),
+            limiter: HostLimiter::default(),
+            settings: self.settings,
+            active: DashMap::new(),
+            events: broadcast::channel(256).0,
+            shutdown: CancellationToken::new(),
+            heartbeat: Once::new(),
+        });
+        if self.resume {
+            inner.spawn_until_shutdown(Inner::adopt_jobs);
+            if inner.settings.retention.is_some() || inner.settings.store_max_bytes.is_some() {
+                inner.spawn_until_shutdown(Inner::evict_jobs);
+            }
+        }
+        Ok(DefaultCrawler { inner })
+    }
+}
+
+struct Active {
+    stop: CancellationToken,
+    /// The request as submitted, only when it holds credentials the database omits.
+    secrets: Option<CrawlRequest>,
+}
+
+struct Inner {
+    pipeline: Pipeline,
+    store: Store,
+    limiter: HostLimiter,
+    job_slots: Slots,
+    settings: Settings,
+    active: DashMap<String, Active>,
+    events: broadcast::Sender<CrawlJob>,
+    shutdown: CancellationToken,
+    /// Started with the first job.
+    heartbeat: Once,
+}
+
+impl Inner {
+    fn spawn(self: &Arc<Self>, id: String, secrets: Option<CrawlRequest>) {
+        let stop = self.shutdown.child_token();
+        self.active.insert(
+            id.clone(),
+            Active {
+                stop: stop.clone(),
+                secrets,
+            },
+        );
+        tokio::spawn(job::run(self.clone(), id, stop));
+        self.heartbeat
+            .call_once(|| self.spawn_until_shutdown(Self::keep_leases));
+    }
+
+    fn spawn_until_shutdown<F: Future<Output = ()> + Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(Arc<Self>) -> F,
+    ) {
+        tokio::spawn(
+            self.shutdown
+                .clone()
+                .run_until_cancelled_owned(work(self.clone())),
+        );
+    }
+
+    /// Keep our jobs ours, and stop those that somebody else ended or took over.
+    async fn keep_leases(self: Arc<Self>) {
+        let mut tick = interval(HEARTBEAT);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let ids: Vec<String> = self.active.iter().map(|a| a.key().clone()).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            match self.store.renew(ids).await {
+                Ok(lost) => lost.iter().for_each(|id| self.stop(id)),
+                Err(e) => tracing::warn!(code = %e.code, "cannot renew crawl leases"),
+            }
+        }
+    }
+
+    /// Run the jobs that other processes left behind.
+    async fn adopt_jobs(self: Arc<Self>) {
+        let mut tick = interval(HEARTBEAT);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match self.store.claim().await {
+                Ok(ids) => ids.into_iter().for_each(|id| self.spawn(id, None)),
+                Err(e) => tracing::warn!(code = %e.code, "cannot look for crawls to resume"),
+            }
+        }
+    }
+
+    async fn evict_jobs(self: Arc<Self>) {
+        let mut tick = interval(EVICT_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let Settings {
+            retention,
+            store_max_bytes,
+            ..
+        } = self.settings;
+        loop {
+            tick.tick().await;
+            if let Err(e) = self.store.evict(retention, store_max_bytes).await {
+                tracing::warn!(code = %e.code, "cannot delete old crawls");
+            }
+        }
+    }
+
+    fn stop(&self, id: &str) {
+        if let Some(active) = self.active.get(id) {
+            active.stop.cancel();
+        }
+    }
+
+    fn holds_secrets(&self, id: &str) -> bool {
+        self.active.get(id).is_some_and(|a| a.secrets.is_some())
+    }
+
+    fn secrets(&self, id: &str) -> Option<CrawlRequest> {
+        self.active.get(id).and_then(|a| a.secrets.clone())
+    }
+
+    fn forget(&self, id: &str) {
+        self.active.remove(id);
+    }
+}
+
+fn sitemap_conflict() -> SondeError {
+    SondeError::invalid("sitemap_only and ignore_sitemap exclude each other")
+        .with_fix("Set only one of them.")
+}
+
+/// The crawler behind `sonde`. Dropping it stops running jobs; they resume the next
+/// time a crawler opens the same database.
+pub struct DefaultCrawler {
+    inner: Arc<Inner>,
+}
+
+impl Drop for DefaultCrawler {
+    fn drop(&mut self) {
+        self.inner.shutdown.cancel();
+        if !self.inner.active.is_empty() {
+            self.inner.store.release();
+        }
+    }
+}
+
+impl DefaultCrawler {
+    /// Cancel every job this process is running. Without it, another process on the same
+    /// data directory finishes them.
+    pub async fn cancel_own(&self) {
+        let own: Vec<String> = self.inner.active.iter().map(|j| j.key().clone()).collect();
+        for id in own {
+            if let Err(e) = self.cancel(&id).await {
+                tracing::warn!(job = id, code = %e.code, "could not cancel a crawl");
+            }
+        }
+    }
+
+    pub fn builder(fetcher: Arc<dyn Fetcher>, extractor: Arc<dyn Extractor>) -> CrawlerBuilder {
+        CrawlerBuilder {
+            pipeline: Pipeline {
+                fetcher,
+                extractor,
+                browser: None,
+                egress: None,
+                slots: Slots::new(Settings::default().max_pages),
+            },
+            database: None,
+            settings: Settings::default(),
+            resume: true,
+        }
+    }
+
+    /// Cache identity, or `None` when the request must not be cached.
+    fn cache_key(&self, req: &ScrapeRequest) -> Option<String> {
+        if self.inner.settings.cache_ttl.is_zero()
+            || !req.options.headers.is_empty()
+            || req.options.proxy.is_some()
+        {
+            return None;
+        }
+        let encoded = serde_json::to_vec(req).ok()?;
+        Some(hex::encode(Sha256::digest(encoded)))
+    }
+}
+
+#[async_trait]
+impl Crawler for DefaultCrawler {
+    async fn scrape(&self, mut req: ScrapeRequest) -> SondeResult<ScrapeResponse> {
+        let started = Instant::now();
+        let inner = &self.inner;
+        inner.pipeline.check(&req.url, &req.options)?;
+        let key = self.cache_key(&req);
+        let ttl = inner.settings.cache_ttl;
+        if let Some(key) = &key {
+            match inner.store.cache_get(key, ttl).await {
+                Ok(Some(mut hit)) => {
+                    hit.elapsed_ms = millis(started.elapsed());
+                    return Ok(hit);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(code = %e.code, "scrape cache read failed"),
+            }
+        }
+        let budget = Duration::from_millis(req.options.timeout_ms);
+        let queued = Instant::now();
+        let slot = timeout(budget, inner.pipeline.slots.take())
+            .await
+            .map_err(|_| {
+                SondeError::new(ErrorCode::CapacityExhausted, "too many pages in progress")
+                    .with_fix("Retry later, or raise timeout_ms.")
+            })?;
+        req.options.timeout_ms -= millis(queued.elapsed()).min(req.options.timeout_ms);
+        let response = inner.pipeline.scrape(req, false, slot).await?.response;
+        if let Some(key) = key
+            && (200..300).contains(&response.status)
+            && !response.challenge.is_blocked()
+            && let Err(e) = inner
+                .store
+                .cache_put(key, response.clone(), ttl, inner.settings.cache_entries)
+                .await
+        {
+            tracing::warn!(code = %e.code, "scrape cache write failed");
+        }
+        Ok(response)
+    }
+
+    async fn start(&self, mut req: CrawlRequest) -> SondeResult<CrawlJob> {
+        let inner = &self.inner;
+        inner.pipeline.check(&req.url, &req.scrape)?;
+        // Nobody waits for the first page to learn this, so tell now.
+        if let (Some(guard), Some(proxy)) = (&inner.pipeline.egress, &req.scrape.proxy) {
+            guard.validate_proxy(proxy).await?;
+        }
+        if req.limit == 0 {
+            return Err(SondeError::invalid("limit must be at least 1"));
+        }
+        if req.sitemap_only && req.ignore_sitemap {
+            return Err(sitemap_conflict());
+        }
+        req.limit = req.limit.min(MAX_PAGES);
+        let identity = Identity::new(&inner.pipeline, &req);
+        req.url = identity.normalize(&req.url);
+        job::PathFilter::new(&req)?;
+
+        let job = CrawlJob {
+            id: new_id("crawl"),
+            status: CrawlJobStatus::Queued,
+            url: req.url.to_string(),
+            total: 1,
+            completed: 0,
+            failed: 0,
+            created_at: chrono::Utc::now(),
+            finished_at: None,
+            error: None,
+        };
+        inner
+            .store
+            .create_job(job.clone(), &req, identity.key(&req.url))
+            .await?;
+        let has_secrets = req
+            .scrape
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.has_credentials())
+            || req
+                .scrape
+                .headers
+                .iter()
+                .any(|(k, _)| scrape::is_credential_header(k));
+        inner.spawn(job.id.clone(), has_secrets.then_some(req));
+        Ok(job)
+    }
+
+    async fn job(&self, id: &str) -> SondeResult<CrawlJob> {
+        self.inner.store.job(id).await
+    }
+
+    async fn list(&self, limit: usize) -> SondeResult<Vec<CrawlJob>> {
+        self.inner.store.list(limit).await
+    }
+
+    async fn pages(&self, id: &str, cursor: Option<&str>, limit: usize) -> SondeResult<CrawlPage> {
+        self.inner.store.pages(id, cursor, limit).await
+    }
+
+    async fn cancel(&self, id: &str) -> SondeResult<CrawlJob> {
+        let inner = &self.inner;
+        // The coordinator announces its own jobs. It must find them terminal once it stops,
+        // so store first.
+        let ran_here = inner.active.contains_key(id);
+        let cancelled = inner.store.cancel_job(id).await?;
+        let job = inner.store.job(id).await?;
+        inner.stop(id);
+        if cancelled && !ran_here && !inner.active.contains_key(id) {
+            let _ = inner.events.send(job.clone());
+        }
+        Ok(job)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<CrawlJob> {
+        self.inner.events.subscribe()
+    }
+
+    async fn map(&self, req: MapRequest) -> SondeResult<MapResponse> {
+        map::run(&self.inner.pipeline, &self.inner.limiter, req).await
+    }
+}
