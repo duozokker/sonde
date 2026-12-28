@@ -43,8 +43,10 @@ agent. You can also read [the guide](docs/agent-setup.md) and do it by hand.
 
 | Job | How Sonde does it |
 |---|---|
-| **Search** | Asks several engines at once and merges their rankings. Needs no API key |
-| **Scrape** | Turns a page, PDF or Office file into Markdown. Lists images and contact details |
+| **Search** | Google's results in about a third of a second, without an API key. Other engines step in when needed |
+| **Find companies, jobs, places, products, ads and posts** | Asks registers, directories and platforms, and answers with typed fields. `sonde search "tax firms" --topic company --location Mannheim --max 1000` |
+| **Check a list of sites** | Says which ones use a product, with the page that proves it, or what a site is built with |
+| **Scrape** | Turns a page, PDF or Office file into Markdown. Reads public posts, videos and profiles from [large platforms](docs/platforms.md), and says so when a page needs a login |
 | **Crawl and map** | Follows a site or lists its URLs. Survives a restart, and can report only what changed since last time |
 | **Browser sessions** | Stay open for up to 30 days, with saved logins, a live view, and access for Playwright and Puppeteer |
 | **Takeover** | Hands the browser to a person for a login or a 2FA code. The agent is cut off meanwhile, and password fields are cleared before it returns |
@@ -52,14 +54,16 @@ agent. You can also read [the guide](docs/agent-setup.md) and do it by hand.
 Sonde first asks for a page over plain HTTP with the TLS fingerprint of a browser. It starts
 Chromium only when a page needs it, and then skips images, video and fonts.
 
-Search engines often refuse the addresses of datacenters. On a server, use the private
-SearXNG from the [Docker setup](docs/install.md#docker), a Brave or Serper key, or a proxy.
+Some sites refuse the addresses of datacenters, LinkedIn for one. On a server, set a
+residential proxy: Sonde uses it only after a site refused the direct request.
 
 ## Try it
 
 ```sh
 sonde scrape https://example.com
 sonde search "rust http client"
+sonde search "DATEV eG" --topic company
+sonde scrape https://example.com --format tech
 sonde map https://example.com
 sonde install                     # adds the MCP server to the agents on this machine
 ```
@@ -150,8 +154,14 @@ Sonde is one. It serves the Browserbase session API from your own machine, each 
 own Chromium. Playwright and Puppeteer connect as before.
 
 **Can I search the web from an agent without an API key?**
-Yes, `sonde search` needs none. Engines often turn servers in datacenters away; there, add
-SearXNG, a search key or a proxy.
+Yes, `sonde search` needs none, on a laptop and on a server. The results come from public
+result pages, which can change. To depend on them less, add SearXNG, a search key or a proxy.
+
+**Can it build a list of companies?**
+Yes. Ask for a trade and a town, and Sonde joins what registers, chambers, directories and
+OpenStreetMap know. For one website it reads the imprint and checks the VAT number. Lists are
+most complete in Germany, Switzerland, France and the UK. Revenue, shareholders and funding
+are not included. Business contacts are personal data too: you need a reason to keep them.
 
 **How does an agent get past a login or a 2FA code?**
 It asks for a takeover and gives you a link that works once. You sign in and press Finish. The
@@ -159,8 +169,9 @@ agent is disconnected in the meantime, password fields are cleared before it com
 continues in the same browser. [What this cannot protect against](docs/security-model.md).
 
 **Does Sonde send my data to anyone?**
-Pages are requested from the sites themselves and searches go to the search engines. Other
-services take part only if you set their key or switch them on.
+Pages are requested from the sites themselves. Searches go to the search engines, registers
+and platforms that answer them, and looking up a site's technology asks Google's public DNS.
+Other services take part only if you set their key or switch them on.
 
 ## Settings and security
 

@@ -327,7 +327,30 @@ pub async fn listen(state: ApiState) -> SocketAddr {
 pub type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub async fn ws(addr: SocketAddr, path: &str, token: Option<&str>) -> Result<Client, Error> {
+    open(addr, path, token, None).await
+}
+
+/// As a page of `origin` would.
+pub async fn ws_from(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    origin: &str,
+) -> Result<Client, Error> {
+    open(addr, path, token, Some(origin)).await
+}
+
+async fn open(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> Result<Client, Error> {
     let mut request = format!("ws://{addr}{path}").into_client_request()?;
+    if let Some(origin) = origin {
+        let origin = origin.parse().expect("header");
+        request.headers_mut().insert(header::ORIGIN, origin);
+    }
     if let Some(token) = token {
         request.headers_mut().insert(
             header::AUTHORIZATION,

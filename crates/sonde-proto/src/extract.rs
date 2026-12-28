@@ -101,6 +101,65 @@ pub struct SocialProfile {
     pub url: String,
 }
 
+/// Something a site is built with or runs on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tech {
+    pub name: String,
+    /// E.g. `CMS`, `Ecommerce`, `Analytics`, `Email`, `Hosting`.
+    pub categories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The piece of the page, header or DNS record that tells.
+    pub evidence: String,
+}
+
+/// Something to look for on a site, e.g. a product its owner may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signal {
+    pub name: String,
+    /// Any of these is proof, unless the text negates it. Words, hosts or parts of file
+    /// names, ignoring case: `acme`, `portal.acme.com`. `acme*` also finds `acmeSoft`.
+    /// `acme ~ payroll` needs both within a sentence or so. A prefix limits where to look:
+    /// `text:`, `link:`, `image:` (file name, alt text), `script:` (also frames and inline code), or `dns:`
+    /// for mail and name servers, which only this prefix asks. `logo:https://…/badge.png`
+    /// compares the site's pictures with that one, for badges without a telling name.
+    pub look_for: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Yes,
+    /// The pages were read and show nothing.
+    No,
+    /// Some page could not be read, so nobody can tell.
+    #[default]
+    Unclear,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignalAnswer {
+    pub name: String,
+    pub answer: Answer,
+    /// Of a yes: the page, where on it (`text`, `link`, …), and the proof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    /// Of an unclear: what kept us from an answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Pages read.
+    pub pages: usize,
+    /// Of a no: images whose name and alt text say nothing. One may show the product.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mute_images: Vec<String>,
+}
+
 /// Every string here is untrusted page content. Formats not requested are `None`/empty.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,7 +181,12 @@ pub struct ExtractedPage {
     pub attributes: Vec<AttributeValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contacts: Option<Contacts>,
-    /// Filled when a [`Source`](crate::Source) knows the site.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tech: Vec<Tech>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<SignalAnswer>,
+    /// From a [`Source`](crate::Source) that knows the site, or what the page itself states in
+    /// JSON-LD or microdata.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<crate::Record>,
     /// `og:*`, `twitter:*`, `canonical`, `lang`, …

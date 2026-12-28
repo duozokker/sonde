@@ -19,7 +19,7 @@ const MIN_COVERAGE_FACTOR: f64 = 0.9;
 const COPY_FACTOR: f64 = 0.7;
 /// Factor for the third page of one site, squared for the fourth, and so on.
 const SAME_SITE_FACTOR: f64 = 0.9;
-/// A snippet shorter than this is replaced by a longer one from another engine.
+/// A snippet shorter than this says too little to replace another one.
 const THIN_SNIPPET: usize = 40;
 
 /// Contribution of one engine that ranked a hit at `rank` (1-based).
@@ -191,8 +191,13 @@ pub(crate) fn fuse_allowed(
             } else if m.hit.title.is_empty() {
                 m.hit.title = hit.title;
             }
-            let (old, new) = (m.hit.snippet.len(), hit.snippet.len());
-            if new > old && (better || old < THIN_SNIPPET) || better && new >= THIN_SNIPPET {
+            // The text that says most about the query, and of two equals the much longer one.
+            let words = |text: &str| query.found_in(text).iter().filter(|f| **f).count();
+            let (old, new) = (words(&m.hit.snippet), words(&hit.snippet));
+            let longer = hit.snippet.len() > m.hit.snippet.len() * 3 / 2;
+            if hit.snippet.len() >= THIN_SNIPPET && (new > old || new == old && longer)
+                || m.hit.snippet.is_empty()
+            {
                 m.hit.snippet = hit.snippet;
             }
             if (secure, better) > (m.secure, false) {

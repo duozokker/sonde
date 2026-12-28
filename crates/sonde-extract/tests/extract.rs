@@ -187,6 +187,23 @@ fn open_graph_and_json_ld() {
 }
 
 #[test]
+fn records_from_both_notations_in_any_charset() {
+    let script = r#"<script type="application/ld+json">{"@type":"Product","name":"Schlüssel",
+        "offers":{"price":"3.50","priceCurrency":"EUR"}}</script>"#;
+    let markup = r#"<div itemscope itemtype="https://schema.org/Product"><b itemprop="name">Schlüssel</b>
+        <p itemprop="offers" itemscope><meta itemprop="price" content="3.50">
+        <meta itemprop="priceCurrency" content="EUR"></p></div>"#;
+    for body in [script, markup] {
+        let latin1: Vec<u8> = body.chars().map(|c| c as u8).collect();
+        let page = run(&request(latin1, Some("text/html; charset=iso-8859-1")));
+        assert_eq!(page.records.len(), 1, "{body}");
+        assert_eq!(page.records[0].title, "Schlüssel");
+        assert_eq!(page.records[0].fields["price"], 3.5);
+        assert_eq!(page.records[0].fields["currency"], "EUR");
+    }
+}
+
+#[test]
 fn images_come_from_where_the_page_keeps_them() {
     for (img, want) in [
         ("<img src='/blank.gif' data-src='/a.jpg'>", "/a.jpg"),

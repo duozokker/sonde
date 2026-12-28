@@ -81,7 +81,8 @@ fn normalize_escapes(s: &str) -> String {
                 rest = &tail[2..];
             }
             None => {
-                out.push('%');
+                // Escaped itself, or it could form a new escape with what follows.
+                out.push_str("%25");
                 rest = tail;
             }
         }
@@ -297,6 +298,12 @@ mod tests {
         assert!(!filter(&["docs.rs"], &[]).may_match("wikipedia.org"));
         assert!(!filter(&[], &["wikipedia.org"]).may_match("wikipedia.org"));
         assert!(filter(&[], &["en.wikipedia.org"]).may_match("wikipedia.org"));
+    }
+
+    #[test]
+    fn a_stray_percent_sign_does_not_make_new_escapes() {
+        let once = canonicalize_url("https://a.com/?%2%31").unwrap();
+        assert_eq!(canonicalize_url(&once).unwrap(), once);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Raw CDP relay between an agent and Chromium, cut the instant its lease is revoked.
 
 use crate::{
-    ApiResult, ApiState,
+    ApiResult, ApiState, SigningKey,
     auth::{constant_time_eq, is_operator, unauthorized},
     metrics::Gauge,
 };
@@ -40,7 +40,7 @@ enum Ended {
 }
 
 /// A closed channel means revoked, as `CdpLease` specifies.
-fn is_revoked(rx: &watch::Receiver<bool>) -> bool {
+pub(crate) fn is_revoked(rx: &watch::Receiver<bool>) -> bool {
     *rx.borrow() || rx.has_changed().is_err()
 }
 
@@ -54,14 +54,13 @@ fn revoked_error() -> SondeError {
         .with_fix("Wait for the takeover to finish, then reconnect.")
 }
 
-/// Whether the query carries the key that `POST /v1/sessions` handed out for `id`.
-fn has_signing_key(state: &ApiState, id: &str, query: &str) -> bool {
-    let Some(expected) = state.sessions().get(id).and_then(|m| m.signing_key.clone()) else {
-        return false;
-    };
+/// The key from `connectUrl` of session `id`, if the query carries it.
+fn signing_key(state: &ApiState, id: &str, query: &str) -> Option<SigningKey> {
+    let expected = state.sessions().get(id)?.signing_key.clone()?;
     url::form_urlencoded::parse(query.as_bytes())
         .find(|(k, _)| k == "signingKey")
-        .is_some_and(|(_, v)| constant_time_eq(v.as_bytes(), expected.expose().as_bytes()))
+        .is_some_and(|(_, v)| constant_time_eq(v.as_bytes(), expected.key.expose().as_bytes()))
+        .then_some(expected)
 }
 
 pub(crate) async fn connect(
@@ -71,9 +70,9 @@ pub(crate) async fn connect(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    if !is_operator(state.config(), &headers)
-        && !has_signing_key(&state, &id, query.as_deref().unwrap_or_default())
-    {
+    let is_operator = is_operator(state.config(), &headers);
+    let key = signing_key(&state, &id, query.as_deref().unwrap_or_default());
+    if !is_operator && key.is_none() {
         state
             .metrics()
             .auth_failures
@@ -86,6 +85,14 @@ pub(crate) async fn connect(
         Err(rejection) => return Ok(rejection.into_response()),
     };
     let lease = state.runtime().browser().acquire_cdp(&id).await?;
+    // Checked only now, so that a takeover in progress is reported as such.
+    if !is_operator && !key.is_some_and(|key| key.is_valid()) {
+        return Err(
+            SondeError::new(ErrorCode::Unauthorized, "a takeover ended this connectUrl")
+                .with_fix("Read the new one with GET /v1/sessions/{id}.")
+                .into(),
+        );
+    }
     let mut revoked = lease.revoked;
     if is_revoked(&revoked) {
         return Err(revoked_error().into());

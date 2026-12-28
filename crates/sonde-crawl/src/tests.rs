@@ -112,12 +112,15 @@ impl Fetcher for Web {
             Some(u) => Url::parse(u).unwrap(),
             None => req.url,
         };
+        let mut body = Bytes::from(found.body);
+        let truncated = body.len() > req.max_bytes;
+        body.truncate(req.max_bytes);
         Ok(FetchResponse {
             final_url,
             status: found.status,
             headers: found.headers.into_iter().collect(),
-            body: found.body.into(),
-            truncated: false,
+            body,
+            truncated,
             redirects: Vec::new(),
             challenge: ChallengeVerdict {
                 kind: found.challenge,
@@ -164,6 +167,7 @@ impl Extractor for Extract {
             final_url: req.final_url.to_string(),
             title: Some("Title".into()),
             html: Some(body.clone().into_owned()),
+            raw_html: Some(body.clone().into_owned()),
             text: Some(body.clone().into_owned()),
             markdown: Some(body.into_owned()),
             links,
@@ -358,6 +362,62 @@ async fn scrape_escalates_on_spa_shell_and_cloudflare() {
 }
 
 #[tokio::test]
+async fn a_login_is_reported_and_not_rendered() {
+    let web = Web::new([
+        (
+            "https://a.test/profile",
+            Reply {
+                challenge: ChallengeKind::EmptySpaShell,
+                final_url: Some("https://a.test/accounts/login/?next=profile".into()),
+                ..reply("shell")
+            },
+        ),
+        (
+            "https://a.test/login",
+            reply("<title>Sign in</title><form><input type=password></form>"),
+        ),
+    ]);
+    let chromium = Chromium::new(Ok("rendered"));
+    let c = builder(&web).browser(chromium.clone()).build().unwrap();
+    for (path, kind) in [
+        ("profile", ChallengeKind::LoginRequired),
+        ("login", ChallengeKind::None),
+    ] {
+        let page = url(&format!("https://a.test/{path}"));
+        let got = c.scrape(ScrapeRequest::new(page)).await.unwrap();
+        assert_eq!(got.challenge.kind, kind, "{path}");
+    }
+    assert_eq!(chromium.renders(), 0);
+}
+
+#[tokio::test]
+async fn a_source_reads_what_the_browser_got() {
+    let page = "https://www.trustpilot.com/review/example.com";
+    let wall = Reply {
+        challenge: ChallengeKind::AwsWaf,
+        ..status(403)
+    };
+    let web = Web::new([(page, wall)]);
+    let html = include_str!("../../sonde-sources/fixtures/trustpilot.html");
+    let chromium = Chromium::new(Ok(html));
+    let sources = sonde_sources::Sources::new(web.clone(), MockRuntime::default().search());
+    let c = builder(&web)
+        .browser(chromium.clone())
+        .sources(Arc::new(sources))
+        .build()
+        .unwrap();
+    let got = c.scrape(ScrapeRequest::new(url(page))).await.unwrap();
+    assert!(got.rendered);
+    assert_eq!(got.page.metadata["source"], "trustpilot");
+    let (first, markdown) = (&got.page.records[0], got.page.markdown.unwrap());
+    let start = format!("# {}\n\n{} · rating: ", first.title, first.url);
+    assert!(markdown.starts_with(&start), "{markdown}");
+    assert!(!markdown.contains("\n\n\n"));
+    // Such a check lets a browser through, so the paid proxy is not the first try.
+    assert!(!chromium.renders.lock().unwrap()[0].via_fallback);
+}
+
+#[tokio::test]
 async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     let web = Web::new([
         ("https://a.test/", reply("plain")),
@@ -433,6 +493,28 @@ async fn scrape_render_always_and_failed_escalation() {
     assert!(!got.rendered);
     assert_eq!(got.challenge.kind, ChallengeKind::EmptySpaShell);
     assert_eq!(broken.renders(), 1);
+}
+
+#[tokio::test]
+async fn nobody_can_hold_a_slot_for_hours() {
+    let web = Web::new([("https://a.test/", page(&[]))]);
+    let chromium = Chromium::new(Ok("rendered"));
+    let c = builder(&web).browser(chromium.clone()).build().unwrap();
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    req.options.timeout_ms = u64::MAX;
+    req.options.wait_ms = u64::MAX;
+    c.scrape(req.clone()).await.unwrap();
+    req.options.render = RenderMode::Always;
+    c.scrape(req).await.unwrap();
+    let mut map = MapRequest::new(url("https://a.test/"));
+    map.timeout_ms = u64::MAX;
+    c.map(map).await.unwrap();
+
+    let log = web.log.lock().unwrap();
+    assert!(log.len() > 2, "page, robots.txt and sitemaps");
+    assert!(log.iter().all(|(r, _)| r.timeout_ms <= 300_000));
+    let renders = chromium.renders.lock().unwrap();
+    assert!(renders[0].timeout_ms <= 300_000 && renders[0].wait_ms == 60_000);
 }
 
 #[tokio::test]
@@ -1595,12 +1677,6 @@ async fn slow_sitemaps_do_not_hold_up_links() {
     .await;
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(finished(&c, &id).await.completed, 4);
-    let log = web.log.lock().unwrap();
-    let (sent, _) = log
-        .iter()
-        .find(|(r, _)| r.url.path() == "/sitemap.xml")
-        .unwrap();
-    assert_eq!(sent.max_bytes, 50 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -2269,6 +2345,40 @@ async fn sitemaps_beyond_fifty_are_read_and_missing_ones_reported() {
 }
 
 #[tokio::test]
+async fn large_sitemaps_are_read_in_full_but_only_two_at_a_time() {
+    const TAKES: Duration = Duration::from_millis(200);
+    let web = Web::new([("https://a.test/", page(&[]))]);
+    let names: Vec<_> = (0..4).map(|i| format!("https://a.test/s{i}.xml")).collect();
+    {
+        let mut pages = web.pages.lock().unwrap();
+        pages.insert("https://a.test/sitemap.xml".into(), index(&names));
+        for (i, name) in names.iter().enumerate() {
+            let padding = " ".repeat(5 << 20);
+            let body = format!("<urlset>{padding}<loc>https://a.test/p{i}</loc></urlset>");
+            let sitemap = Reply {
+                delay: TAKES,
+                ..reply(body)
+            };
+            pages.insert(name.clone(), sitemap);
+        }
+    }
+    let all = mapped(&web).await;
+    assert_eq!((all.links.len(), all.truncated), (5, false));
+
+    let log = web.log.lock().unwrap();
+    let large = log.iter().filter(|(r, _)| r.max_bytes > 5 << 20);
+    let starts: Vec<_> = large
+        .filter(|(r, _)| r.url.path().starts_with("/s"))
+        .map(|(_, at)| *at)
+        .collect();
+    assert_eq!(starts.len(), 4);
+    for first in &starts {
+        let during = starts.iter().filter(|at| *at >= first);
+        assert!(during.filter(|at| **at - *first < TAKES).count() <= 2);
+    }
+}
+
+#[tokio::test]
 async fn other_usual_sitemaps_are_tried_when_the_first_is_missing() {
     let web = Web::new([
         ("https://a.test/", page(&[])),
@@ -2565,4 +2675,113 @@ async fn images_attributes_and_contacts_come_from_the_whole_page() {
     let error = crawler.scrape(req).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(web.fetched().len(), before, "refused before any request");
+}
+
+// --- signals and technology -------------------------------------------------
+
+fn acme() -> Vec<Signal> {
+    vec![Signal {
+        name: "Acme".into(),
+        look_for: vec!["acme".into()],
+    }]
+}
+
+fn words(more: &str) -> Reply {
+    reply(format!("{more} {}", "we fix taps and pipes ".repeat(10)))
+}
+
+#[tokio::test]
+async fn a_signal_is_found_on_a_likely_page_and_the_search_stops_there() {
+    let home = r#"<a href="/way">Way</a> <a href="/partners">Partners</a> <a href="/privacy">Privacy</a> <a href="/zoo">Zoo</a>"#;
+    let web = Web::new([
+        ("https://a.test/", words(home)),
+        (
+            "https://a.test/partners",
+            words(r#"<img src="/Acme_Logo.png">"#),
+        ),
+        ("https://a.test/privacy", words("")),
+    ]);
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    req.options.signals = acme();
+    let page = crawler(&web).scrape(req).await.unwrap().page;
+    let answer = &page.signals[0];
+    assert_eq!((answer.answer, answer.pages), (Answer::Yes, 3));
+    assert_eq!(answer.url.as_deref(), Some("https://a.test/partners"));
+    assert_eq!(
+        answer.snippet.as_deref(),
+        Some(r#"<img src="/Acme_Logo.png">"#)
+    );
+    assert_eq!(web.count("https://a.test/way"), 1, "three at a time");
+    assert_eq!(web.count("https://a.test/zoo"), 0);
+}
+
+#[tokio::test]
+async fn a_list_has_an_answer_for_every_site_and_trouble_is_never_a_no() {
+    let portal = r#"<a href="/portal">Portal</a>"#;
+    let wall = Reply {
+        challenge: ChallengeKind::CloudflareTurnstile,
+        ..words("")
+    };
+    let web = Web::new([
+        ("https://no.test/", words("")),
+        ("https://gone.test/", words(portal)),
+        ("https://thin.test/", reply("<img src='/1.png'>")),
+        ("https://wall.test/", wall.clone()),
+        ("https://down.test/", status(503)),
+        ("https://part.test/", words(portal)),
+        ("https://part.test/portal", wall),
+        ("https://yes.test/", words("Acme")),
+        (
+            "https://menu.test/",
+            words("<script src='/menu.js'></script>"),
+        ),
+        (
+            "https://about.test/",
+            words("<meta name='description' content='Pipes by Acme'>"),
+        ),
+    ]);
+    let crawler = crawler(&web);
+    let hosts = [
+        "no", "gone", "thin", "wall", "down", "part", "yes", "menu", "about",
+    ];
+    let urls: Vec<Url> = hosts
+        .iter()
+        .map(|h| url(&format!("https://{h}.test/")))
+        .collect();
+    let mut req = CrawlRequest::new(urls[0].clone());
+    req.urls = urls;
+    req.scrape.signals = acme();
+    let id = crawler.start(req).await.unwrap().id;
+    finished(&crawler, &id).await;
+    let items = crawler.pages(&id, None, 50).await.unwrap().items;
+    let answers: BTreeMap<String, Answer> = items
+        .iter()
+        .map(|i| {
+            (
+                i.url.clone(),
+                i.result.as_ref().unwrap().page.signals[0].answer,
+            )
+        })
+        .collect();
+    let answer = |host: &str| answers[&format!("https://{host}.test/")];
+    for host in ["thin", "wall", "down", "part", "menu"] {
+        assert_eq!(answer(host), Answer::Unclear, "{host}");
+    }
+    for host in ["no", "gone"] {
+        assert_eq!(answer(host), Answer::No, "{host}");
+    }
+    for host in ["yes", "about"] {
+        assert_eq!(answer(host), Answer::Yes, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn technology_comes_with_a_scrape_that_asks_for_it() {
+    let body = r#"<meta name="generator" content="WordPress 6.4.2">"#;
+    let web = Web::new([("https://a.test/", reply(body))]);
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    req.options.tech = true;
+    let page = crawler(&web).scrape(req).await.unwrap().page;
+    let cms = page.tech.iter().find(|t| t.name == "WordPress").unwrap();
+    assert_eq!(cms.version.as_deref(), Some("6.4.2"));
 }

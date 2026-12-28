@@ -155,8 +155,10 @@ impl Upstream {
 }
 
 pub(crate) fn https_unsupported() -> SondeError {
-    SondeError::invalid("https:// upstream proxies are not supported for browser sessions")
-        .with_fix("Use the provider's http:// or socks5:// endpoint.")
+    SondeError::invalid(
+        "https:// upstream proxies are not supported for browser sessions or on internal addresses",
+    )
+    .with_fix("Use the provider's http:// or socks5:// endpoint.")
 }
 
 pub(crate) async fn direct(target: &Target) -> SondeResult<Conn> {

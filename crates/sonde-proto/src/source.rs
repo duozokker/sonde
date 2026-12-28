@@ -9,14 +9,23 @@ use serde_json::{Map, Value};
 ///
 /// `fields` uses these names, and leaves out what the source does not say:
 /// - company: `website`, `legal_form`, `address`, `postal_code`, `city`, `country`, `phone`,
-///   `email`, `register`, `vat_id`, `lei`, `managers`, `industry`, `employees`, `founded`
+///   `email`, `register`, `vat_id`, `lei`, `managers`, `people`, `industry`, `employees`, `founded`,
+///   `region`, `status`, `tickers`, `verified_by` (registers that confirm it); from a map
+///   also what a place has
 /// - person: `role`, `company`, `email`, `email_status`, `phone`, `profile_url`
 /// - job: `company`, `location`, `remote`, `salary`, `apply_url`
-/// - place: `address`, `postal_code`, `city`, `country`, `phone`, `website`, `lat`, `lon`,
-///   `rating`, `reviews`, `category`, `hours`
-/// - post: `author`, `author_url`, `likes`, `comments`, `views`
-/// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`
-/// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `landing_url`, `image_url`
+/// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
+///   `website`, `lat`, `lon`, `rating`, `reviews`, `category`, `specialty` (of a
+///   practice), `hours`
+/// - post: `author`, `author_url`, `likes`, `comments`, `shares`, `views`, `age` for a time
+///   only given as `2 days ago`, `transcript` with the language of the one in `text`
+/// - profile on a platform, with the topic `general`: `handle`, `followers`, `posts`, `website`
+/// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`,
+///   `offers` (how many shops)
+/// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
+///   `landing_url`, `image_url`
+///
+/// A search adds `also_at`, the other URLs of a company or place that several sources know.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
@@ -28,6 +37,9 @@ pub struct Record {
     /// ISO 8601.
     pub published_date: Option<String>,
     pub fields: Map<String, Value>,
+    /// The source has more than it could list. Set on any record of the list.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 /// Uses only the given `Fetcher`: it brings the SSRF guard, TLS fingerprint and proxies.
@@ -53,5 +65,10 @@ pub trait Source: Send + Sync {
     /// sends the scrape down the normal path.
     async fn read(&self, _url: &Url, _http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         Err(SondeError::internal("this source does not read pages"))
+    }
+    /// The same from the page's own HTML, asked when `read` failed and the page was loaded,
+    /// perhaps by a browser. Empty when it holds nothing. Must not panic.
+    fn parse(&self, _url: &Url, _html: &str) -> Vec<Record> {
+        Vec::new()
     }
 }

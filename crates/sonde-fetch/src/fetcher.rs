@@ -3,18 +3,19 @@
 use crate::{
     challenge,
     dns::{Pin, PinnedResolver},
-    error::{proxy_auth_error, transport_error},
+    error::{proxy_auth_error, transport_error, unreachable_through_proxy},
     headers::{request_headers, response_headers, strip_body_headers, strip_credentials},
 };
 use futures_util::StreamExt;
+use sonde_egress::{ERROR_HEADER, LocalEgressProxy, is_public};
 use sonde_proto::{
-    BrowserProfile, Bytes, ChallengeVerdict, EgressGuard, EgressTrust, ErrorCode, FetchRequest,
-    FetchResponse, Fetcher, HeaderList, HttpMethod, ProxyConfig, SondeConfig, SondeError,
-    SondeResult, Url, async_trait,
+    BrowserProfile, Bytes, ChallengeVerdict, EgressGuard, EgressProxy, EgressTrust, ErrorCode,
+    FetchRequest, FetchResponse, Fetcher, HeaderList, HttpMethod, ProxyConfig, ProxyRoute,
+    SondeConfig, SondeError, SondeResult, Url, async_trait,
 };
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
@@ -140,6 +141,15 @@ pub struct WreqFetcher {
     resolver: PinnedResolver,
     guarded: Clients,
     operator: Clients,
+    /// Our own way to proxies on internal addresses, see [`Self::checked_route`].
+    checked: tokio::sync::Mutex<Vec<CheckedRoute>>,
+}
+
+struct CheckedRoute {
+    to: ProxyConfig,
+    through: ProxyConfig,
+    /// Closes the port when dropped.
+    _egress: LocalEgressProxy,
 }
 
 impl WreqFetcher {
@@ -158,6 +168,7 @@ impl WreqFetcher {
             walled: Mutex::default(),
             redirect_cookies: false,
             resolver,
+            checked: tokio::sync::Mutex::default(),
         })
     }
 
@@ -187,20 +198,24 @@ impl WreqFetcher {
         let eligible = req.proxy.is_none()
             && default.is_none()
             && req.trust == EgressTrust::Untrusted
-            && matches!(req.method, HttpMethod::Get | HttpMethod::Head);
+            && (req.only_asks
+                || req.via_fallback
+                || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
         let Some(fallback) = self.fallback_proxy.as_ref().filter(|_| eligible) else {
             return self.run(req, default).await;
         };
         let host = req.url.host_str().unwrap_or_default().to_owned();
-        if self.is_walled(&host) {
+        if req.via_fallback || self.is_walled(&host) {
             return self.run(req, Some(fallback)).await;
         }
         let direct = self.run(req.clone(), None).await?;
-        if !direct.challenge.is_wall() {
+        // Hosting companies refuse addresses they dislike without a word about it.
+        let refused = |r: &FetchResponse| r.challenge.is_wall() || matches!(r.status, 403 | 503);
+        if !refused(&direct) {
             return Ok(direct);
         }
         match self.run(req, Some(fallback)).await {
-            Ok(mut got) if !got.challenge.is_wall() => {
+            Ok(mut got) if !refused(&got) => {
                 self.remember_wall(host);
                 got.elapsed_ms += direct.elapsed_ms;
                 Ok(got)
@@ -265,6 +280,13 @@ impl WreqFetcher {
                 proxy_pin = Some(self.approve_proxy(proxy, chosen_by).await?);
             }
 
+            let checked = match (proxy, &proxy_pin) {
+                (Some((proxy, EgressTrust::Operator)), Some((_, true))) if !trusted => {
+                    Some(self.checked_route(proxy).await?)
+                }
+                _ => None,
+            };
+
             let clients = if trusted {
                 &self.operator
             } else {
@@ -276,10 +298,13 @@ impl WreqFetcher {
                 &method,
                 &headers,
                 body.as_deref(),
-                proxy.map(|(proxy, _)| proxy),
+                checked.as_ref().or(proxy.map(|(proxy, _)| proxy)),
                 jar.as_ref(),
             )
             .await?;
+            if checked.is_some() && response.headers().contains_key(ERROR_HEADER) {
+                return Err(unreachable_through_proxy(&host));
+            }
 
             let status = response.status().as_u16();
             let next = if redirects.len() < usize::from(req.max_redirects) {
@@ -337,9 +362,32 @@ impl WreqFetcher {
         })
     }
 
-    /// Make a proxy's hostname resolvable. Only operators may name an internal one.
-    async fn approve_proxy(&self, proxy: &ProxyConfig, trust: EgressTrust) -> SondeResult<Pin> {
-        let addrs = match trust {
+    /// A proxy inside our own network that looks a hostname up again could be led to an
+    /// internal address. The egress proxy hands it the address the guard has approved.
+    async fn checked_route(&self, to: &ProxyConfig) -> SondeResult<ProxyConfig> {
+        let mut routes = self.checked.lock().await;
+        if let Some(route) = routes.iter().find(|r| r.to == *to) {
+            return Ok(route.through.clone());
+        }
+        let egress = LocalEgressProxy::new(self.guard.clone()).with_trusted_proxies([to.clone()]);
+        let opened = egress.open(ProxyRoute::Upstream(to.clone())).await?;
+        let through = ProxyConfig::parse(&format!("http://{}", opened.addr))?;
+        routes.push(CheckedRoute {
+            to: to.clone(),
+            through: through.clone(),
+            _egress: egress,
+        });
+        Ok(through)
+    }
+
+    /// Make a proxy's hostname resolvable. Only operators may name an internal one, which
+    /// the flag reports.
+    async fn approve_proxy(
+        &self,
+        proxy: &ProxyConfig,
+        trust: EgressTrust,
+    ) -> SondeResult<(Pin, bool)> {
+        let addrs: Vec<SocketAddr> = match trust {
             EgressTrust::Untrusted => self.guard.validate_proxy(proxy).await?.addrs,
             EgressTrust::Operator => {
                 let host = proxy.host.trim_matches(['[', ']']);
@@ -352,7 +400,8 @@ impl WreqFetcher {
                     .collect()
             }
         };
-        Ok(self.resolver.pin(&proxy.host, addrs))
+        let internal = !addrs.iter().all(|addr| is_public(addr.ip()));
+        Ok((self.resolver.pin(&proxy.host, addrs), internal))
     }
 }
 
@@ -504,10 +553,13 @@ fn keeps_credentials(from: &Url, to: &Url) -> bool {
             && (to.scheme(), to.port()) == ("https", None))
 }
 
-/// Loopback, private address or a name without a dot, such as `searxng` in Docker.
+/// Loopback, private address or a name only this network knows, such as `searxng` or
+/// `host.docker.internal` in Docker.
 fn is_local(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(name)) => !name.contains('.') || name.ends_with(".localhost"),
+        Some(url::Host::Domain(name)) => {
+            !name.contains('.') || name.ends_with(".localhost") || name.ends_with(".internal")
+        }
         Some(url::Host::Ipv4(ip)) => is_private(ip.into()),
         Some(url::Host::Ipv6(ip)) => is_private(ip.into()),
         None => false,
@@ -581,6 +633,7 @@ mod tests {
         for local in [
             "http://localhost:8080",
             "http://searxng:8080",
+            "http://host.docker.internal:8080",
             "http://127.0.0.1",
             "http://10.1.2.3",
             "http://[::1]:9",

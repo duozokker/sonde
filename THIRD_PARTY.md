@@ -4,3 +4,15 @@ Logic ported to Rust from other projects. Crates.io dependencies carry their own
 
 | Project | Licence and copyright | What Sonde took |
 |---|---|---|
+| [JobSpy](https://github.com/speedyapply/JobSpy) | MIT, 2023 Cullen Watson | LinkedIn guest job search: address, parameters and page marks |
+| [google-maps-scraper](https://github.com/gosom/google-maps-scraper) | MIT, 2023 Georgios Komninos | Google Maps list request and the positions of the fields in its answer |
+| [google-ads-transparency-mcp](https://github.com/block-town/google-ads-transparency-mcp) | MIT, 2025 Sam Town | Ads Transparency Center requests, field numbers and reading of text ads |
+| [youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api) | MIT, 2018 Jonas Depoix | Asking YouTube's player as the Android app for the list of captions |
+| [extruct](https://github.com/scrapinghub/extruct) | BSD-3-Clause, Scrapinghub | Rules that turn microdata into properties |
+| [german-impressum-extractor](https://github.com/Liohtml/german-impressum-extractor) | MIT, Copyright 2026 Lionel Machire | Labels and patterns for register number, court, VAT number and managers of an imprint |
+| [handelsregister-cli](https://github.com/DespotB/handelsregister-cli) | MIT, Copyright 2026 Despot Bitschnau | Search form flow and result rows of handelsregister.de |
+| [Wappalyzer 6.10.54](https://www.npmjs.com/package/wappalyzer/v/6.10.54) | MIT, Copyright 2008 Wappalyzer | The technology rules in `crates/sonde-sources/data/tech.jsonl`, converted by `refresh-tech.py`. This is the last MIT release; later ones and their forks (webappanalyzer, HTTPArchive, the data in wappalyzergo) are GPL-3.0 and not used |
+| [wappalyzergo](https://github.com/projectdiscovery/wappalyzergo) | MIT, Copyright 2021 ProjectDiscovery, Inc. | The idea of running only rules whose literal text occurs, in `tech.rs`. Code only, not its data |
+
+Places marked © OpenStreetMap contributors are data under the
+[ODbL](https://www.openstreetmap.org/copyright): keep the credit when you publish them.

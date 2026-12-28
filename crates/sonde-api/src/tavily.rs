@@ -13,8 +13,6 @@ use sonde_proto::{
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-/// Tavily caps `max_results` at 20.
-const MAX_RESULTS: usize = 20;
 const RAW_CONTENT_CONCURRENCY: usize = 4;
 const RAW_CONTENT_TIMEOUT_MS: u64 = 20_000;
 /// For the search and all its pages. Tavily's SDKs give up after 60 seconds.
@@ -137,9 +135,14 @@ impl TavilySearchRequest {
         Ok((start.is_some() || end.is_some()).then_some(Window { start, end }))
     }
 
+    /// Tavily's own cap for its topics.
+    fn most(&self) -> usize {
+        self.topic.unwrap_or_default().max_results()
+    }
+
     fn wanted(&self) -> usize {
         self.max_results
-            .map_or(SearchRequest::new("").max_results, |n| n.min(MAX_RESULTS))
+            .map_or(SearchRequest::new("").max_results, |n| n.min(self.most()))
     }
 
     /// Engines only know whole ranges, so a search for other dates asks for the next
@@ -180,7 +183,7 @@ impl TavilySearchRequest {
             }),
         };
         if window.is_some() {
-            out.max_results = MAX_RESULTS;
+            out.max_results = self.most();
         }
         out.include_domains = self.include_domains.clone().unwrap_or_default();
         out.exclude_domains = self.exclude_domains.clone().unwrap_or_default();
@@ -417,10 +420,7 @@ mod tests {
             let request = read(body.clone());
             let out = request.to_search_request(today).expect("translate");
             assert_eq!(out.time_range, range, "{body}");
-            assert_eq!(
-                out.max_results, MAX_RESULTS,
-                "spares for what the dates remove"
-            );
+            assert_eq!(out.max_results, 20, "spares for what the dates remove");
             let window = request.window(today).expect("valid").expect("window");
             assert!(window.allows(Some(inside), today), "{body}");
             assert!(!window.allows(Some(outside), today), "{body}");

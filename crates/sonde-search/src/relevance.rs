@@ -148,6 +148,14 @@ impl Coverage {
     pub fn of(query: &str) -> Self {
         Self(text::terms(query).into_iter().map(Term::new).collect())
     }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// Which of the words `text` has.
+    pub fn found_in(&self, text: &str) -> Vec<bool> {
+        let text = Folded::new(text);
+        self.0.iter().map(|t| t.is_in(&text)).collect()
+    }
     /// 1.0 for a query without words.
     pub fn share(&self, hit: &SearchHit) -> f64 {
         if self.0.is_empty() {

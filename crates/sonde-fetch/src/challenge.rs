@@ -15,6 +15,8 @@ const MAX_SCAN: usize = 512 * 1024;
 const THIN_TEXT: usize = 600;
 /// An unrendered SPA shell shows at most a "Loading…" line.
 const SHELL_TEXT: usize = 120;
+/// Not a status of HTTP. LinkedIn sends it to addresses it does not like.
+const LINKEDIN_REFUSAL: u16 = 999;
 
 /// Classify a completed response, or browser-rendered HTML passed with its status.
 pub fn classify(status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
@@ -35,7 +37,7 @@ fn inspect(status: u16, headers: &HeaderList, body: &[u8], unrendered: bool) -> 
         let kind = ChallengeKind::CloudflareInterstitial;
         return verdict(kind, 1.0, &["header:cf-mitigated"]);
     }
-    let refused = matches!(status, 403 | 405 | 429 | 503);
+    let refused = matches!(status, 403 | 405 | 429 | 503 | LINKEDIN_REFUSAL);
     let success = (200..300).contains(&status);
     if !refused && !success {
         return ChallengeVerdict::default();
@@ -65,6 +67,8 @@ fn inspect(status: u16, headers: &HeaderList, body: &[u8], unrendered: bool) -> 
         .or_else(|| page.anubis())
         .or_else(|| page.widget())
         .or_else(|| page.akamai())
+        .or_else(|| page.aws_waf())
+        .or_else(|| page.turned_away())
         .or_else(|| page.rate_limited())
         .or_else(|| page.spa_shell())
         .or_else(|| page.vendor_script())
@@ -113,7 +117,7 @@ impl Page<'_> {
     }
 
     fn refused(&self) -> bool {
-        self.denied() || matches!(self.status, 429 | 503)
+        self.denied() || matches!(self.status, 429 | 503 | LINKEDIN_REFUSAL)
     }
 
     fn cloudflare(&self) -> Option<ChallengeVerdict> {
@@ -204,6 +208,11 @@ impl Page<'_> {
             &[
                 (self.has("bm-verify"), 0.95, "body:bm-verify"),
                 (self.has("/_sec/cp_challenge"), 0.95, "body:cp_challenge"),
+                (
+                    AKAMAI_REFERENCE.is_match(self.raw),
+                    0.9,
+                    "body:akamai-reference",
+                ),
                 (denied && self.sets_cookie("_abck="), 0.9, "cookie:_abck"),
                 (denied && self.has("_abck"), 0.8, "body:_abck"),
                 (denied && self.has_word("akam/"), 0.8, "body:akam/"),
@@ -216,6 +225,38 @@ impl Page<'_> {
                     denied && header_contains(self.headers, "server", "akamaighost"),
                     0.7,
                     "header:akamaighost",
+                ),
+            ],
+        )
+    }
+
+    fn aws_waf(&self) -> Option<ChallengeVerdict> {
+        // Pages behind it may carry the script for good; only the challenge comes alone.
+        let alone = self.denied() || self.status == 202;
+        first_match(
+            ChallengeKind::AwsWaf,
+            &[
+                (
+                    self.headers.get("x-amzn-waf-action").is_some(),
+                    0.98,
+                    "header:x-amzn-waf-action",
+                ),
+                (self.has("window.gokuprops"), 0.95, "body:gokuProps"),
+                (alone && self.has(".awswaf.com/"), 0.9, "body:awswaf.com"),
+            ],
+        )
+    }
+
+    /// Refusals that name no vendor and leave nothing to solve.
+    fn turned_away(&self) -> Option<ChallengeVerdict> {
+        first_match(
+            ChallengeKind::Refused,
+            &[
+                (self.status == LINKEDIN_REFUSAL, 0.95, "status:999"),
+                (
+                    self.denied() && self.has("blocked by network security"),
+                    0.95,
+                    "body:network-security",
                 ),
             ],
         )
@@ -345,6 +386,11 @@ pattern!(
     r#"(?i-u)sitekey(?:["']?\s*[:=]\s*(?:"([0-9a-z_-]{8,100})"|'([0-9a-z_-]{8,100})')|=([0-9a-z_-]{8,100}))"#
 );
 // `render=explicit` is a mode, not a key, and is too short to match.
+// `0.668c655f.1798457696.98e6c0c`: edge server, seconds since 1970, request.
+pattern!(
+    AKAMAI_REFERENCE,
+    r"(?-u)\b[0-9]{1,2}\.[0-9a-f]{7,8}\.[0-9]{10}\.[0-9a-f]{5,8}\b"
+);
 pattern!(
     V3_KEY,
     r#"(?i-u)recaptcha/(?:api|enterprise)\.js\?[^"'>\s]{0,200}?render=([0-9a-z_-]{20,100})"#
@@ -676,6 +722,42 @@ mod tests {
     }
 
     #[test]
+    fn akamai_error_page_with_status_200() {
+        let page =
+            "<h1>Oops! Something went wrong</h1><p>error code: 0.668c655f.1798457696.98e6c0c</p>";
+        let got = html(200, page);
+        assert_eq!(got.kind, Akamai);
+        assert!(got.is_wall() && got.is_for_scripts());
+        assert_eq!(html(200, "<p>version 10.20.1798457696.1</p>").kind, None);
+    }
+
+    #[test]
+    fn aws_waf() {
+        let trustpilot = r#"<title>Verifying Connection</title>
+            <script src="https://a.edge.sdk.awswaf.com/a/b/challenge.js"></script>
+            <h1>Verifying your connection...</h1>"#;
+        let got = html(403, trustpilot);
+        assert_eq!(got.kind, AwsWaf);
+        assert!(got.is_wall() && got.needs_browser());
+        let kununu = "<title></title><script>window.gokuProps = {}</script>";
+        assert_eq!(html(202, kununu).kind, AwsWaf);
+        assert_eq!(html(405, kununu).kind, AwsWaf);
+        // The script stays on pages that let everybody in.
+        assert_eq!(html(200, trustpilot).kind, None);
+        assert_eq!(html(200, &article(kununu)).kind, None);
+    }
+
+    #[test]
+    fn refusals_need_another_address_and_no_browser() {
+        let linkedin = "<html><head><script>window.onload = function() {}</script></head></html>";
+        let reddit = "<body>You've been blocked by network security.</body>";
+        for got in [html(999, linkedin), html(403, reddit)] {
+            assert_eq!(got.kind, Refused);
+            assert!(got.is_wall() && !got.needs_browser());
+        }
+    }
+
+    #[test]
     fn rate_limits_do_not_need_a_browser() {
         let got = with_headers(429, &[("retry-after", "30")], "slow down");
         assert_eq!(got.kind, RateLimited);
@@ -770,6 +852,7 @@ mod tests {
             ("https://www.google.com/recaptcha/api.js", ReCaptcha),
             ("https://geo.captcha-delivery.com/c", DataDome),
             ("<script src=\"/akam/13/x\">", Akamai),
+            ("window.gokuProps = {}", AwsWaf),
         ])
     }
 

@@ -105,6 +105,8 @@ pub trait CdpTransport: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LaunchSpec {
     pub user_data_dir: PathBuf,
+    /// Where files go that a page saves, unless a client is told otherwise.
+    pub downloads: PathBuf,
     /// Loopback egress proxy that carries all of the browser's traffic.
     pub proxy: SocketAddr,
     pub viewport: Viewport,

@@ -1,8 +1,8 @@
 //! Browserbase v1 sessions, plus Sonde's `act`.
 
 use crate::{
-    ApiResult, ApiState, SessionMeta, SessionTimes, auth::api_token, error::ApiJson, lock,
-    unknown::Unknown,
+    ApiResult, ApiState, SessionMeta, SessionTimes, SigningKey, auth::api_token, error::ApiJson,
+    lock, unknown::Unknown,
 };
 use axum::{
     Json,
@@ -298,7 +298,8 @@ pub struct BrowserbaseSession {
     #[serde(rename = "keepAlive")]
     pub keep_alive: bool,
     /// With `api_token` set it carries a key for this one session, so the stock
-    /// `connectOverCDP(session.connectUrl)` works. `cdp_ws_url` never does.
+    /// `connectOverCDP(session.connectUrl)` works. `cdp_ws_url` never does. A takeover
+    /// ends the key; `GET /v1/sessions/{id}` has a new one afterwards.
     #[serde(rename = "connectUrl")]
     pub connect_url: Sensitive,
     #[serde(rename = "liveViewUrl")]
@@ -359,8 +360,8 @@ fn session(
         },
         project_id: meta.project_id.unwrap_or_else(|| "sonde".into()),
         keep_alive: meta.keep_alive,
-        connect_url: match &meta.signing_key {
-            Some(key) => format!("{}?signingKey={}", info.cdp_ws_url, key.expose()).into(),
+        connect_url: match meta.signing_key.filter(SigningKey::is_valid) {
+            Some(key) => format!("{}?signingKey={}", info.cdp_ws_url, key.key.expose()).into(),
             None => info.cdp_ws_url.as_str().into(),
         },
         live_view_url: info.live_view_url.clone(),
@@ -448,6 +449,17 @@ pub(crate) async fn create_context(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+/// A key for `connectUrl`, good until the next takeover. None without an `api_token`, or
+/// while no agent may connect.
+async fn new_key(state: &ApiState, id: &str) -> Option<SigningKey> {
+    api_token(state.config())?;
+    let lease = state.runtime().browser().acquire_cdp(id).await.ok()?;
+    Some(SigningKey {
+        key: hex::encode(rand::random::<[u8; 32]>()).into(),
+        revoked: lease.revoked,
+    })
+}
+
 pub(crate) async fn create(
     State(state): State<ApiState>,
     ApiJson(body): ApiJson<BrowserbaseCreateSession>,
@@ -463,8 +475,7 @@ pub(crate) async fn create(
         keep_alive,
         user_metadata: body.user_metadata,
         created: Some(Instant::now()),
-        signing_key: api_token(state.config())
-            .map(|_| hex::encode(rand::random::<[u8; 32]>()).into()),
+        signing_key: new_key(&state, &info.id).await,
         ..SessionMeta::default()
     };
     let remembered = {
@@ -478,7 +489,7 @@ pub(crate) async fn create(
         forget_ended(&mut state.sessions(), &all, before);
     }
     let created = BrowserbaseCreated {
-        signing_key: meta.signing_key.clone(),
+        signing_key: meta.signing_key.as_ref().map(|key| key.key.clone()),
         selenium_remote_url: None,
         warnings,
         session: session(info, Some(meta), None),
@@ -568,11 +579,22 @@ pub(crate) async fn get(
 ) -> ApiResult<Json<BrowserbaseSession>> {
     watch(&state);
     let info = state.runtime().browser().get(&id).await?;
+    let has_key = |meta: &SessionMeta| meta.signing_key.as_ref().is_some_and(SigningKey::is_valid);
+    let lost_key = state.sessions().get(&id).is_some_and(|m| !has_key(m));
+    if lost_key && info.state == SessionState::Ready {
+        // A takeover is over: whoever holds the API token gets a new key.
+        let new = new_key(&state, &id).await;
+        if let Some(meta) = state.sessions().get_mut(&id)
+            && !has_key(meta)
+        {
+            meta.signing_key = new;
+        }
+    }
     Ok(with_meta(&state, info))
 }
 
-/// Browserbase's live view links. None of them opens anything by itself: the live view
-/// asks for the API token, and `wsUrl` needs it as a header (`connectUrl` does not).
+/// Browserbase's live view links. They open the read-only view of this one session and
+/// nothing else. `wsUrl` needs the API token as a header (`connectUrl` does not).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLiveUrls {

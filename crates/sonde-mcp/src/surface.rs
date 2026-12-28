@@ -59,10 +59,10 @@ const EXECUTE: &str = "Run a JavaScript program against the web engine. Prefer t
 search, fetch in parallel, filter, and return only what you need. The program body may use top-level await and \
 must `return` a JSON value. Only the `sonde` object is available: no fetch, filesystem, process or modules.
 API (all async; options are the trailing object):
-sonde.search(query, {max_results, search_depth, topic, location, time_range, include_domains, exclude_domains, include_raw_content}) -> {results:[{title,url,snippet,score,fields}]}; topic company, person, job, place, post, product or ad asks registers and platforms and fills fields
-sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms}) -> {url,title,status,markdown}
+sonde.search(query, {max_results, search_depth, topic, location, time_range, include_domains, exclude_domains, include_raw_content, include_suggestions, rank_of}) -> {results:[{title,url,snippet,score,fields}],suggestions,questions,rank}; topic company, person, job, place, post, product or ad asks registers and platforms and fills fields
+sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms, tech, signals:[{name, look_for}]}) -> {url,title,status,markdown,tech,signals:[{name,answer,url,snippet}]}; answer is yes, no or unclear
 sonde.map(url, {search, limit, include_subdomains}) -> {links:[{url,title}]}
-sonde.crawl(url, {limit, max_depth, include_paths, exclude_paths, wait_ms}) -> {job_id,state,pages,next_cursor}; while there is a next_cursor, get more pages with sonde.crawl({job_id, cursor: next_cursor})
+sonde.crawl(url, {limit, max_depth, include_paths, exclude_paths, wait_ms}), or sonde.crawl({urls, tech, signals}) for a list of sites -> {job_id,state,pages,next_cursor}; while there is a next_cursor, get more pages with sonde.crawl({job_id, cursor: next_cursor})
 sonde.session.create({profile_id, timeout_secs, keep_alive}) -> {session_id}; .list() -> {sessions}; .act(session_id, {action, ref, text, url, ...}) -> {url,title,text,changes,elements:[{ref,role,name,value}]}; .close(session_id)
 sonde.handoff(session_id, {reason}) -> {takeover_id,url}; show the url to the user, then sonde.handoff({takeover_id, wait_ms})
 sonde.read({file, offset, limit}) -> {text,next_offset} reads an offloaded result
@@ -152,13 +152,15 @@ fn search_schema() -> Value {
     object(
         json!({
             "query": string("What to search for."),
-            "max_results": int(1, 20, "Default 5."),
-            "search_depth": one_of(&["basic", "advanced"], "advanced asks more engines and is slower."),
+        "max_results": int(1, 1000, "Default 5. Web topics stop at 20."),
+            "search_depth": one_of(&["basic", "advanced"], "advanced reads the best pages and quotes what they say about the query. Slower."),
             "topic": one_of(&["general", "news", "finance", "company", "person", "job", "place", "post", "product", "ad"], "Default general. From company on, results come from registers and platforms and carry fields."),
-            "location": string("Town, region or country, for topics from company on."),
+            "location": string("Town, region or country."),
             "time_range": one_of(&["day", "week", "month", "year"], "Only results this recent."),
             "include_domains": strings("Only these domains and their subdomains."),
             "exclude_domains": strings("Never these domains."),
+            "include_suggestions": boolean("Also list keywords and questions people search for around the query."),
+            "rank_of": string("A domain: also report where it ranks for the query on Google."),
             "include_raw_content": boolean("Also scrape each result. Slower. Pages that fail, are blocked or take too long come without raw_content."),
         }),
         &["query"],
@@ -179,15 +181,33 @@ fn scrape_schema() -> Value {
             "render": one_of(&["auto", "never", "always"], "Browser rendering. Default auto."),
             "wait_ms": int(0, 30_000, "Extra settle time after load when rendering."),
             "timeout_ms": int(1_000, 120_000, "Default 30000."),
+            "tech": boolean("List what the site is built with and runs on: CMS, shop, analytics, booking, chat, mail, hosting."),
+            "signals": signals(),
             "solve_challenges": boolean("Solve a captcha in the browser. Needs a configured solver; costs money. Set timeout_ms to 120000."),
         }),
         &["url"],
     )
 }
+fn signals() -> Value {
+    json!({
+        "type": "array",
+        "items": object(
+            json!({
+                "name": string("What it is called in the answer."),
+                "look_for": strings("Any of: a word, host or file name; `acme*`; `acme ~ payroll` for words near each other; `link:`, `image:`, `script:`, `text:` or `dns:` before it to look only there; `logo:<image URL>` compares pictures."),
+            }),
+            &["name", "look_for"],
+        ),
+        "description": "Does the site use these products? Reads the page and the likeliest others of the site. Answers yes with proof, no, or unclear.",
+    })
+}
 fn crawl_schema() -> Value {
     object(
         json!({
             "url": string("Start URL of a new crawl."),
+            "urls": strings("Instead of url: read exactly these pages, e.g. a list of sites with signals or tech."),
+            "tech": boolean("As in scrape."),
+            "signals": { "type": "array", "items": { "type": "object" }, "description": "As in scrape: [{name, look_for}]." },
             "job_id": string("Existing crawl to wait for or read."),
             "cursor": string("next_cursor of the previous result. Without a next_cursor there are no more pages for now."),
             "cancel": boolean("Stop the crawl in job_id."),

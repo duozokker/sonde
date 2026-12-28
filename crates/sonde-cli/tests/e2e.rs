@@ -324,6 +324,7 @@ async fn a_human_takes_over_and_hands_back() {
     let login = json!({"action": "navigate", "url": format!("{site}/login")});
     assert_eq!(s.post(&act, login).await["title"], "Login");
 
+    let auth = format!("Bearer {TOKEN}");
     let handoff = format!("/v1/sessions/{id}/takeover");
     let link = s.post(&handoff, json!({"reason": "2FA"})).await["url"]
         .as_str()
@@ -394,6 +395,14 @@ async fn a_human_takes_over_and_hands_back() {
 
     let look = json!({"action": "evaluate", "expression": "document.querySelector('#code').value"});
     assert_eq!(s.post(&act, look).await["eval_result"], "123456");
+    assert!(
+        connect_async(connect).await.is_err(),
+        "the takeover ended it"
+    );
+    let head = [("authorization", auth.as_str())];
+    let path = format!("/v1/sessions/{id}");
+    let session = s.http("GET", &path, &head, &Value::Null).await.json();
+    let connect = session["connectUrl"].as_str().unwrap();
     connect_async(connect).await.expect("agent is back");
     s.stop().await;
 }
@@ -587,4 +596,77 @@ fn documents_are_converted_by_a_process_of_their_own() {
     assert!(said.status.success());
     let said: Value = serde_json::from_slice(&said.stdout).unwrap();
     assert_eq!(said["Done"]["Err"]["message"], "the PDF is damaged");
+}
+
+/// Children of `parent` that were started with `argument`.
+fn workers(parent: u32, argument: &str) -> Vec<u32> {
+    let ps = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|line| line.ends_with(argument))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<u32>);
+            let pid = fields.next()?.ok()?;
+            (fields.next()?.ok()? == parent).then_some(pid)
+        })
+        .collect()
+}
+
+/// A stopped process stands for one that is busy with something nobody can interrupt.
+#[tokio::test]
+async fn programs_that_get_stuck_are_ended_and_leave_room_for_others() {
+    let site = site().await;
+    let s = Sonde::start().await;
+    let daemon = s.daemon.id().unwrap();
+    let auth = format!("Bearer {TOKEN}");
+    let run = async |code: &str| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "sonde_execute", "arguments": {"code": code, "timeout_ms": 5000}}});
+        let head = [
+            ("authorization", auth.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+        ];
+        s.http("POST", "/mcp", &head, &call).await.json()["result"].take()
+    };
+    let waits = format!("return await sonde.scrape({:?})", format!("{site}/never"));
+    // As many as may run at once.
+    let batch = futures_util::future::join_all((0..4).map(|_| run(&waits)));
+    let stop = async {
+        let mut stopped = Vec::new();
+        while stopped.len() < 4 {
+            sleep(Duration::from_millis(20)).await;
+            for pid in workers(daemon, sonde_mcp::WORKER_ARGUMENT) {
+                if stopped.contains(&pid) {
+                    continue;
+                }
+                // Out of memory, the kernel should pick this one and not the server.
+                #[cfg(target_os = "linux")]
+                assert_eq!(
+                    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+                        .unwrap()
+                        .trim(),
+                    "1000"
+                );
+                let stop = std::process::Command::new("kill")
+                    .args(["-STOP", &pid.to_string()])
+                    .status();
+                assert!(stop.unwrap().success());
+                stopped.push(pid);
+            }
+        }
+    };
+    let (answers, ()) = timeout(LIMIT, async { tokio::join!(batch, stop) })
+        .await
+        .expect("every program ends");
+    for answer in &answers {
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(answer.to_string().contains("timeout"), "{answer}");
+    }
+    let fine = run("return 6 * 7").await;
+    assert!(fine.to_string().contains("42"), "{fine}");
+    assert!(workers(daemon, sonde_mcp::WORKER_ARGUMENT).is_empty());
+    s.stop().await;
 }

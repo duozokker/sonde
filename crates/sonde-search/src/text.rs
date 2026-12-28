@@ -4,11 +4,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use scraper::Html;
 
 /// Characters kept of a snippet.
-const SNIPPET_CHARS: usize = 500;
+pub(crate) const SNIPPET_CHARS: usize = 500;
 const TITLE_CHARS: usize = 300;
 
-/// Single-spaced, without control characters, cut at a word boundary.
+/// Single-spaced, without control characters and soft hyphens, cut at a word boundary.
 fn squash(text: &str, max_chars: usize) -> String {
+    let text = &text.replace('\u{ad}', "");
     let mut out = String::with_capacity(text.len().min(max_chars * 4));
     let mut chars = 0;
     for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
@@ -108,6 +109,16 @@ pub(crate) fn terms(query: &str) -> Vec<String> {
     out
 }
 
+/// The parts of a query in quotes, in lowercase.
+pub(crate) fn phrases(query: &str) -> Vec<String> {
+    let query = query.to_lowercase().replace(['“', '”', '„'], "\"");
+    let parts: Vec<_> = query.split('"').collect();
+    // What follows the last quote is not quoted: `5" pipe` has no phrase.
+    let quoted = parts[..parts.len() - 1].iter().skip(1).step_by(2);
+    let quoted = quoted.map(|p| squash(p, TITLE_CHARS));
+    quoted.filter(|p| !p.is_empty()).collect()
+}
+
 /// Query language, for engines with localized editions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
@@ -137,15 +148,24 @@ impl Language {
             "welche", "welcher", "welches", "wer", "wie", "wird", "wo", "zum", "zur",
         ];
         const ENDINGS: &[&str] = &[
+            "anwalt",
+            "arzt",
+            "berater",
+            "geld",
             "gesetz",
             "gesetzbuch",
             "heit",
             "keit",
-            "ordnung",
+            "pflicht",
             "recht",
             "schaft",
+            "schein",
             "steuer",
+            "ung",
             "ungen",
+            "vertrag",
+            "werk",
+            "zeiten",
         ];
         let lower = query.to_lowercase();
         let german = lower.contains(['ä', 'ö', 'ü', 'ß'])
@@ -183,6 +203,8 @@ mod tests {
             "Bundesdatenschutzgesetz",
             "wie funktioniert tokio",
             "Kündigungsfrist",
+            "steuerberater kassel",
+            "balkonkraftwerk",
         ] {
             assert_eq!(Language::detect(q), Language::German, "{q}");
         }
@@ -196,6 +218,14 @@ mod tests {
         assert_eq!(
             terms("How to use the Tokio-runtime site:docs.rs -java tokio"),
             ["use", "tokio", "runtime"]
+        );
+    }
+
+    #[test]
+    fn quoted_phrases() {
+        assert_eq!(
+            phrases("kanzlei \"Mandanten  Portal\" „Digitale Akte“ \"x\" \"open"),
+            ["mandanten portal", "digitale akte", "x"]
         );
     }
 

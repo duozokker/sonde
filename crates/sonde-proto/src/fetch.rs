@@ -150,6 +150,15 @@ pub struct FetchRequest {
     /// 0 disables following.
     #[serde(default = "default_max_redirects")]
     pub max_redirects: u8,
+    /// A `POST` that only asks, as many APIs want it. Like a `GET`, it may be sent again
+    /// through `fallback_proxy`; a form never is.
+    #[serde(skip)]
+    pub only_asks: bool,
+    /// Go through `SondeConfig::fallback_proxy` at once, for sites that refuse in a way
+    /// nobody can recognise in general. Without one, or with a proxy of its own, the
+    /// request goes its normal way.
+    #[serde(skip)]
+    pub via_fallback: bool,
     /// Not settable through JSON.
     #[serde(skip)]
     pub trust: EgressTrust,
@@ -177,6 +186,8 @@ impl FetchRequest {
             timeout_ms: default_timeout_ms(),
             max_bytes: default_max_bytes(),
             max_redirects: default_max_redirects(),
+            only_asks: false,
+            via_fallback: false,
             trust: EgressTrust::Untrusted,
         }
     }
@@ -219,6 +230,12 @@ pub enum ChallengeKind {
     Akamai,
     /// A proof-of-work page that a browser passes by itself.
     Anubis,
+    /// A script that a browser often passes by itself, or a picture puzzle.
+    AwsWaf,
+    /// The site turned this address away and offers nothing to solve.
+    Refused,
+    /// The site shows its login instead of the page.
+    LoginRequired,
     /// Content needs JavaScript; render it in a browser.
     EmptySpaShell,
     RateLimited,
@@ -245,12 +262,23 @@ impl ChallengeVerdict {
     pub fn is_wall(&self) -> bool {
         !matches!(
             self.kind,
-            ChallengeKind::None | ChallengeKind::EmptySpaShell
+            ChallengeKind::None | ChallengeKind::EmptySpaShell | ChallengeKind::LoginRequired
         )
+    }
+    /// A wall against clients without scripts, more than against addresses.
+    pub fn is_for_scripts(&self) -> bool {
+        matches!(self.kind, ChallengeKind::Anubis | ChallengeKind::AwsWaf)
+            || self.evidence.iter().any(|e| e == "body:akamai-reference")
     }
     /// Rendering in a real browser is the sensible next step.
     pub fn needs_browser(&self) -> bool {
-        !matches!(self.kind, ChallengeKind::None | ChallengeKind::RateLimited)
+        !matches!(
+            self.kind,
+            ChallengeKind::None
+                | ChallengeKind::RateLimited
+                | ChallengeKind::Refused
+                | ChallengeKind::LoginRequired
+        )
     }
 }
 
@@ -300,10 +328,21 @@ pub trait CaptchaSolver: Send + Sync {
 impl ChallengeVerdict {
     /// Error for callers that cannot proceed past this verdict.
     pub fn to_error(&self) -> SondeError {
-        use crate::ErrorCode::{ChallengeBlocked, RateLimited};
+        use crate::ErrorCode::{ChallengeBlocked, LoginRequired, RateLimited};
         match self.kind {
             ChallengeKind::RateLimited => SondeError::new(RateLimited, "target is rate limiting")
                 .with_fix("Wait, or retry through a different proxy."),
+            ChallengeKind::LoginRequired => {
+                SondeError::new(LoginRequired, "the site shows this page only after a login")
+                    .with_fix(
+                        "Open a browser session with a saved profile that is logged in, or hand a \
+                         new session to the user for the login.",
+                    )
+            }
+            ChallengeKind::Refused => {
+                SondeError::new(ChallengeBlocked, "the site refuses this address")
+                    .with_fix("Retry through a residential proxy, or use another source.")
+            }
             kind => SondeError::new(ChallengeBlocked, format!("target answered with {kind:?}"))
                 .with_fix("Open a browser session, or request a human takeover."),
         }

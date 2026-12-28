@@ -2,12 +2,14 @@
 
 use crate::{
     elements::{self, Wanted},
+    login,
     politeness::{Slot, Slots},
+    signals,
     urls::{is_hash_route, is_web},
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sonde_proto::{
-    BrowserPool, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
+    BrowserPool, Bytes, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
     ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
     ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
     SondeError, SondeResult,
@@ -19,6 +21,9 @@ use url::Url;
 /// Slack on top of the fetcher's own timeout before we give up on it.
 const FETCH_GRACE: Duration = Duration::from_secs(1);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Whatever a caller asks for: a page holds one of few slots meanwhile.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
+const MAX_WAIT_MS: u64 = 60_000;
 
 pub(crate) struct Pipeline {
     pub fetcher: Arc<dyn Fetcher>,
@@ -36,6 +41,8 @@ pub(crate) struct Scraped {
     /// Every link on the page; only filled when discovery was asked for.
     pub links: Vec<PageLink>,
     pub final_url: Url,
+    /// As received, or as Chromium left it.
+    pub body: Bytes,
     pub retry_after: Option<Duration>,
     pub validators: Validators,
 }
@@ -74,6 +81,7 @@ impl Pipeline {
     pub fn check(&self, url: &Url, options: &ScrapeOptions) -> SondeResult<()> {
         self.check_url(url)?;
         elements::check(&options.attributes)?;
+        signals::matchers(&options.signals)?;
         if options.render == RenderMode::Always && self.browser.is_none() {
             return Err(SondeError::new(
                 ErrorCode::NotConfigured,
@@ -115,7 +123,9 @@ impl Pipeline {
         slot: Slot,
     ) -> SondeResult<Scraped> {
         let started = Instant::now();
-        let ScrapeRequest { url, options } = req;
+        let ScrapeRequest { url, mut options } = req;
+        options.timeout_ms = options.timeout_ms.min(MAX_TIMEOUT_MS);
+        options.wait_ms = options.wait_ms.min(MAX_WAIT_MS);
         let budget = Duration::from_millis(options.timeout_ms);
 
         let (got, rendered) = if options.render == RenderMode::Always {
@@ -140,7 +150,7 @@ impl Pipeline {
                     }
                 }
             }
-            let got = timeout(
+            let mut got = timeout(
                 budget.saturating_add(FETCH_GRACE),
                 self.fetcher.fetch(fetch),
             )
@@ -152,15 +162,24 @@ impl Pipeline {
                 return Ok(known.again(got.final_url, started));
             }
 
+            // Chromium would be sent to the same login.
+            if login::redirected(&url, &got.final_url) {
+                login::mark(&mut got.challenge, "url:login");
+            }
             let remaining = budget.saturating_sub(started.elapsed());
-            let route = is_hash_route(&url) && got.challenge.kind != ChallengeKind::RateLimited;
+            let route = is_hash_route(&url)
+                && !matches!(
+                    got.challenge.kind,
+                    ChallengeKind::RateLimited | ChallengeKind::LoginRequired
+                );
             let escalate = options.render == RenderMode::Auto
                 && (got.challenge.needs_browser() || route)
                 && self.browser.is_some()
                 && !remaining.is_zero();
             if escalate {
-                // The fetcher tried the fallback proxy already, so a wall is still there.
-                let rendered = if got.challenge.is_wall() {
+                // The fetcher tried the fallback proxy already, so a wall is still there. Where
+                // a browser often passes by itself, it need not pay for the proxy.
+                let rendered = if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
                     self.render(&url, &options, remaining, true).await
                 } else {
                     self.render_past_walls(&url, &options, remaining).await
@@ -204,12 +223,27 @@ impl Pipeline {
             Validators::of(&got)
         };
         let status = got.status;
-        let challenge = got.challenge.clone();
+        let mut challenge = got.challenge.clone();
+        let body = got.body.clone();
         let final_url = got.final_url.clone();
-        let wanted = Wanted::new(&options);
+        let mut wanted = Wanted::new(&options);
+        if options.tech {
+            let dns = sonde_sources::tech::dns(&final_url, &*self.fetcher).await;
+            wanted.tech = Some((got.headers.clone(), dns));
+        }
         let (page, links) = self
-            .extract(url, got, options.extract, wanted, discover_links, slot)
+            .extract(
+                url.clone(),
+                got,
+                options.extract,
+                wanted,
+                discover_links,
+                slot,
+            )
             .await?;
+        if login::is_form(&url, &page, &body) {
+            login::mark(&mut challenge, "body:login-form");
+        }
 
         Ok(Scraped {
             response: ScrapeResponse {
@@ -221,6 +255,7 @@ impl Pipeline {
             },
             links,
             final_url,
+            body,
             retry_after,
             validators,
         })
@@ -284,6 +319,9 @@ impl Pipeline {
         page.challenge = self
             .fetcher
             .classify(page.status, &page.headers, &page.body);
+        if login::redirected(url, &page.final_url) {
+            login::mark(&mut page.challenge, "url:login");
+        }
         Ok(page)
     }
 
@@ -348,6 +386,7 @@ impl Known {
                 })
                 .collect(),
             final_url,
+            body: Bytes::new(),
             retry_after: None,
             validators: self.validators,
         }

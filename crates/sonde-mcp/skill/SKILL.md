@@ -9,8 +9,10 @@ Pick the cheapest step that answers the question.
 
 1. Know the URL: scrape it.
 2. Do not know the URL: search, then scrape the best one or two results.
+   `search_depth: "advanced"` quotes the matching passages of the best pages, which often saves the scrape. Words in quotes must be on the page: `"client portal" accountant leeds`.
 3. Need many pages of one site: map it, choose URLs, then scrape them. Crawl only when you need everything.
 4. Page needs clicks, a login or a form: use a browser session.
+5. Want companies, jobs, places, products, ads or posts: search with that `topic`, and `location` for the town. Results carry `fields` such as address, phone and register number. `sources that failed or listed only a part` means the list has gaps.
 
 ## Scripts
 
@@ -25,6 +27,21 @@ return pages.map((p) => ({ url: p.url, error: p.error, text: p.markdown?.slice(0
 ```
 
 If it is not available, your host already has a code mode. Call the typed `sonde_*` tools from there.
+
+## Lists: find all, check, enrich
+
+Find everyone first, then ask every website the same question, then look closer only at the hits.
+
+```js
+const { results } = await sonde.search("tax firms", { topic: "company", location: "Mannheim", max_results: 1000 });
+const urls = [...new Set(results.map((r) => r.fields?.website).filter(Boolean))];
+return await sonde.crawl({ urls, signals: [{ name: "Acme", look_for: ["acme*", "portal.acme.com"] }] });
+```
+
+- Continue the crawl with `job_id` and `cursor` until there is no `next_cursor`.
+- `look_for` takes words, hosts and `logo:<image url>`. Prefer a host or an exact product name: common words prove nothing.
+- `unclear` is not `no`. Report both numbers, and how many companies had no website.
+- For a hit, `sonde.search("its-domain.de", { topic: "company" })` reads the imprint: register number, managers, contact.
 
 ## Browser sessions
 

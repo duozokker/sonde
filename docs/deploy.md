@@ -29,9 +29,9 @@ With either of them, use the engine without browsers:
    ```
 
 3. Set the health check to `/healthz`.
-4. For search, add a service from the SearXNG image named in the Docker setup with
-   [these settings](../docker/searxng/settings.yml), keep it private, and point
-   `SONDE_SEARXNG_URL` at its internal address.
+4. Search works without more. For a second leg, add a service from the SearXNG image named in
+   the Docker setup with [these settings](../docker/searxng/settings.yml), keep it private, and
+   point `SONDE_SEARXNG_URL` at its internal address.
 5. If your proxy admits known addresses only, turn on static outbound IPs. Other customers
    share those addresses, so prefer a proxy with a password.
 

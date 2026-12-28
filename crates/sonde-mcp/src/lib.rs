@@ -21,6 +21,7 @@ mod server;
 mod skill;
 mod stdio;
 mod surface;
+mod worker;
 
 pub use events::EventLog;
 pub use http::{MCP_MODE_HEADER, SESSION_HEADER};
@@ -32,3 +33,4 @@ pub use script::ScriptLimits;
 pub use server::{Connection, McpServer, Transport};
 pub use skill::SKILL_URI;
 pub use surface::{COMPACT_TOOLS, FULL_TOOLS, mode_for_client, tools};
+pub use worker::{WORKER_ARGUMENT, run_worker, use_worker};

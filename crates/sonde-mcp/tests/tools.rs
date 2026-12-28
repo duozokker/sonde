@@ -492,7 +492,7 @@ async fn bad_calls_explain_themselves() {
     for (tool, args) in [
         ("sonde_search", json!({})),
         ("sonde_search", json!({ "query": " " })),
-        ("sonde_search", json!({ "query": "x", "max_results": 500 })),
+        ("sonde_search", json!({ "query": "x", "max_results": 5000 })),
         ("sonde_search", json!({ "query": "x", "limit": 5 })),
         ("sonde_scrape", json!({ "url": "example.com" })),
         ("sonde_scrape", json!({ "url": "http://127.0.0.1/" })),
@@ -519,6 +519,16 @@ async fn bad_calls_explain_themselves() {
         let (_, fix) = text(&got).split_once("fix: ").unwrap();
         assert!(!fix.trim().is_empty(), "{tool} {args}");
         assert!(got["structuredContent"]["error"]["fix"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn only_lists_from_registers_are_long() {
+    let f = fixture();
+    for (topic, most) in [("general", 20), ("company", 500)] {
+        let args = json!({ "query": "x", "max_results": 500, "topic": topic });
+        let got = f.tool("sonde_search", args).await;
+        assert_eq!(got["_meta"]["sonde/ui"]["results"], most, "{topic}");
     }
 }
 

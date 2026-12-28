@@ -371,14 +371,50 @@ async fn http_proxy_receives_credentials_and_errors_hide_them() {
     assert_eq!(error.code, ErrorCode::EgressBlocked);
 }
 
+/// Given the name, it could look it up again and be led somewhere else.
 #[tokio::test]
-async fn default_proxy_may_be_internal() {
-    let proxy = Server::start(|_| Reply::html("via default")).await;
+async fn an_internal_default_proxy_is_told_the_checked_address() {
+    let proxy = Server::start(tunnel_to(|_| Reply::html("via default"))).await;
+    let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
+    let guard = TestGuard::with(&[("site.test", "192.0.2.1:80".parse().unwrap())]);
+    let fetcher = WreqFetcher::new(guard, Some(config)).unwrap();
+    for _ in 0..2 {
+        let req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
+        assert_eq!(fetcher.fetch(req).await.unwrap().body, "via default");
+    }
+    for seen in proxy.seen() {
+        match seen.method.as_str() {
+            "CONNECT" => assert_eq!(seen.target, "192.0.2.1:80"),
+            _ => assert_eq!(seen.header("host"), Some("site.test")),
+        }
+    }
+    assert!(proxy.seen().iter().any(|s| s.method == "CONNECT"));
+
+    // The operator's own services are not checked, and an internal proxy may resolve them.
+    let mut own = FetchRequest::new(Url::parse("http://api.operator.example/").unwrap());
+    own.trust = EgressTrust::Operator;
+    fetcher.fetch(own).await.unwrap();
+    let last = proxy.seen().pop().unwrap();
+    assert_eq!(last.target, "http://api.operator.example/");
+}
+
+#[tokio::test]
+async fn an_internal_proxy_that_fails_is_an_error_and_not_a_page() {
+    let proxy = Server::start(|_| Reply::new(403, "no")).await;
     let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
     let guard = TestGuard::with(&[("site.test", "192.0.2.1:80".parse().unwrap())]);
     let fetcher = WreqFetcher::new(guard, Some(config)).unwrap();
     let req = FetchRequest::new(Url::parse("http://site.test/").unwrap());
-    assert_eq!(fetcher.fetch(req).await.unwrap().body, "via default");
+    let error = fetcher.fetch(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProxyFailed);
+}
+
+/// An HTTP proxy whose tunnels end at `site` itself.
+fn tunnel_to(site: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> impl Fn(&Seen) -> Reply {
+    move |seen| match seen.method.as_str() {
+        "CONNECT" => Reply::new(200, ""),
+        _ => site(seen),
+    }
 }
 
 /// SOCKS5 server with user/password auth that forwards one connection to `upstream`
@@ -513,19 +549,21 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     fn site(seen: &Seen) -> Reply {
         match seen.target.as_str() {
             "/open" => Reply::html("open"),
+            "/down" => Reply::new(503, "try later"),
             _ => Reply::new(403, "no").header("cf-mitigated", "challenge"),
         }
     }
     let direct = Server::start(site).await;
-    let proxy = Server::start(|seen| match seen.target.as_str() {
-        t if t.ends_with("/both") => Reply::new(429, "no"),
+    let proxy = Server::start(tunnel_to(|seen| match seen.target.as_str() {
+        "/both" => Reply::new(429, "no"),
         _ => Reply::html("via proxy"),
-    })
+    }))
     .await;
     let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
     let guard = TestGuard::with(&[
         ("wall.test", direct.addr),
         ("both.test", direct.addr),
+        ("down.test", direct.addr),
         ("post.test", direct.addr),
     ]);
     let fetcher = WreqFetcher::new(guard, None)
@@ -546,6 +584,10 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     assert_eq!(fetch(get("wall.test", "/y")).await.body, "via proxy");
     assert_eq!(direct.seen().len(), asked, "the site is not asked twice");
 
+    // A refusal that does not say so.
+    assert_eq!(fetch(get("down.test", "/down")).await.body, "via proxy");
+    let asked = direct.seen().len();
+
     // Refused both ways: the direct answer stands, and the next try starts there again.
     for _ in 0..2 {
         assert_eq!(fetch(get("both.test", "/both")).await.status, 403);
@@ -555,8 +597,16 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     let paid = proxy.seen().len();
     let mut post = get("post.test", "/form");
     post.method = HttpMethod::Post;
-    assert_eq!(fetch(post).await.status, 403);
+    assert_eq!(fetch(post.clone()).await.status, 403);
     assert_eq!(proxy.seen().len(), paid, "a form is never sent twice");
+    post.only_asks = true;
+    assert_eq!(fetch(post).await.body, "via proxy");
+
+    let asked = direct.seen().len();
+    let mut open = get("wall.test", "/open");
+    open.via_fallback = true;
+    assert_eq!(fetch(open).await.body, "via proxy");
+    assert_eq!(direct.seen().len(), asked, "goes to the proxy at once");
 }
 
 #[tokio::test]

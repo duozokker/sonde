@@ -3,17 +3,20 @@
 use crate::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, BreakerConfig, CacheConfig, DuckDuckGoHtmlEngine,
     EngineHealth, GitHubSearchEngine, ParallelEngine, RankedList, SearchCache, SearxngEngine,
-    SerperApiEngine, StartpageHtmlEngine, WikipediaEngine,
-    canonical::{DomainFilter, canonicalize_url},
+    SerperApiEngine, StartpageHtmlEngine, TonlineEngine, WikipediaEngine,
+    canonical::{DomainFilter, canonical_key, canonicalize_url, clean_url},
     fusion::fuse_allowed,
     health::Breaker,
-    relevance::Relevance,
+    passage,
+    relevance::{Coverage, Relevance},
+    suggest::suggest,
+    text,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use sonde_proto::{
-    EngineFailure, ErrorCode, Fetcher, ProxyConfig, SearchDepth, SearchEngine, SearchHit,
-    SearchRequest, SearchResponse, SearchTopic, Secret, SondeConfig, SondeError, SondeResult,
-    TimeRange, async_trait,
+    DomainRank, EngineFailure, ErrorCode, ExtractOptions, ExtractRequest, Extractor, FetchRequest,
+    Fetcher, ProxyConfig, SearchDepth, SearchEngine, SearchHit, SearchRequest, SearchResponse,
+    SearchTopic, Secret, SondeConfig, SondeError, SondeResult, TimeRange, Url, async_trait,
 };
 use std::{
     collections::HashSet,
@@ -37,6 +40,16 @@ const NEWS_TTL: Duration = Duration::from_secs(120);
 /// Below what a web engine's tenth result scores, so that single-site engines add to web
 /// results and confirm them but do not outrank them.
 const SITE_WEIGHT: f64 = 0.4;
+/// Hits of an advanced search whose pages are read, and the time for that.
+const QUOTED_HITS: usize = 5;
+const QUOTE_CHARS: usize = 900;
+const QUOTE_TIME: Duration = Duration::from_millis(1500);
+/// Results looked at for the rank of a domain.
+const RANKED_RESULTS: usize = 30;
+/// Google's order is worth more than that of the others: see `bench/search`.
+const TRUSTED_WEIGHT: f64 = 3.0;
+/// For the weight of a web engine that has nothing in common with those that agree.
+const OFF_FACTOR: f64 = 0.3;
 const NO_WEB_ENGINE: &str = "No general web engine answered, so results are missing or thin. \
     Search engines often refuse datacenter addresses: set SONDE_BRAVE_API_KEY, \
     SONDE_SERPER_API_KEY, SONDE_SEARXNG_URL or SONDE_FALLBACK_PROXY.";
@@ -46,7 +59,8 @@ const NO_WEB_ENGINE: &str = "No general web engine answered, so results are miss
 pub enum EngineRole {
     /// General web engine: every search.
     Web,
-    /// Paid API: when the web engines are blocked or come up short, and in advanced searches.
+    /// Costs money or proxy traffic: when the web engines are blocked, slow or come up short,
+    /// and in advanced searches.
     Fallback,
     /// Fast single-site engine: every search its site can contribute to.
     Reference,
@@ -73,6 +87,9 @@ pub struct EngineProfile {
     pub supports_news: bool,
     /// News of the past year; shorter ranges fall under `supports_time_range`.
     pub supports_news_year: bool,
+    /// Shows Google's results: its order counts most, it honours quotes, and domains are
+    /// ranked by it.
+    pub trusted: bool,
     /// Whether its results may go into the offline index, which keeps them for days.
     pub may_index: bool,
 }
@@ -86,6 +103,7 @@ impl EngineProfile {
             supports_time_range: true,
             supports_news: true,
             supports_news_year: true,
+            trusted: false,
             may_index: true,
         }
     }
@@ -97,6 +115,7 @@ impl EngineProfile {
             supports_time_range: true,
             supports_news: false,
             supports_news_year: false,
+            trusted: false,
             may_index: true,
         }
     }
@@ -183,6 +202,7 @@ pub struct MetaSearchBuilder {
     cache: Option<SearchCache>,
     /// Identifies the configuration: a pause ends when a key or proxy changes.
     setup: String,
+    fetcher: Option<Arc<dyn Fetcher>>,
 }
 
 impl MetaSearchBuilder {
@@ -247,6 +267,8 @@ impl MetaSearchBuilder {
             basic_timeout: self.basic_timeout,
             advanced_timeout: self.advanced_timeout,
             cache: self.cache,
+            fetcher: self.fetcher,
+            extractor: None,
         }
     }
 }
@@ -257,12 +279,17 @@ pub struct MetaSearchEngine {
     basic_timeout: Duration,
     advanced_timeout: Duration,
     cache: Option<SearchCache>,
+    /// For suggestions, and with an extractor for passages.
+    fetcher: Option<Arc<dyn Fetcher>>,
+    extractor: Option<Arc<dyn Extractor>>,
 }
 
 /// Engines for one request, as indexes into `members`.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Plan {
     first: Vec<usize>,
+    /// Queried when the first ones are slow or not good enough on their own.
+    later: Vec<usize>,
     /// Only queried when the first wave comes up short.
     fallback: Vec<usize>,
 }
@@ -292,6 +319,7 @@ impl MetaSearchEngine {
             breaker: BreakerConfig::default(),
             cache: None,
             setup: String::new(),
+            fetcher: None,
         }
     }
 
@@ -317,6 +345,15 @@ impl MetaSearchEngine {
         use EngineRole::{Fallback, Reference, Specialist, Web};
         let f = || Arc::clone(&fetcher);
         let mut b = Self::builder()
+            .engine(
+                Arc::new(TonlineEngine::new(f())),
+                EngineProfile {
+                    supports_news: false,
+                    trusted: true,
+                    weight: TRUSTED_WEIGHT,
+                    ..EngineProfile::new(Web)
+                },
+            )
             .engine(
                 Arc::new(BingHtmlEngine::new(f())),
                 EngineProfile {
@@ -351,7 +388,9 @@ impl MetaSearchEngine {
                 Arc::new(StartpageHtmlEngine::new(f())),
                 EngineProfile {
                     supports_news: false,
-                    ..EngineProfile::new(Web)
+                    trusted: true,
+                    weight: TRUSTED_WEIGHT,
+                    ..EngineProfile::new(Fallback)
                 },
             );
         }
@@ -385,7 +424,88 @@ impl MetaSearchEngine {
             );
         }
         b.setup = setup(config);
+        b.fetcher = Some(fetcher);
         b
+    }
+
+    /// Let advanced searches quote the pages themselves instead of the engines' snippets.
+    #[must_use]
+    pub fn with_passages(mut self, extractor: Arc<dyn Extractor>) -> Self {
+        self.extractor = Some(extractor);
+        self
+    }
+
+    /// Replace the snippets of the first hits by what their pages say about the query.
+    async fn quote_pages(&self, query: &str, hits: &mut [SearchHit]) {
+        let (Some(fetcher), Some(extractor)) = (&self.fetcher, &self.extractor) else {
+            return;
+        };
+        let deadline = time::Instant::now() + QUOTE_TIME;
+        let mut pages: FuturesUnordered<_> = hits
+            .iter()
+            .take(QUOTED_HITS)
+            .enumerate()
+            .filter_map(|(i, hit)| Some((i, Url::parse(&hit.url).ok()?, hit.snippet.clone())))
+            .map(|(i, url, snippet)| {
+                let extractor = Arc::clone(extractor);
+                let query = Coverage::of(query);
+                async move {
+                    let request = FetchRequest {
+                        timeout_ms: millis(QUOTE_TIME),
+                        ..FetchRequest::new(url.clone())
+                    };
+                    let page = fetcher.fetch(request).await.ok()?;
+                    if !(200..300).contains(&page.status) || page.challenge.is_blocked() {
+                        return None;
+                    }
+                    let request = ExtractRequest {
+                        url,
+                        content_type: page.content_type().map(str::to_owned),
+                        final_url: page.final_url,
+                        body: page.body,
+                        options: ExtractOptions::default(),
+                    };
+                    let quote = move || {
+                        let text = extractor.extract(&request).ok()?.markdown?;
+                        passage::best(&query, &text, &snippet, QUOTE_CHARS)
+                    };
+                    Some((i, tokio::task::spawn_blocking(quote).await.ok()??))
+                }
+            })
+            .collect();
+        while let Ok(Some(quoted)) = timeout_at(deadline, pages.next()).await {
+            if let Some((i, passage)) = quoted {
+                hits[i].snippet = passage;
+            }
+        }
+    }
+
+    /// Where `domain` stands in the results of the first trusted engine that answers.
+    async fn rank(&self, req: &SearchRequest, domain: &str) -> SondeResult<Option<DomainRank>> {
+        let wanted = DomainFilter::new(&[domain.to_owned()], &[])?;
+        let question = Question {
+            relevance: Relevance::new(&req.query),
+            limit: self.basic_timeout,
+            req: SearchRequest {
+                max_results: RANKED_RESULTS,
+                time_range: req.time_range,
+                ..SearchRequest::new(normalized(req)?.query)
+            },
+        };
+        for member in self.members.iter().filter(|m| m.profile.trusted) {
+            let Ok(hits) = member.answer(&question).await else {
+                continue;
+            };
+            let on_domain = |h: &&SearchHit| clean_url(&h.url).is_some_and(|u| wanted.allows(&u));
+            let found = hits.iter().find(on_domain);
+            return Ok(Some(DomainRank {
+                domain: domain.to_owned(),
+                position: found.and_then(|h| h.citations.first()).map(|c| c.rank),
+                url: found.map(|h| h.url.clone()),
+                checked: hits.len(),
+            }));
+        }
+        Ok(None)
     }
 
     /// Circuit-breaker state of every engine, for status pages.
@@ -449,6 +569,14 @@ impl MetaSearchEngine {
         if !web_available {
             plan.first.append(&mut plan.fallback);
         }
+        // Google's results are as good by themselves as with the others, and faster.
+        let ready = |i: &usize| {
+            let m = &self.members[*i];
+            m.profile.trusted && !m.breaker.is_open(now)
+        };
+        if !advanced && plan.first.iter().any(ready) {
+            (plan.first, plan.later) = plan.first.iter().partition(|i| ready(i));
+        }
         if plan.first.is_empty() {
             return Err(SondeError::new(
                 ErrorCode::NotConfigured,
@@ -504,19 +632,36 @@ impl MetaSearchEngine {
         let (req, limit) = (&question.req, question.limit);
         let started = time::Instant::now();
         let mut stop_at = started + limit;
-        // Late enough for a slow engine, early enough for the fallback to answer in time.
-        let impatient_at = started + limit / 2;
+        // Late enough for an engine that is not stuck, early enough to go unnoticed.
+        let impatient_at = started + limit / 5;
+        let hedge_at = started + limit / 8;
         let Plan {
             first: mut waiting,
+            mut later,
             mut fallback,
         } = plan;
         let mut answers: FuturesUnordered<_> =
             waiting.iter().map(|&i| self.ask(i, question)).collect();
         let mut got = Collected::default();
         let mut enough = false;
+        let mut settled;
         loop {
+            let late = time::Instant::now() >= hedge_at;
+            settled = self.is_settled(&got, question);
+            if settled {
+                break;
+            }
+            if waiting.is_empty() || late {
+                for i in later.drain(..) {
+                    waiting.push(i);
+                    answers.push(self.ask(i, question));
+                }
+            }
             let impatient = time::Instant::now() >= impatient_at;
-            if !enough && self.needs_fallback(&got, &waiting, req, impatient) {
+            let dubious = (impatient || waiting.is_empty())
+                && fallback.iter().any(|i| self.members[*i].profile.trusted)
+                && self.is_dubious(&got);
+            if dubious || !enough && self.needs_fallback(&got, &waiting, req, impatient) {
                 for i in fallback.drain(..) {
                     waiting.push(i);
                     answers.push(self.ask(i, question));
@@ -525,7 +670,9 @@ impl MetaSearchEngine {
             if waiting.is_empty() {
                 break;
             }
-            let wake_at = if impatient || fallback.is_empty() {
+            let wake_at = if !later.is_empty() {
+                hedge_at
+            } else if impatient || fallback.is_empty() {
                 stop_at
             } else {
                 stop_at.min(impatient_at)
@@ -551,6 +698,10 @@ impl MetaSearchEngine {
                 stop_at = stop_at.min(time::Instant::now() + limit / 4);
             }
         }
+        // Whoever was not needed did not fail.
+        if settled {
+            waiting.clear();
+        }
         let waited = millis(started.elapsed());
         got.failed.extend(waiting.into_iter().map(|i| {
             let name = self.members[i].engine.name();
@@ -560,6 +711,14 @@ impl MetaSearchEngine {
         got.lists.sort_unstable_by_key(|(i, _)| *i);
         got.failed.sort_unstable_by_key(|(i, _)| *i);
         got
+    }
+
+    /// No engine to rely on has answered, and no two others found the same.
+    fn is_dubious(&self, got: &Collected) -> bool {
+        got.lists.iter().all(|(i, hits)| {
+            let known = self.members[*i].profile.trusted && !hits.is_empty();
+            !known && !self.is_confirmed(&got.lists, *i)
+        })
     }
 
     /// The web engines have nothing, or some are missing and the others came up short.
@@ -598,6 +757,32 @@ impl MetaSearchEngine {
             && got.lists.iter().map(|(_, hits)| hits.len()).sum::<usize>() >= req.max_results
     }
 
+    /// Google has about as many as were asked for, and most have the words of the query.
+    fn is_settled(&self, got: &Collected, question: &Question) -> bool {
+        let Question { req, relevance, .. } = question;
+        req.engines.is_empty()
+            && req.search_depth == SearchDepth::Basic
+            && got.lists.iter().any(|(i, hits)| {
+                let fitting = hits.iter().filter(|h| relevance.supports(h)).count();
+                self.members[*i].profile.trusted
+                    && hits.len() * 5 >= req.max_results * 4
+                    && fitting * 2 > hits.len()
+            })
+    }
+
+    /// Another web engine has one of the same pages.
+    fn is_confirmed(&self, lists: &[(usize, Vec<SearchHit>)], at: usize) -> bool {
+        let pages = |wanted: &dyn Fn(usize) -> bool| -> HashSet<String> {
+            let lists = lists.iter().filter(|(i, _)| wanted(*i));
+            let hits = lists.flat_map(|(_, hits)| hits);
+            hits.filter_map(|h| Some(canonical_key(&clean_url(&h.url)?)))
+                .collect()
+        };
+        let general = |i: usize| self.members[i].profile.role.is_general();
+        let own = pages(&|i| i == at);
+        !own.is_disjoint(&pages(&|i| i != at && general(i)))
+    }
+
     /// Whether another try soon is unlikely to bring more. An engine that always fails
     /// says nothing about that.
     fn is_good(&self, got: &Collected) -> bool {
@@ -607,18 +792,56 @@ impl MetaSearchEngine {
         found >= GOOD_ANSWER || got.failed.is_empty()
     }
 
+    /// Google honours quotes; the others may ignore them, so what they found has to show the
+    /// phrase. Without an answer from Google, theirs is better than none.
+    fn honour_phrases(&self, lists: &mut [(usize, Vec<SearchHit>)], query: &str) {
+        let phrases = text::phrases(query);
+        let trusted = |i: usize| self.members[i].profile.trusted;
+        if phrases.is_empty()
+            || !lists
+                .iter()
+                .any(|(i, hits)| trusted(*i) && !hits.is_empty())
+        {
+            return;
+        }
+        for (_, hits) in lists.iter_mut().filter(|(i, _)| !trusted(*i)) {
+            hits.retain(|h| {
+                let shown = format!("{} {}", h.title, h.snippet).to_lowercase();
+                phrases.iter().all(|p| shown.contains(p))
+            });
+        }
+    }
+
     fn fuse(
         &self,
         lists: Vec<(usize, Vec<SearchHit>)>,
         query: &str,
         filter: &DomainFilter,
     ) -> Vec<SearchHit> {
+        // Engines that distrust an address answer it with something else than others get.
+        // Two that agree show what the web has on the query, a third with none of it is off.
+        let general = |i: usize| self.members[i].profile.role.is_general();
+        let alone = |i: usize| general(i) && !self.is_confirmed(&lists, i);
+        let off: Vec<usize> = lists
+            .iter()
+            .map(|(i, _)| *i)
+            .filter(|i| alone(*i))
+            .collect();
+        let agree = lists.iter().any(|(i, _)| general(*i) && !off.contains(i));
         let lists = lists
             .into_iter()
-            .map(|(i, hits)| RankedList {
-                engine: self.members[i].engine.name().to_owned(),
-                weight: self.members[i].profile.weight,
-                hits,
+            .map(|(i, hits)| {
+                let profile = &self.members[i].profile;
+                let doubt = if agree && off.contains(&i) {
+                    OFF_FACTOR
+                } else {
+                    1.0
+                };
+                RankedList {
+                    engine: self.members[i].engine.name().to_owned(),
+                    weight: profile.weight * doubt,
+                    hits,
+                }
             })
             .collect();
         fuse_allowed(lists, query, filter)
@@ -683,9 +906,13 @@ fn setup(config: &SondeConfig) -> String {
 }
 
 fn normalized(req: &SearchRequest) -> SondeResult<SearchRequest> {
-    let query = req.query.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut query = req.query.split_whitespace().collect::<Vec<_>>().join(" ");
     if query.is_empty() {
         return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
+    }
+    let place = req.location.as_deref().unwrap_or_default().trim();
+    if !query.to_lowercase().contains(&place.to_lowercase()) {
+        query = format!("{query} {place}");
     }
     if query.chars().count() > MAX_QUERY_CHARS {
         return Err(SondeError::invalid(format!(
@@ -734,7 +961,34 @@ impl SearchEngine for MetaSearchEngine {
         NAME
     }
 
-    async fn search(&self, original: &SearchRequest) -> SondeResult<SearchResponse> {
+    async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        let started = Instant::now();
+        let suggestions = async {
+            match self.fetcher.as_deref().filter(|_| req.include_suggestions) {
+                Some(fetcher) => suggest(fetcher, req.query.trim()).await,
+                None => Default::default(),
+            }
+        };
+        let rank = async {
+            match req.rank_of.as_deref().filter(|d| !d.trim().is_empty()) {
+                Some(domain) => self.rank(req, domain.trim()).await,
+                None => Ok(None),
+            }
+        };
+        let (found, (suggestions, questions), rank) =
+            tokio::join!(self.search_web(req), suggestions, rank);
+        Ok(SearchResponse {
+            suggestions,
+            questions,
+            rank: rank?,
+            response_time_ms: millis(started.elapsed()),
+            ..found?
+        })
+    }
+}
+
+impl MetaSearchEngine {
+    async fn search_web(&self, original: &SearchRequest) -> SondeResult<SearchResponse> {
         let started = Instant::now();
         let req = normalized(original)?;
         let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
@@ -799,7 +1053,11 @@ impl SearchEngine for MetaSearchEngine {
                 error,
             })
             .collect();
-        let results = self.fuse(lists, &req.query, &filter);
+        self.honour_phrases(&mut lists, &req.query);
+        let mut results = self.fuse(lists, &req.query, &filter);
+        if req.search_depth == SearchDepth::Advanced {
+            self.quote_pages(&req.query, &mut results).await;
+        }
 
         if results.is_empty() && !web_answered {
             if let Some(results) = self.search_local_index(req, &filter).await {
@@ -820,7 +1078,7 @@ impl SearchEngine for MetaSearchEngine {
             results,
             engines_used,
             engines_failed,
-            response_time_ms: 0,
+            ..SearchResponse::default()
         };
         if let Some(cache) = &self.cache {
             let fresh = req.topic == SearchTopic::News || req.time_range == Some(TimeRange::Day);
@@ -868,8 +1126,11 @@ mod tests {
     const BRAVE: &str = include_str!("../fixtures/brave.json");
     const SERPER: &str = include_str!("../fixtures/serper.json");
 
+    const TONLINE: &str = include_str!("../fixtures/tonline.html");
+
     fn web() -> MockFetcher {
         MockFetcher::new()
+            .on("suche.t-online.de", reply(200, TONLINE))
             .on("www.bing.com/search", reply(200, BING))
             .on("www.bing.com/news", reply(200, BING_NEWS))
             .on("html.duckduckgo.com", reply(200, DDG))
@@ -897,8 +1158,15 @@ mod tests {
     fn memory_cache() -> SearchCache {
         SearchCache::open(CacheConfig::default()).unwrap()
     }
+    /// Without the one that leads: these are about how engines that refuse, hang or
+    /// disagree are combined.
+    fn engines(config: &SondeConfig, fetcher: Arc<dyn Fetcher>) -> MetaSearchBuilder {
+        let mut b = MetaSearchEngine::with_engines(config, fetcher);
+        b.engines.retain(|(e, _)| e.name() != "tonline");
+        b
+    }
     fn engine(config: &SondeConfig, mock: &MockFetcher) -> MetaSearchEngine {
-        MetaSearchEngine::with_engines(config, mock.shared()).build()
+        engines(config, mock.shared()).build()
     }
     fn query() -> SearchRequest {
         SearchRequest::new("rust tokio tutorial")
@@ -981,7 +1249,7 @@ mod tests {
             ..BreakerConfig::default()
         };
         let mock = web().on("bing.com", blocked(ChallengeKind::HCaptcha));
-        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+        let meta = engines(&SondeConfig::default(), mock.shared())
             .breaker(breaker)
             .build();
         meta.search(&query()).await.unwrap();
@@ -995,7 +1263,7 @@ mod tests {
     #[tokio::test]
     async fn a_hanging_engine_is_cut_off() {
         let mock = web().slow("bing.com", Duration::from_secs(60), reply(200, BING));
-        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+        let meta = engines(&SondeConfig::default(), mock.shared())
             .timeouts(Duration::from_millis(100), Duration::from_millis(100))
             .build();
         let started = Instant::now();
@@ -1100,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn the_size_of_the_first_request_does_not_limit_later_ones() {
         let mock = web().on("duckduckgo.com", reply(500, ""));
-        let meta = MetaSearchEngine::with_engines(&with_brave(), mock.shared())
+        let meta = engines(&with_brave(), mock.shared())
             .cache(memory_cache())
             .build();
         let mut req = query();
@@ -1356,7 +1624,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_searches_come_from_the_cache_in_under_a_millisecond() {
         let mock = web();
-        let meta = MetaSearchEngine::with_engines(&SondeConfig::default(), mock.shared())
+        let meta = engines(&SondeConfig::default(), mock.shared())
             .cache(memory_cache())
             .build();
         let fresh = meta.search(&query()).await.unwrap();
@@ -1401,7 +1669,15 @@ mod tests {
             let mock = web()
                 .on("www.bing.com/search", reply(200, &many("a", results)))
                 .on("duckduckgo.com", blocked(ChallengeKind::HCaptcha));
-            let meta = MetaSearchEngine::from_config(&config, mock.shared());
+            let meta = {
+                let cache = SearchCache::open(CacheConfig {
+                    path: Some(config.data_dir.join("search_cache.db")),
+                    ..CacheConfig::default()
+                });
+                engines(&config, mock.shared())
+                    .cache(cache.unwrap())
+                    .build()
+            };
             let r = meta.search(&query()).await.unwrap();
             assert_eq!(failed(&r), [("duckduckgo", ErrorCode::ChallengeBlocked)]);
             let kept = (lifetime(dir.path()) + 5) / 60;
@@ -1449,9 +1725,7 @@ mod tests {
 
         config.parallel_search = true;
         let cache = memory_cache();
-        let meta = MetaSearchEngine::with_engines(&config, mock.shared())
-            .cache(cache.clone())
-            .build();
+        let meta = engines(&config, mock.shared()).cache(cache.clone()).build();
         let r = meta.search(&query()).await.unwrap();
         assert_eq!(r.engines_used, ["wikipedia", "brave", "parallel"]);
         assert!(r.results.iter().any(|h| h.url.contains("hosted.example")));
@@ -1466,7 +1740,7 @@ mod tests {
         let cache = memory_cache();
         let config = SondeConfig::default();
         let mock = web();
-        MetaSearchEngine::with_engines(&config, mock.shared())
+        engines(&config, mock.shared())
             .cache(cache.clone())
             .build()
             .search(&query())
@@ -1478,9 +1752,7 @@ mod tests {
         }
 
         let down = MockFetcher::new().fails("", SondeError::timeout("fetch", 1));
-        let meta = MetaSearchEngine::with_engines(&config, down.shared())
-            .cache(cache)
-            .build();
+        let meta = engines(&config, down.shared()).cache(cache).build();
         let r = meta
             .search(&SearchRequest::new("tokio runtime"))
             .await
@@ -1513,6 +1785,7 @@ mod tests {
         assert_eq!(
             names(&meta),
             [
+                "tonline",
                 "bing",
                 "duckduckgo",
                 "wikipedia",
@@ -1550,5 +1823,163 @@ mod tests {
             assert!(e.fix.is_some());
         }
         assert!(mock.requests().is_empty());
+    }
+
+    fn found(urls: &[&str]) -> String {
+        let doc = |url: &&str| {
+            format!(
+                "<div class=doc><a class=tMMRes href='{url}'><i class=tMMReshl>Rust Tokio tutorial</i></a><p class=tMMRest>Learn the runtime</p></div>"
+            )
+        };
+        let docs: String = urls.iter().map(doc).collect();
+        format!("<form name=tsc_topsrch></form><div id=google_re>{docs}</div>")
+    }
+
+    fn all_engines(mock: &MockFetcher) -> MetaSearchEngine {
+        let config = SondeConfig {
+            fallback_proxy: Some(ProxyConfig::parse("http://127.0.0.1:9").unwrap()),
+            ..SondeConfig::default()
+        };
+        MetaSearchEngine::with_engines(&config, mock.shared()).build()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_page_from_a_trusted_engine_is_enough() {
+        let urls: Vec<_> = (0..10).map(|i| format!("https://a{i}.example/")).collect();
+        let urls: Vec<_> = urls.iter().map(String::as_str).collect();
+        let good = web().on("suche.t-online.de", reply(200, &found(&urls)));
+        let r = all_engines(&good).search(&query()).await.unwrap();
+        assert_eq!(
+            (r.results.len(), r.engines_used),
+            (5, vec!["tonline".to_owned()])
+        );
+        assert_eq!(good.requests().len(), 1, "nobody else is bothered");
+
+        let more = SearchRequest {
+            max_results: 20,
+            ..query()
+        };
+        let r = all_engines(&good).search(&more).await.unwrap();
+        assert!(
+            r.engines_used.len() > 1,
+            "one page is not enough for twenty"
+        );
+
+        // Too few, or late: the free engines join, the proxy stays out of it.
+        let late = Duration::from_millis(600);
+        for mock in [
+            web(),
+            web().slow("suche.t-online.de", late, reply(200, &found(&urls))),
+        ] {
+            let r = all_engines(&mock).search(&query()).await.unwrap();
+            assert!(r.engines_used.len() > 2, "{:?}", r.engines_used);
+            assert_eq!(mock.count("startpage"), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_proxy_steps_in_for_a_slow_trusted_engine() {
+        let forever = Duration::from_secs(60);
+        let page = include_str!("../fixtures/startpage.html");
+        let mock = web()
+            .slow("suche.t-online.de", forever, reply(200, TONLINE))
+            .slow("bing.com", forever, reply(200, BING))
+            .slow("duckduckgo.com", forever, reply(200, DDG))
+            .on("www.startpage.com", reply(200, page));
+        let r = all_engines(&mock).search(&query()).await.unwrap();
+        assert!(r.engines_used.contains(&"startpage".to_owned()));
+        assert!(!r.results.is_empty());
+
+        // Bing alone may be off, which nobody can tell.
+        let mock = mock
+            .on("suche.t-online.de", reply(429, ""))
+            .on("duckduckgo.com", reply(429, ""))
+            .on("www.bing.com/search", reply(200, &many("a", 10)));
+        let r = all_engines(&mock).search(&query()).await.unwrap();
+        assert_eq!(r.engines_used, ["bing", "wikipedia", "startpage"]);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_agrees_with_nobody_counts_less() {
+        let meta = all_engines(&web());
+        let at = |name: &str| {
+            meta.members
+                .iter()
+                .position(|m| m.engine.name() == name)
+                .unwrap()
+        };
+        let hits = |urls: &[&str]| -> Vec<SearchHit> {
+            let hit = |u: &&str| SearchHit {
+                url: (*u).into(),
+                title: (*u).into(),
+                ..SearchHit::default()
+            };
+            urls.iter().map(hit).collect()
+        };
+        let lists = vec![
+            (at("tonline"), hits(&["https://a.com/", "https://b.com/"])),
+            (
+                at("duckduckgo"),
+                hits(&["https://b.com/", "https://a.com/"]),
+            ),
+            (at("bing"), hits(&["https://junk.com/"])),
+        ];
+        let fused = meta.fuse(lists, "x", &DomainFilter::default());
+        assert!(fused[2].url.contains("junk") && fused[2].score < fused[1].score / 4.0);
+    }
+
+    #[tokio::test]
+    async fn quoted_phrases_are_required_of_engines_that_ignore_quotes() {
+        let meta = all_engines(&web());
+        let hit = |url: &str, snippet: &str| SearchHit {
+            url: url.into(),
+            snippet: snippet.into(),
+            ..SearchHit::default()
+        };
+        let mut lists = vec![
+            (0, vec![hit("https://a.com/", "")]),
+            (
+                1,
+                vec![
+                    hit("https://b.com/", "Unser Mandanten Portal"),
+                    hit("https://c.com/", "Portal"),
+                ],
+            ),
+        ];
+        let google_failed = lists[1..].to_vec();
+        meta.honour_phrases(&mut lists, "\"mandanten portal\" kassel");
+        assert_eq!((lists[0].1.len(), lists[1].1.len()), (1, 1));
+        let mut lists = google_failed;
+        meta.honour_phrases(&mut lists, "\"mandanten portal\" kassel");
+        assert_eq!(lists[0].1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rank_suggestions_and_location_on_request() {
+        let mock = web()
+            .on(
+                "suche.t-online.de",
+                reply(200, &found(&["https://a.com/", "https://www.b.com/x"])),
+            )
+            .on(
+                "suggestqueries.google.com",
+                reply(200, r#"["x",["rust tokio tutorial pdf"]]"#),
+            );
+        let mut req = query();
+        req.include_suggestions = true;
+        req.rank_of = Some("b.com".into());
+        req.location = Some("Kassel".into());
+        let meta = all_engines(&mock);
+        let r = meta.search(&req).await.unwrap();
+        assert_eq!(r.suggestions, ["rust tokio tutorial pdf"]);
+        assert_eq!(
+            r.rank.unwrap().to_string(),
+            "b.com is number 2 on Google with https://www.b.com/x"
+        );
+        let located = |r: &FetchRequest| r.url.as_str().contains("tutorial+Kassel");
+        assert!(mock.requests().iter().any(located));
+        req.rank_of = Some("c.com".into());
+        let rank = meta.search(&req).await.unwrap().rank.unwrap();
+        assert_eq!((rank.position, rank.checked), (None, 2));
     }
 }
