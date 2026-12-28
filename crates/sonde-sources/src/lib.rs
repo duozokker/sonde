@@ -3,6 +3,11 @@
 //! One file per source, listed in [`Sources::new`]. `search` asks the sources of a topic,
 //! `scrape` asks the one that knows the site.
 
+mod html;
+pub mod logo;
+pub mod signals;
+pub mod tech;
+
 use futures_util::future::join_all;
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,

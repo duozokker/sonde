@@ -31,10 +31,10 @@ use base64::Engine as _;
 use clap::Parser as _;
 use serde_json::json;
 use sonde_proto::{
-    Bytes, CrawlJobStatus, CrawlRequest, CreateSessionRequest, ErrorCode, MapRequest,
-    McpClientMode, PageAction, PageActionRequest, ProxyConfig, RenderMode, ScrapeRequest,
-    SearchRequest, Secret, SondeConfig, SondeError, SondeResult, SondeRuntime, TakeoverRequest,
-    async_trait,
+    Bytes, CrawlJobStatus, CrawlRequest, CreateSessionRequest, ErrorCode, ExtractFormat,
+    MapRequest, McpClientMode, PageAction, PageActionRequest, ProxyConfig, RenderMode,
+    ScrapeRequest, SearchRequest, Secret, SondeConfig, SondeError, SondeResult, SondeRuntime,
+    TakeoverRequest, async_trait,
 };
 use std::{
     ffi::OsString,
@@ -211,6 +211,9 @@ where
     result.unwrap_or_else(|e| report_error(&hooks, json, e))
 }
 
+/// Of a list of URLs; nearly all are different hosts.
+const SITES_AT_ONCE: usize = 32;
+
 /// Help, version and usage errors: print, and do nothing else.
 fn usage(hooks: &CliHooks, args: &[OsString], e: &clap::Error) -> ExitCode {
     let text = e.render().to_string();
@@ -314,8 +317,15 @@ async fn dispatch(
         }
         Command::Scrape(a) => {
             format = a.format;
-            let mut req = ScrapeRequest::new(args::web_url(&a.url)?);
+            let mut urls = args::web_urls(&a.urls, std::io::stdin())?;
+            let mut req = ScrapeRequest::new(urls[0].clone());
             format.request(&mut req.options);
+            if !a.signal.is_empty() {
+                req.options.signals = a.signal;
+                req.options.extract.formats = vec![ExtractFormat::Metadata];
+                // In a list, dead sites should not set the pace.
+                req.options.timeout_ms = 15_000;
+            }
             req.options.max_age_ms = a.max_age.map(|s| s.saturating_mul(1000));
             req.options.proxy = proxy(a.proxy)?;
             if a.js {
@@ -325,7 +335,19 @@ async fn dispatch(
                 req.options.solve_challenges = true;
                 req.options.timeout_ms = 150_000;
             }
-            Operation::Scrape(req)
+            if urls.len() == 1 {
+                Operation::Scrape(req)
+            } else {
+                let mut request = CrawlRequest::new(req.url);
+                request.urls = std::mem::take(&mut urls);
+                request.concurrency = SITES_AT_ONCE;
+                request.scrape = req.options;
+                Operation::Crawl {
+                    request,
+                    wait: true,
+                    brief: false,
+                }
+            }
         }
         Command::Crawl(a) => {
             let mut request = CrawlRequest::new(args::web_url(&a.url)?);

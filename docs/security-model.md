@@ -12,6 +12,8 @@
   `SONDE_API_TOKEN`. Set one on shared machines.
 - PDF and Office files are converted in a separate process with a time limit and,
   on Linux, a memory limit.
+- Asking what a site is built with, or for a `dns:` signal, sends the site's domain and
+  address to Google's public DNS resolver.
 - Every session has its own Chromium with its own screen and clipboard. Chromium opens no
   debugging port; only Sonde is connected to it.
 - Chromium runs in its sandbox. `SONDE_CHROMIUM_NO_SANDBOX=1` turns that off and is meant

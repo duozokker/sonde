@@ -164,6 +164,7 @@ impl Extractor for Extract {
             final_url: req.final_url.to_string(),
             title: Some("Title".into()),
             html: Some(body.clone().into_owned()),
+            raw_html: Some(body.clone().into_owned()),
             text: Some(body.clone().into_owned()),
             markdown: Some(body.into_owned()),
             links,
@@ -2565,4 +2566,113 @@ async fn images_attributes_and_contacts_come_from_the_whole_page() {
     let error = crawler.scrape(req).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(web.fetched().len(), before, "refused before any request");
+}
+
+// --- signals and technology -------------------------------------------------
+
+fn acme() -> Vec<Signal> {
+    vec![Signal {
+        name: "Acme".into(),
+        look_for: vec!["acme".into()],
+    }]
+}
+
+fn words(more: &str) -> Reply {
+    reply(format!("{more} {}", "we fix taps and pipes ".repeat(10)))
+}
+
+#[tokio::test]
+async fn a_signal_is_found_on_a_likely_page_and_the_search_stops_there() {
+    let home = r#"<a href="/way">Way</a> <a href="/partners">Partners</a> <a href="/privacy">Privacy</a> <a href="/zoo">Zoo</a>"#;
+    let web = Web::new([
+        ("https://a.test/", words(home)),
+        (
+            "https://a.test/partners",
+            words(r#"<img src="/Acme_Logo.png">"#),
+        ),
+        ("https://a.test/privacy", words("")),
+    ]);
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    req.options.signals = acme();
+    let page = crawler(&web).scrape(req).await.unwrap().page;
+    let answer = &page.signals[0];
+    assert_eq!((answer.answer, answer.pages), (Answer::Yes, 3));
+    assert_eq!(answer.url.as_deref(), Some("https://a.test/partners"));
+    assert_eq!(
+        answer.snippet.as_deref(),
+        Some(r#"<img src="/Acme_Logo.png">"#)
+    );
+    assert_eq!(web.count("https://a.test/way"), 1, "three at a time");
+    assert_eq!(web.count("https://a.test/zoo"), 0);
+}
+
+#[tokio::test]
+async fn a_list_has_an_answer_for_every_site_and_trouble_is_never_a_no() {
+    let portal = r#"<a href="/portal">Portal</a>"#;
+    let wall = Reply {
+        challenge: ChallengeKind::CloudflareTurnstile,
+        ..words("")
+    };
+    let web = Web::new([
+        ("https://no.test/", words("")),
+        ("https://gone.test/", words(portal)),
+        ("https://thin.test/", reply("<img src='/1.png'>")),
+        ("https://wall.test/", wall.clone()),
+        ("https://down.test/", status(503)),
+        ("https://part.test/", words(portal)),
+        ("https://part.test/portal", wall),
+        ("https://yes.test/", words("Acme")),
+        (
+            "https://menu.test/",
+            words("<script src='/menu.js'></script>"),
+        ),
+        (
+            "https://about.test/",
+            words("<meta name='description' content='Pipes by Acme'>"),
+        ),
+    ]);
+    let crawler = crawler(&web);
+    let hosts = [
+        "no", "gone", "thin", "wall", "down", "part", "yes", "menu", "about",
+    ];
+    let urls: Vec<Url> = hosts
+        .iter()
+        .map(|h| url(&format!("https://{h}.test/")))
+        .collect();
+    let mut req = CrawlRequest::new(urls[0].clone());
+    req.urls = urls;
+    req.scrape.signals = acme();
+    let id = crawler.start(req).await.unwrap().id;
+    finished(&crawler, &id).await;
+    let items = crawler.pages(&id, None, 50).await.unwrap().items;
+    let answers: BTreeMap<String, Answer> = items
+        .iter()
+        .map(|i| {
+            (
+                i.url.clone(),
+                i.result.as_ref().unwrap().page.signals[0].answer,
+            )
+        })
+        .collect();
+    let answer = |host: &str| answers[&format!("https://{host}.test/")];
+    for host in ["thin", "wall", "down", "part", "menu"] {
+        assert_eq!(answer(host), Answer::Unclear, "{host}");
+    }
+    for host in ["no", "gone"] {
+        assert_eq!(answer(host), Answer::No, "{host}");
+    }
+    for host in ["yes", "about"] {
+        assert_eq!(answer(host), Answer::Yes, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn technology_comes_with_a_scrape_that_asks_for_it() {
+    let body = r#"<meta name="generator" content="WordPress 6.4.2">"#;
+    let web = Web::new([("https://a.test/", reply(body))]);
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    req.options.tech = true;
+    let page = crawler(&web).scrape(req).await.unwrap().page;
+    let cms = page.tech.iter().find(|t| t.name == "WordPress").unwrap();
+    assert_eq!(cms.version.as_deref(), Some("6.4.2"));
 }

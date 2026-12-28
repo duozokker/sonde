@@ -27,6 +27,7 @@ mod map;
 mod politeness;
 mod robots;
 mod scrape;
+mod signals;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -227,6 +228,7 @@ impl CrawlerBuilder {
             limiter: HostLimiter::default(),
             settings: self.settings,
             sources: self.sources,
+            logos: DashMap::new(),
             active: DashMap::new(),
             events: broadcast::channel(256).0,
             shutdown: CancellationToken::new(),
@@ -253,6 +255,8 @@ struct Inner {
     job_slots: Slots,
     settings: Settings,
     sources: Option<Arc<Sources>>,
+    /// Pictures that signals look for, by URL.
+    logos: DashMap<String, sonde_sources::logo::Logo>,
     active: DashMap<String, Active>,
     events: broadcast::Sender<CrawlJob>,
     shutdown: CancellationToken,
@@ -440,6 +444,8 @@ fn reads_site(req: &ScrapeRequest) -> bool {
         && o.attributes.is_empty()
         && !o.images
         && !o.contacts
+        && !o.tech
+        && o.signals.is_empty()
 }
 
 fn from_records(req: &ScrapeRequest, records: Vec<Record>, started: Instant) -> ScrapeResponse {
@@ -498,11 +504,16 @@ impl Crawler for DefaultCrawler {
             None => {
                 let spent = millis(queued.elapsed());
                 req.options.timeout_ms = millis(budget).saturating_sub(spent).max(1);
-                inner
-                    .pipeline
-                    .scrape(req, false, None, slot)
-                    .await?
-                    .response
+                if req.options.signals.is_empty() {
+                    let done = inner.pipeline.scrape(req, false, None, slot).await?;
+                    done.response
+                } else {
+                    let (url, signals) = (req.url.clone(), req.options.signals.clone());
+                    let delay = inner.settings.host_delay;
+                    let done = inner.look(req, None, slot, delay, |_| true).await;
+                    let done = done.unwrap_or_else(|e| signals::unanswered(&url, &signals, &e));
+                    done.response
+                }
             }
         };
         if let Some((_, key)) = cached.filter(|_| store)

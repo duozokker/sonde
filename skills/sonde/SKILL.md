@@ -14,6 +14,8 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A question | `sonde search "rust http client" --json` | Ranked results with URLs to cite |
 | One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
 | A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
+| A site, what is it built with? | `sonde scrape https://example.com --format tech` | CMS, shop, analytics, booking, chat, mail and hosting, each with its proof |
+| Many sites, which ones use a product? | `sonde scrape --signal "Acme=acme*,portal.acme.com" - < sites.txt` | Yes with page and proof, no, or unclear. Unclear is not a no |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |
 | A section of a site | `sonde crawl https://example.com/docs --json` | Many pages as Markdown. Without `--json`: an overview |
 | A site you crawled before | `sonde crawl https://example.com/docs --incremental` | What is new, changed or gone |

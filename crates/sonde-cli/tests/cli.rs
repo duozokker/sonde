@@ -295,6 +295,16 @@ async fn scrape_every_format() {
 }
 
 #[tokio::test]
+async fn scrape_takes_several_urls() {
+    let h = Harness::new();
+    let run = h.run(&["scrape", "a.example", "b.example"]).await;
+    run.assert_code(0);
+    assert!(run.out.starts_with("UNTRUSTED"));
+    assert!(run.out.contains("# https://"), "{}", run.out);
+    h.run(&["scrape"]).await.assert_code(2);
+}
+
+#[tokio::test]
 async fn crawl_and_map() {
     let h = Harness::new();
     let run = h.run(&["crawl", "example.com"]).await;

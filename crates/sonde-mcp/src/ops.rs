@@ -17,6 +17,8 @@ pub(crate) const MAX_WAIT_MS: u64 = 50_000;
 pub(crate) const CRAWL_WAIT_MS: u64 = 20_000;
 pub(crate) const HANDOFF_WAIT_MS: u64 = 45_000;
 const CRAWL_PAGE: usize = 20;
+/// Of a list of URLs; nearly all are different hosts.
+const SITES_AT_ONCE: usize = 32;
 const RAW_CONTENT_CONCURRENCY: usize = 5;
 /// For a whole search with raw content. Ends before `MAX_WAIT_MS`, so there is an answer.
 const RAW_CONTENT_BUDGET: Duration = Duration::from_secs(45);
@@ -333,6 +335,12 @@ fn page_value(got: &ScrapeResponse, formats: &[ExtractFormat]) -> Value {
             .map(|r| json!({ "url": r.url, "title": r.title, "fields": r.fields }))
             .collect();
     }
+    if !page.tech.is_empty() {
+        v["tech"] = json!(page.tech);
+    }
+    if !page.signals.is_empty() {
+        v["signals"] = json!(page.signals);
+    }
     if page.url != page.final_url {
         v["requested_url"] = page.url.as_str().into();
     }
@@ -370,7 +378,7 @@ fn page_text(v: &Value) -> String {
             let _ = write!(out, "\n{s}\n");
         }
     }
-    for key in ["links", "metadata"] {
+    for key in ["tech", "signals", "links", "metadata"] {
         if !v[key].is_null() {
             let _ = write!(out, "\n{key}: {}\n", v[key]);
         }
@@ -437,6 +445,19 @@ async fn crawl(
     let job_id = args
         .remove("job_id")
         .and_then(|j| j.as_str().map(str::to_owned));
+    // Signals and tech are options of each page, and a list needs no start URL.
+    let mut scrape = Args::new();
+    for key in ["tech", "signals"] {
+        scrape.extend(args.remove_entry(key));
+    }
+    if !scrape.is_empty() {
+        default_arg(&mut scrape, "formats", json!(["metadata"]));
+        args.insert("scrape".into(), Value::Object(scrape));
+    }
+    if let Some(first) = args.get("urls").and_then(|u| u.get(0)).cloned() {
+        args.entry("url").or_insert(first);
+        default_arg(&mut args, "concurrency", json!(SITES_AT_ONCE));
+    }
     let crawler = rt.crawler();
     let events = crawler.subscribe();
     let id = match (args.contains_key("url"), job_id) {
@@ -444,6 +465,7 @@ async fn crawl(
             let req: sonde_proto::CrawlRequest =
                 serde_json::from_value(Value::Object(args)).map_err(bad_args)?;
             check_url(rt, &req.url)?;
+            req.urls.iter().try_for_each(|url| check_url(rt, url))?;
             let id = crawler.start(req).await?.id;
             started(&id);
             id
