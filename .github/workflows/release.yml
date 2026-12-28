@@ -1,0 +1,105 @@
+# A tag such as v0.1.0 publishes binaries and images. A manual run only builds them.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions: {}
+env:
+  SONDE_COMMIT: ${{ github.sha }}
+jobs:
+  binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-linux }
+          - { os: ubuntu-22.04-arm, target: aarch64-linux }
+          - { os: macos-15, target: aarch64-macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - run: cargo build --release --locked -p sonde-cli
+      - env:
+          NAME: sonde-${{ matrix.target }}
+        run: |
+          ./target/release/sonde --version
+          mkdir "$NAME" && cp target/release/sonde README.md LICENSE "$NAME"
+          tar czf "$NAME.tar.gz" "$NAME"
+          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with:
+          subject-path: sonde-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonde-${{ matrix.target }}
+          path: sonde-${{ matrix.target }}.tar.gz*
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          OUTPUT: ${{ github.ref_type == 'tag' && '--push' || '' }}
+        run: |
+          for target in engine browser; do
+            docker buildx build -f docker/Dockerfile --target "$target" --provenance=false \
+              -t "$IMAGE:${VERSION//\//-}-$target-$ARCH" $OUTPUT .
+          done
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [binary, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for target in engine browser; do
+            docker buildx imagetools create -t "$IMAGE:$VERSION-$target" -t "$IMAGE:$target" \
+              "$IMAGE:$VERSION-$target-amd64" "$IMAGE:$VERSION-$target-arm64"
+          done
+          gh release create "$VERSION" --generate-notes sonde-*.tar.gz*

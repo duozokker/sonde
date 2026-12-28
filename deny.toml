@@ -1,0 +1,26 @@
+# The licence rule from AGENTS.md, plus known vulnerabilities. Run: cargo deny check
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow" # workspace members refer to each other by path
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
