@@ -10,7 +10,7 @@ Logic ported to Rust from other projects. Crates.io dependencies carry their own
 | [google-ads-transparency-mcp](https://github.com/block-town/google-ads-transparency-mcp) | MIT, 2025 Sam Town | Ads Transparency Center requests, field numbers and reading of text ads |
 | [youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api) | MIT, 2018 Jonas Depoix | Asking YouTube's player as the Android app for the list of captions |
 | [YouTube.js](https://github.com/LuanRT/YouTube.js) | MIT, 2021 LuanRT | Requests to YouTube's own interface and the token that asks for the comments of a video |
-| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense | Which YouTube client answers what, search filters, and the playlists of videos, shorts and streams of a channel. Where TikTok's pages keep videos and captions, and the request for the videos of an account |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense | Which YouTube client answers what, search filters, and the playlists of videos, shorts and streams of a channel. Where TikTok's pages keep videos and captions, and the request for the videos of an account. Asking X as a visitor: guest token, the public token of its web app, and where a post has its parts |
 | [extruct](https://github.com/scrapinghub/extruct) | BSD-3-Clause, Scrapinghub | Rules that turn microdata into properties |
 | [german-impressum-extractor](https://github.com/Liohtml/german-impressum-extractor) | MIT, Copyright 2026 Lionel Machire | Labels and patterns for register number, court, VAT number and managers of an imprint |
 | [handelsregister-cli](https://github.com/DespotB/handelsregister-cli) | MIT, Copyright 2026 Despot Bitschnau | Search form flow and result rows of handelsregister.de |

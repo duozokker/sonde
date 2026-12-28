@@ -11,8 +11,8 @@ refused the direct request, or where the last column says so.
 |---|---|---|---|---|---|---|
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
-| X | post | Text, author, date. No counts, no replies | 3 of 3 | 3 of 3 | 0.2 s | Official embed endpoint |
-| X | profile | A few posts, no follower count | 3 of 3 | 3 of 3 | 7.4 s | Chromium |
+| X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
+| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -35,18 +35,20 @@ refused the direct request, or where the last column says so.
 | Trustpilot | company | Rating, 20 reviews | 3 of 3 | 3 of 3 | 7.1 s | Chromium |
 | Kununu | company | Score, number of reviews, the page as Markdown | 0 of 3 | 3 of 3 | 11.2 s | Chromium, mostly needs the proxy |
 | XING | company | The page as Markdown | 3 of 3 | 3 of 3 | 0.6 s | Normal |
-| Reddit | post | **Title and author only** | 3 of 3 | 3 of 3 | 0.1 s | Official embed endpoint |
-| Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
+| Reddit | post | **Title and author.** Text, date, counts and comments when the archive Arctic Shift answers; it was down that day | 11 of 11 | not needed | 0.3 s | Official embed endpoint, archive |
+| Reddit | subreddit | Posts with counts and sometimes members, from an archive: each record names it and says how old its counts are. While Arctic Shift is down, 3 to 25 posts of the last front page the Internet Archive copied, hours to 16 months old. About three communities a minute | 11 of 11, first round 10 | not needed | 4.3 s | Archives. Reddit itself refuses servers and the proxy |
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
-compared with what the page or another reader shows. YouTube and LinkedIn were read twice too and
-compared with yt-dlp and LinkedIn's embed pages; the table has the second round. In the first a
-stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the day, and 2 of 10 people
-were refused after many reads. Three pages per row, as for the others, are few, and platforms
-change without notice. Measure again with
-`SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`, which asks for profile, posts, post,
-comments, search, transcript and reviews of each platform in about a minute. The pages are in
-[bench/platforms/pages.txt](../bench/platforms/pages.txt).
+compared with what the page or another reader shows. YouTube and LinkedIn were read twice too
+and compared with yt-dlp and LinkedIn's embed pages; the table has the second round. In the
+first a stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the day, and 2 of 10
+people were refused after many reads. X and Reddit were read twice as well, the second time half
+an hour later. X profiles were compared with the page in a browser, posts and replies with the
+embed text, archived Reddit posts with what Reddit says of them now: 31 of 33 are the same, 2
+were deleted since. Three pages per row, as for the others, are few, and platforms change
+without notice. Measure again with `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`,
+which asks for profile, posts, post, comments, search, transcript and reviews of each platform
+in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platforms/pages.txt).
 
 ## Reviews
 
@@ -89,10 +91,10 @@ Sonde says so instead of returning the login form: the scrape has the challenge
 signed in, or hand a session to a person who signs in. `refused` means that the site turns
 away the address of the server.
 
-Needs a login: X replies and search, LinkedIn search for people, private profiles
-everywhere, some public Threads profiles, the texts of TikTok comments, the latest posts of an
-Instagram hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag
-only after a captcha.
+Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
+private profiles everywhere, some public Threads profiles, the texts of TikTok comments, the
+latest posts of an Instagram hashtag, Facebook groups and older posts. TikTok lists the latest
+videos of a hashtag only after a captcha.
 
 ## Terms and personal data
 
