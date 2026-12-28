@@ -250,6 +250,10 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
             let _ = writeln!(body, "Published: {date}");
             r["published_date"] = date.as_str().into();
         }
+        if !hit.fields.is_empty() {
+            r["fields"] = Value::Object(hit.fields.clone());
+            let _ = writeln!(body, "{}", r["fields"]);
+        }
         if let Some(raw) = &hit.raw_content {
             let _ = writeln!(body, "\n{raw}");
             r["raw_content"] = raw.as_str().into();
@@ -321,6 +325,13 @@ fn page_value(got: &ScrapeResponse, formats: &[ExtractFormat]) -> Value {
     }
     if formats.contains(&ExtractFormat::Metadata) {
         v["metadata"] = json!(page.metadata);
+    }
+    if !page.records.is_empty() {
+        v["records"] = page
+            .records
+            .iter()
+            .map(|r| json!({ "url": r.url, "title": r.title, "fields": r.fields }))
+            .collect();
     }
     if page.url != page.final_url {
         v["requested_url"] = page.url.as_str().into();

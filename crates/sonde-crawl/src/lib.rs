@@ -40,10 +40,12 @@ use politeness::{HostLimiter, Slots};
 use scrape::{Pipeline, millis};
 use sha2::{Digest, Sha256};
 use sonde_proto::{
-    BrowserPool, CrawlChanges, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest, Crawler,
-    EgressGuard, ErrorCode, ExtractFormat, Extractor, Fetcher, MapRequest, MapResponse,
-    ScrapeRequest, ScrapeResponse, SondeError, SondeResult, async_trait, new_id,
+    BrowserPool, ChallengeVerdict, CrawlChanges, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest,
+    Crawler, EgressGuard, ErrorCode, ExtractFormat, ExtractedPage, Extractor, Fetcher, MapRequest,
+    MapResponse, Record, RenderMode, ScrapeRequest, ScrapeResponse, SondeError, SondeResult,
+    async_trait, new_id,
 };
+use sonde_sources::Sources;
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -108,6 +110,7 @@ pub struct CrawlerBuilder {
     pipeline: Pipeline,
     database: Option<PathBuf>,
     settings: Settings,
+    sources: Option<Arc<Sources>>,
     resume: bool,
 }
 
@@ -129,6 +132,12 @@ impl CrawlerBuilder {
     /// the SSRF policy themselves; this is the extra, early check.
     pub fn egress(mut self, guard: Arc<dyn EgressGuard>) -> Self {
         self.pipeline.egress = Some(guard);
+        self
+    }
+
+    /// Ask these first for a site they know.
+    pub fn sources(mut self, sources: Arc<Sources>) -> Self {
+        self.sources = Some(sources);
         self
     }
 
@@ -217,6 +226,7 @@ impl CrawlerBuilder {
             job_slots: Slots::new(self.settings.max_jobs),
             limiter: HostLimiter::default(),
             settings: self.settings,
+            sources: self.sources,
             active: DashMap::new(),
             events: broadcast::channel(256).0,
             shutdown: CancellationToken::new(),
@@ -242,6 +252,7 @@ struct Inner {
     limiter: HostLimiter,
     job_slots: Slots,
     settings: Settings,
+    sources: Option<Arc<Sources>>,
     active: DashMap<String, Active>,
     events: broadcast::Sender<CrawlJob>,
     shutdown: CancellationToken,
@@ -390,6 +401,7 @@ impl DefaultCrawler {
             },
             database: None,
             settings: Settings::default(),
+            sources: None,
             resume: true,
         }
     }
@@ -412,6 +424,42 @@ impl DefaultCrawler {
         same.options.timeout_ms = 0;
         let encoded = serde_json::to_vec(&same).ok()?;
         Some((max_age, hex::encode(Sha256::digest(encoded))))
+    }
+}
+
+/// Only a plain request for the content: whoever asks for the page itself gets the page.
+fn reads_site(req: &ScrapeRequest) -> bool {
+    let o = &req.options;
+    let content = |f| matches!(f, &ExtractFormat::Markdown | &ExtractFormat::Metadata);
+    o.extract.formats.iter().all(content)
+        && o.extract.include_tags.is_empty()
+        && o.extract.exclude_tags.is_empty()
+        && o.headers.is_empty()
+        && o.proxy.is_none()
+        && o.render == RenderMode::Auto
+        && o.attributes.is_empty()
+        && !o.images
+        && !o.contacts
+}
+
+fn from_records(req: &ScrapeRequest, records: Vec<Record>, started: Instant) -> ScrapeResponse {
+    let section = |r: &Record| format!("# {}\n\n{}", r.title, r.text);
+    let markdown = records.iter().map(section).collect::<Vec<_>>().join("\n\n");
+    ScrapeResponse {
+        page: ExtractedPage {
+            url: req.url.to_string(),
+            final_url: req.url.to_string(),
+            title: records.first().map(|r| r.title.clone()),
+            word_count: markdown.split_whitespace().count(),
+            markdown: Some(markdown),
+            charset: "utf-8".into(),
+            records,
+            ..ExtractedPage::default()
+        },
+        status: 200,
+        challenge: ChallengeVerdict::default(),
+        rendered: false,
+        elapsed_ms: millis(started.elapsed()),
     }
 }
 
@@ -441,9 +489,22 @@ impl Crawler for DefaultCrawler {
                 SondeError::new(ErrorCode::CapacityExhausted, "too many pages in progress")
                     .with_fix("Retry later, or raise timeout_ms.")
             })?;
-        req.options.timeout_ms -= millis(queued.elapsed()).min(req.options.timeout_ms);
-        let scraped = inner.pipeline.scrape(req, false, None, slot).await?;
-        let response = scraped.response;
+        let known = match &inner.sources {
+            Some(sources) if reads_site(&req) => sources.read(&req.url).await,
+            _ => None,
+        };
+        let response = match known {
+            Some(records) => from_records(&req, records, started),
+            None => {
+                let spent = millis(queued.elapsed());
+                req.options.timeout_ms = millis(budget).saturating_sub(spent).max(1);
+                inner
+                    .pipeline
+                    .scrape(req, false, None, slot)
+                    .await?
+                    .response
+            }
+        };
         if let Some((_, key)) = cached.filter(|_| store)
             && (200..300).contains(&response.status)
             && !response.challenge.is_blocked()

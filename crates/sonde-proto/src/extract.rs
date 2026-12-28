@@ -102,7 +102,7 @@ pub struct SocialProfile {
 }
 
 /// Every string here is untrusted page content. Formats not requested are `None`/empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExtractedPage {
     pub url: String,
@@ -122,6 +122,9 @@ pub struct ExtractedPage {
     pub attributes: Vec<AttributeValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contacts: Option<Contacts>,
+    /// Filled when a [`Source`](crate::Source) knows the site.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<crate::Record>,
     /// `og:*`, `twitter:*`, `canonical`, `lang`, …
     pub metadata: BTreeMap<String, String>,
     pub word_count: usize,

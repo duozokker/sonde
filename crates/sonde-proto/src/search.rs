@@ -20,6 +20,20 @@ pub enum SearchTopic {
     General,
     News,
     Finance,
+    Company,
+    Person,
+    Job,
+    Place,
+    Post,
+    Product,
+    Ad,
+}
+
+impl SearchTopic {
+    /// Answered by web search engines; the others by a [`Source`](crate::Source).
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::General | Self::News | Self::Finance)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +61,9 @@ pub struct SearchRequest {
     pub topic: SearchTopic,
     #[serde(default)]
     pub time_range: Option<TimeRange>,
+    /// Town, region or country, for topics other than the web ones.
+    #[serde(default)]
+    pub location: Option<String>,
     /// The search engine leaves `raw_content` empty; `sonde-api` and `sonde-mcp`
     /// fill it through `Crawler::scrape`.
     #[serde(default)]
@@ -70,6 +87,7 @@ impl SearchRequest {
             exclude_domains: Vec::new(),
             topic: SearchTopic::default(),
             time_range: None,
+            location: None,
             include_raw_content: false,
             engines: Vec::new(),
         }
@@ -100,6 +118,9 @@ pub struct SearchHit {
     pub published_date: Option<String>,
     pub citations: Vec<Citation>,
     pub raw_content: Option<String>,
+    /// See [`Record`](crate::Record); empty for web pages.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

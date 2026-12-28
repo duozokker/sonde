@@ -21,6 +21,7 @@ pub mod mock;
 pub mod runtime;
 pub mod search;
 pub mod secret;
+pub mod source;
 pub mod takeover;
 
 pub use browser::*;
@@ -34,6 +35,7 @@ pub use mcp::*;
 pub use runtime::*;
 pub use search::*;
 pub use secret::*;
+pub use source::*;
 pub use takeover::*;
 
 // Types that appear in the public API, so implementers never mismatch versions.

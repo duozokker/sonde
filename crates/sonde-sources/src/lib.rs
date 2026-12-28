@@ -1,0 +1,155 @@
+//! Typed answers from single sites, registers and public APIs.
+//!
+//! One file per source, listed in [`Sources::new`]. `search` asks the sources of a topic,
+//! `scrape` asks the one that knows the site.
+
+use futures_util::future::join_all;
+use sonde_proto::{
+    Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
+    SearchResponse, SondeError, SondeResult, Source, Url, async_trait,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::time::timeout;
+
+/// The slowest source must not hold up the others for longer.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+pub struct Sources {
+    list: Vec<Box<dyn Source>>,
+    http: Arc<dyn Fetcher>,
+    web: Arc<dyn SearchEngine>,
+}
+
+impl Sources {
+    /// `web` answers the topics that are plain web search.
+    pub fn new(http: Arc<dyn Fetcher>, web: Arc<dyn SearchEngine>) -> Self {
+        let list: Vec<Box<dyn Source>> = vec![];
+        Self { list, http, web }
+    }
+
+    /// `None` when no source knows the site or the one that does failed.
+    pub async fn read(&self, url: &Url) -> Option<Vec<Record>> {
+        let source = self.list.iter().find(|s| s.reads(url))?;
+        match timeout(PATIENCE, source.read(url, &*self.http)).await {
+            Ok(Ok(records)) if !records.is_empty() => Some(records),
+            Ok(Err(e)) => {
+                tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn find(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        let started = Instant::now();
+        if req.query.trim().is_empty() {
+            return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
+        }
+        let asked = self
+            .list
+            .iter()
+            .filter(|s| wanted(s.as_ref(), req))
+            .map(|s| async {
+                let answer = timeout(PATIENCE, s.find(req, &*self.http)).await;
+                let late = || Err(SondeError::timeout(s.name(), PATIENCE.as_millis() as u64));
+                (s.name(), answer.unwrap_or_else(|_| late()))
+            });
+        let mut response = SearchResponse {
+            query: req.query.clone(),
+            ..SearchResponse::default()
+        };
+        let mut lists = Vec::new();
+        for (name, answer) in join_all(asked).await {
+            match answer {
+                Ok(records) => {
+                    response.engines_used.push(name.to_owned());
+                    lists.push((name, records));
+                }
+                Err(error) => response.engines_failed.push(EngineFailure {
+                    engine: name.to_owned(),
+                    error,
+                }),
+            }
+        }
+        if lists.is_empty() {
+            return Err(match response.engines_failed.into_iter().next() {
+                Some(failure) => failure.error,
+                None => SondeError::new(ErrorCode::NotConfigured, "no source for this topic")
+                    .with_fix("Use another topic, or drop the engine names."),
+            });
+        }
+        response.results = merged(lists);
+        response.results.truncate(req.max_results);
+        response.response_time_ms = started.elapsed().as_millis() as u64;
+        Ok(response)
+    }
+}
+
+fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
+    source.topics().contains(&req.topic)
+        && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
+}
+
+/// Takes the best of each source in turn. The same URL twice becomes one hit that keeps
+/// the first value of every field.
+fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
+    let mut ranked: Vec<_> = lists
+        .into_iter()
+        .flat_map(|(name, records)| (1u32..).zip(records).map(move |(rank, r)| (rank, name, r)))
+        .collect();
+    ranked.sort_by_key(|(rank, ..)| *rank);
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    for (rank, name, record) in ranked {
+        let citation = Citation {
+            engine: name.to_owned(),
+            rank,
+        };
+        if let Some(&i) = known.get(&record.url) {
+            let hit = &mut hits[i];
+            for (key, value) in record.fields {
+                hit.fields.entry(key).or_insert(value);
+            }
+            if hit.engines_matched.iter().all(|e| e != name) {
+                hit.engines_matched.push(name.to_owned());
+                hit.citations.push(citation);
+            }
+            continue;
+        }
+        known.insert(record.url.clone(), hits.len());
+        hits.push(SearchHit {
+            title: record.title,
+            url: record.url,
+            snippet: record.text,
+            score: 1.0 / f64::from(rank),
+            engine: name.to_owned(),
+            engines_matched: vec![name.to_owned()],
+            published_date: record.published_date,
+            citations: vec![citation],
+            raw_content: None,
+            fields: record.fields,
+        });
+    }
+    hits
+}
+
+#[async_trait]
+impl SearchEngine for Sources {
+    fn name(&self) -> &str {
+        self.web.name()
+    }
+    async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        if req.topic.is_web() {
+            self.web.search(req).await
+        } else {
+            self.find(req).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

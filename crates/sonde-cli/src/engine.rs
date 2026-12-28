@@ -11,6 +11,7 @@ use sonde_proto::{
     SondeRuntime, TakeoverController,
 };
 use sonde_search::MetaSearchEngine;
+use sonde_sources::Sources;
 use sonde_takeover::DefaultTakeoverController;
 use std::{
     os::unix::fs::DirBuilderExt,
@@ -58,24 +59,26 @@ impl Engine {
                 ),
         );
         let browser: Arc<dyn BrowserPool> = pool.clone();
+        let web = Arc::new(MetaSearchEngine::from_config(&config, fetcher.clone()));
+        let search = Arc::new(Sources::new(fetcher.clone(), web));
         let crawler = DefaultCrawler::builder(fetcher.clone(), extractor.clone())
             .browser(browser.clone())
             .fallback_proxy(config.fallback_proxy.is_some())
             .egress(egress.clone())
+            .sources(search.clone())
             .data_dir(&config.data_dir)
             // Unfinished jobs belong to the daemon.
             .resume(role == Role::Daemon)
             .retention_hours(config.crawl_retention_hours)
             .store_max_mb(config.crawl_store_max_mb)
             .build()?;
-        let search = MetaSearchEngine::from_config(&config, fetcher.clone());
         let takeover = DefaultTakeoverController::new(config.clone(), browser);
         Ok(Arc::new(Self {
             egress,
             fetcher,
             extractor,
             crawler: Arc::new(crawler),
-            search: Arc::new(search),
+            search,
             pool,
             takeover: Arc::new(takeover),
             role,
