@@ -443,7 +443,7 @@ impl SearchEngine for MockEngine {
         if req.query.trim().is_empty() {
             return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
         }
-        let results = (1..=req.max_results.min(20) as u32)
+        let results = (1..=req.max_results.min(req.topic.max_results()) as u32)
             .map(|rank| SearchHit {
                 title: format!("Result {rank}"),
                 url: format!("https://example.com/{rank}"),
