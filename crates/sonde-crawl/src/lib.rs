@@ -19,7 +19,6 @@
 //! # }
 //! ```
 
-mod contacts;
 mod discovery;
 mod elements;
 mod job;

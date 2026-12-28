@@ -175,7 +175,8 @@ async fn help_leads_with_the_one_command_and_builds_nothing() {
     assert_eq!(run.out.lines().next(), Some("sonde scrape <url>"));
     assert!(!run.out.contains(env!("CARGO_PKG_VERSION")), "{}", run.out);
     for command in [
-        "serve", "search", "scrape", "crawl", "map", "session", "mcp", "install", "status", "bench",
+        "serve", "search", "email", "scrape", "crawl", "map", "session", "mcp", "install",
+        "status", "bench",
     ] {
         assert!(run.out.contains(command), "{command} missing");
     }
@@ -208,6 +209,11 @@ async fn unknown_flags_exit_2_without_side_effects() {
     }
     assert_eq!(h.built(), 0);
     assert!(snapshot(home.path()).is_empty());
+
+    // Refused before any mail server is asked.
+    let run = h.run(&["email", "erika", "--json"]).await;
+    run.assert_code(2);
+    assert_eq!(run.json()["error"]["code"], "invalid_request");
 
     let run = h.run(&["search", "q", "--bogus", "--json"]).await;
     run.assert_code(2);

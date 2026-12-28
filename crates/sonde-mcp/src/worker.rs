@@ -354,6 +354,7 @@ fn sonde_object(call: &Caller) -> HostValue {
     let f = |op, positional| host_function(call, op, positional);
     HostValue::object([
         ("search", f(Op::Search, Some("query"))),
+        ("email", f(Op::Email, Some("question"))),
         ("scrape", f(Op::Scrape, Some("url"))),
         ("crawl", f(Op::Crawl, Some("url"))),
         ("map", f(Op::Map, Some("url"))),

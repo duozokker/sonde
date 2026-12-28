@@ -37,12 +37,12 @@ static SPELLED_DOT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\s+(?:dot|pun
 
 /// International numbers, and national ones with their leading zero.
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?:\+\(?[1-9]|\b00[1-9]|\(0[1-9]|\b0[1-9])[0-9 \u{a0}()/.–-]{4,30}[0-9]")
+    regex(r"(?:\+ ?\(?[1-9]|\b00[1-9]|\(0[1-9]|\b0[1-9])[0-9 \u{a0}()/.–-]{4,30}[0-9]")
 });
 /// Any number that is called one.
 static LABELLED: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)\b(?:tel|telefon|telephone|phone|fon|mobil|mobile|handy|call)\b[ \u{a0}.:]*([(]?[1-9][0-9 \u{a0}()/.–-]{4,30}[0-9])",
+        r"(?i)\b(?:tel|telefon|telephone|phone|fon|mobil|mobile|handy|call)\b[ \u{a0}.:]*([(]?[0-9][0-9 \u{a0}()/.–-]{4,30}[0-9])",
     )
 });
 /// Dates and opening hours look like national numbers.
@@ -54,7 +54,7 @@ static NOT_A_PHONE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `text` is what the page shows, `hrefs` are its link targets as written and `hidden` its
 /// `data-cfemail` attributes. `links` have absolute URLs.
-pub(crate) fn find(
+pub fn find(
     text: &str,
     hrefs: &[String],
     hidden: &[String],
@@ -79,7 +79,7 @@ fn target<'a>(href: &'a str, schemes: &[&str], end: char) -> Option<std::borrow:
     percent_decode_str(rest).decode_utf8().ok()
 }
 
-fn emails(text: &str, hrefs: &[String], hidden: &[String]) -> Vec<String> {
+pub(crate) fn emails(text: &str, hrefs: &[String], hidden: &[String]) -> Vec<String> {
     let mut found: Vec<String> = hrefs
         .iter()
         .filter_map(|h| target(h, &["mailto"], '?'))
@@ -119,13 +119,13 @@ fn is_file(address: &str) -> bool {
 }
 
 /// Cloudflare's address protection: hex, every byte XORed with the first.
-fn cloudflare(code: &str) -> Option<String> {
+pub(crate) fn cloudflare(code: &str) -> Option<String> {
     let bytes = hex::decode(code.split(['?', '&']).next()?).ok()?;
     let (key, rest) = bytes.split_first()?;
     String::from_utf8(rest.iter().map(|b| b ^ key).collect()).ok()
 }
 
-fn phones(text: &str, hrefs: &[String]) -> Vec<String> {
+pub(crate) fn phones(text: &str, hrefs: &[String]) -> Vec<String> {
     let linked = hrefs
         .iter()
         .filter_map(|h| target(h, &["tel", "callto", "phone", "telephone"], ';'))
@@ -291,45 +291,44 @@ fn social(link: &str) -> Option<SocialProfile> {
     })
 }
 
-/// The link most likely to name the site's owner. German sites have to have one.
-fn imprint(links: &[PageLink], page: &Url) -> Option<String> {
-    const NAMES: [&str; 9] = [
+/// How well a link fits the page that names the site's owner. German sites have to have one.
+pub(crate) fn imprint_score(url: &Url, text: &str) -> Option<usize> {
+    const NAMES: [&str; 10] = [
         "impressum",
         "imprint",
         "anbieterkennzeichnung",
         "legal notice",
+        "legal info",
         "mentions légales",
         "mentions legales",
         "aviso legal",
         "note legali",
         "colofon",
     ];
-    let score = |url: &Url, text: &str| {
-        let text = text.trim().to_lowercase();
-        let path = url.path().to_lowercase().replace(['-', '_'], " ");
-        NAMES
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                let fit = if text == *name {
-                    3
-                } else if path.contains(name) {
-                    2
-                } else if text.contains(name) && text.len() < 60 {
-                    1
-                } else {
-                    return None;
-                };
-                Some(fit * NAMES.len() - i)
-            })
-            .max()
-    };
-    let own = score(page, "").map(|s| (s, page.clone()));
+    let text = text.trim().to_lowercase();
+    let path = url.path().to_lowercase().replace(['-', '_'], " ");
+    let fits = NAMES.iter().enumerate().filter_map(|(i, name)| {
+        let fit = if text == *name {
+            3
+        } else if path.contains(name) {
+            2
+        } else if text.contains(name) && text.len() < 60 {
+            1
+        } else {
+            return None;
+        };
+        Some(fit * NAMES.len() - i)
+    });
+    fits.max()
+}
+
+fn imprint(links: &[PageLink], page: &Url) -> Option<String> {
+    let own = imprint_score(page, "").map(|s| (s, page.clone()));
     links
         .iter()
         .filter_map(|link| {
             let url = Url::parse(&link.url).ok()?;
-            Some((score(&url, &link.text)?, url))
+            Some((imprint_score(&url, &link.text)?, url))
         })
         .chain(own)
         // The first of equals wins.
@@ -397,6 +396,8 @@ mod tests {
             ("Telefon: +49 (0)30 1234567", "+49 (0)30 1234567"),
             ("Tel. 030/123 45-0", "030/123 45-0"),
             ("(030) 1234567", "(030) 1234567"),
+            ("+ 49 30 1234567", "+ 49 30 1234567"),
+            ("Tel. 0 30 / 12 34 – 0", "0 30 / 12 34 – 0"),
             ("0049 171 1234567", "0049 171 1234567"),
             ("Phone: 415-555-2671", "415-555-2671"),
             ("Fax +49 30 999999, Tel: +49 30 1234567", "+49 30 1234567"),

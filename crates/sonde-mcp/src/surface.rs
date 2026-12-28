@@ -60,6 +60,7 @@ search, fetch in parallel, filter, and return only what you need. The program bo
 must `return` a JSON value. Only the `sonde` object is available: no fetch, filesystem, process or modules.
 API (all async; options are the trailing object):
 sonde.search(query, {max_results, search_depth, topic, location, time_range, include_domains, exclude_domains, include_raw_content, include_suggestions, rank_of}) -> {results:[{title,url,snippet,score,fields}],suggestions,questions,rank}; topic company, person, job, place, post, product or ad asks registers and platforms and fills fields
+sonde.email('erika@example.de' or 'Erika Mustermann@example.de') -> same shape; asks the mail server without sending, fields.email_status is valid, invalid, accept_all or unknown
 sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms, tech, signals:[{name, look_for}]}) -> {url,title,status,markdown,tech,signals:[{name,answer,url,snippet}]}; answer is yes, no or unclear
 sonde.map(url, {search, limit, include_subdomains}) -> {links:[{url,title}]}
 sonde.crawl(url, {limit, max_depth, include_paths, exclude_paths, wait_ms}), or sonde.crawl({urls, tech, signals}) for a list of sites -> {job_id,state,pages,next_cursor}; while there is a next_cursor, get more pages with sonde.crawl({job_id, cursor: next_cursor})

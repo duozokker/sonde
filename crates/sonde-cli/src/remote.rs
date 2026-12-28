@@ -145,6 +145,10 @@ impl RemoteRunner for RestClient {
                 let page = call.post(&["scrape"], body, req.options.timeout_ms);
                 Reply::Scrape(Box::new(page.await?))
             }
+            Operation::Email(question) => Reply::Search(
+                call.post(&["email"], json!({ "question": question }), DEFAULT_MS)
+                    .await?,
+            ),
             Operation::Map(req) => {
                 Reply::Map(call.post(&["map"], body_of(&req)?, req.timeout_ms).await?)
             }

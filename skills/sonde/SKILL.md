@@ -24,6 +24,8 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | Many sites, which ones use a product? | `sonde scrape --signal "Acme=acme*,portal.acme.com" - < sites.txt` | Yes with page and proof, no, or unclear. Unclear is not a no |
 | A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript |
 | A topic people post about | `sonde search "heat pump noise" --topic post` | Posts from Bluesky, Hacker News, Mastodon, Threads and YouTube |
+| A company, looking for its people | `sonde search "who runs example.de" --topic person` | Names, roles and work addresses |
+| A name and a company, or an address | `sonde email "Erika Mustermann@example.de"` | The address and whether its server takes mail |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |
 | A section of a site | `sonde crawl https://example.com/docs --json` | Many pages as Markdown. Without `--json`: an overview |
 | A site you crawled before | `sonde crawl https://example.com/docs --incremental` | What is new, changed or gone |

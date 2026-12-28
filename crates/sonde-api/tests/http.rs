@@ -122,6 +122,8 @@ async fn native_routes_round_trip_proto_types() {
     let page: ScrapeResponse =
         read(&post(&app, "/api/scrape", to(&ScrapeRequest::new(url.clone()))).await);
     assert_eq!(page.status, 200);
+    let bad = post(&app, "/api/email", json!({ "question": "erika" })).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
     let _: MapResponse = read(&post(&app, "/api/map", to(&MapRequest::new(url.clone()))).await);
 
     let job: CrawlJob = read(&post(&app, "/api/crawl", to(&CrawlRequest::new(url))).await);
