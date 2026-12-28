@@ -7,6 +7,8 @@ mod arbeitsagentur;
 mod ats;
 mod bluesky;
 mod company;
+pub mod contacts;
+mod email;
 mod embedded;
 mod facebook;
 mod google_ads;
@@ -19,11 +21,15 @@ mod linkedin;
 mod linkedin_jobs;
 pub mod logo;
 mod mastodon;
+mod names;
 mod oembed;
 mod openstreetmap;
+mod page;
+mod person;
 mod place;
 mod shopify;
 pub mod signals;
+mod smtp;
 pub mod structured;
 pub mod tech;
 mod telegram;
@@ -32,6 +38,8 @@ mod tiktok;
 mod trustpilot;
 mod web;
 mod youtube;
+
+pub use email::email;
 
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -67,6 +75,7 @@ impl Sources {
             Box::new(google_ads::GoogleAds),
             Box::new(idealo::Idealo),
             Box::new(shopify::Shopify),
+            Box::new(person::Website),
             Box::new(bluesky::Bluesky),
             Box::new(facebook::Facebook),
             Box::new(hackernews::HackerNews),
@@ -133,7 +142,9 @@ impl Sources {
                         response.engines_failed.push(EngineFailure {
                             engine: name.to_owned(),
                             error: SondeError::new(ErrorCode::Timeout, "listed only a part")
-                                .with_fix("Ask for smaller areas, e.g. one postal code at a time."),
+                                .with_fix(
+                                    "Narrow the question, e.g. to one postal code or one person.",
+                                ),
                         });
                     }
                     response.engines_used.push(name.to_owned());

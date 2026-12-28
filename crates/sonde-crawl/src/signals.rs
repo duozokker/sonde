@@ -173,7 +173,19 @@ impl Inner {
             .collect();
         let mut req = req;
         req.options.images |= !logos.is_empty();
-        let mut first = self.pipeline.scrape(req, true, known, slot).await?;
+        let mut first = self.pipeline.scrape(req.clone(), true, known, slot).await?;
+        // Directories keep dead links to sites that are still there.
+        let mut home = first.final_url.clone();
+        home.set_path("/");
+        home.set_query(None);
+        if matches!(first.response.status, 404 | 410) && home != first.final_url && allowed(&home) {
+            let host = home.host_str().unwrap_or_default().to_owned();
+            let slot = self.limiter.wait(&host, delay, &self.pipeline.slots).await;
+            req.url = home;
+            if let Ok(found) = self.pipeline.scrape(req, true, None, slot).await {
+                first = found;
+            }
+        }
         let mut pictures: Vec<(Url, String)> = Vec::new();
         let mut keep = |page: &Url, found: Vec<String>| {
             let new = found

@@ -317,6 +317,7 @@ async fn dispatch(
             req.exclude_domains = a.exclude_domain;
             Operation::Search(req)
         }
+        Command::Email { question } => Operation::Email(question),
         Command::Scrape(a) => {
             format = a.format;
             let mut urls = args::web_urls(&a.urls, std::io::stdin())?;

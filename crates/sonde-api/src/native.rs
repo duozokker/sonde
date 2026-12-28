@@ -27,6 +27,7 @@ const CHANGES_LIMIT: usize = 1000;
 pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .route("/api/search", post(search))
+        .route("/api/email", post(email))
         .route("/api/scrape", post(scrape))
         .route("/api/map", post(map))
         .route("/api/crawl", post(start))
@@ -54,6 +55,21 @@ async fn search(
         found.response_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
     Ok(Json(found))
+}
+
+#[derive(Deserialize)]
+struct EmailQuestion {
+    question: String,
+}
+
+async fn email(
+    State(s): State<ApiState>,
+    ApiJson(req): ApiJson<EmailQuestion>,
+) -> ApiResult<Json<SearchResponse>> {
+    let rt = s.runtime();
+    Ok(Json(
+        sonde_sources::email(&req.question, &*rt.fetcher(), &*rt.egress()).await?,
+    ))
 }
 
 async fn scrape(

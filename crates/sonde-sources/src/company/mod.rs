@@ -95,7 +95,7 @@ fn sparql(url: Url) -> FetchRequest {
 }
 
 /// Asks under Sonde's own name.
-fn accepting(url: Url, kind: &str) -> FetchRequest {
+pub(crate) fn accepting(url: Url, kind: &str) -> FetchRequest {
     let mut req = FetchRequest::new(url);
     req.profile = BrowserProfile::Raw;
     req.headers.push("accept", kind);
@@ -224,7 +224,7 @@ fn names(query: &str, name: &str) -> bool {
 }
 
 /// The legal form a name ends with, longest first.
-fn legal_form(name: &str) -> Option<&str> {
+pub(crate) fn legal_form(name: &str) -> Option<&str> {
     static FORM: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
             r"(?:^|[\s(-])((?:(?:g?GmbH|UG(?: ?\(haftungsbeschränkt\))?|AG|SE|Ges\.?m\.?b\.?H\.?) ?(?:&|und|\+) ?Co\.? ?(?:KGaA|KG|OHG|OG))",

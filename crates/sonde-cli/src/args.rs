@@ -86,6 +86,11 @@ pub enum Command {
     Serve(ServeArgs),
     /// Search the web.
     Search(SearchArgs),
+    /// Check an email address, or find a person's: `Erika Mustermann@example.de`.
+    Email {
+        /// erika@example.de, or a full name and the company's domain.
+        question: String,
+    },
     /// Read one page.
     Scrape(ScrapeArgs),
     /// Scrape a site by following its links.

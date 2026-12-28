@@ -351,9 +351,10 @@
     // of an animation, or one before its start.
     const stopped = !drawn || clock.currentTime === time;
     const waits = (a) => stopped || a.pending || a.currentTime <= 0;
-    const moving = !before || running.some(waits) ||
-      ["x", "y", "width", "height"].some((k) => before[k] !== box[k]);
     const ends = running.some((a) => a.effect?.getComputedTiming().endTime < 5000);
+    // The clock can also run ahead of what is drawn, so a short animation is waited out.
+    const moving = !before || ends || running.some(waits) ||
+      ["x", "y", "width", "height"].some((k) => before[k] !== box[k]);
     return { ...climb(el, box.left + box.width / 2, box.top + box.height / 2), moving, ends };
   };
 

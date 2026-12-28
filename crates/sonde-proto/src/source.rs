@@ -12,7 +12,13 @@ use serde_json::{Map, Value};
 ///   `email`, `register`, `vat_id`, `lei`, `managers`, `people`, `industry`, `employees`, `founded`,
 ///   `region`, `status`, `tickers`, `verified_by` (registers that confirm it); from a map
 ///   also what a place has
-/// - person: `role`, `company`, `email`, `email_status`, `phone`, `profile_url`
+/// - person: `role`, `company`, `website`, `phone`, `profile_url`, `email`,
+///   `email_source` (where it is from: `published` by the company, `pattern` when put together,
+///   `shared` by the whole company), `email_confidence` (0 to 1, that it is this person's),
+///   `email_status` (what its mail server says: `valid`, `invalid`, `accept_all` or `unknown`;
+///   missing when not asked), `email_kind` (`person`, `role`, `free`, `disposable`),
+///   `mail_provider`, `objects_to_ads` (page on which the company refuses advertising mail;
+///   nothing here ever says that one may write)
 /// - job: `company`, `location`, `remote`, `salary`, `apply_url`
 /// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
 ///   `website`, `lat`, `lon`, `rating`, `reviews`, `category`, `specialty` (of a

@@ -16,6 +16,7 @@ const PAGE_BATCH: usize = 50;
 #[derive(Debug, Clone)]
 pub enum Operation {
     Search(SearchRequest),
+    Email(String),
     Scrape(ScrapeRequest),
     Crawl {
         request: CrawlRequest,
@@ -91,6 +92,9 @@ pub(crate) fn add_changes(all: &mut Option<CrawlChanges>, mut more: CrawlChanges
 pub(crate) async fn run_local(rt: &dyn SondeRuntime, op: Operation) -> SondeResult<Reply> {
     Ok(match op {
         Operation::Search(req) => Reply::Search(rt.search().search(&req).await?),
+        Operation::Email(question) => {
+            Reply::Search(sonde_sources::email(&question, &*rt.fetcher(), &*rt.egress()).await?)
+        }
         Operation::Scrape(req) => Reply::Scrape(Box::new(rt.crawler().scrape(req).await?)),
         Operation::Crawl {
             request,

@@ -145,6 +145,10 @@ async fn script_errors_are_catchable_and_report_what_is_left() {
         (&json!("timeout"), &json!(true))
     );
     assert!(!got["fix"].as_str().unwrap().is_empty());
+    let got = f
+        .js("try { await sonde.email('erika') } catch (e) { return e.code }")
+        .await;
+    assert_eq!(got, "invalid_request");
 
     let got = f
         .tool(

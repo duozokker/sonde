@@ -45,6 +45,7 @@ agent. You can also read [the guide](docs/agent-setup.md) and do it by hand.
 |---|---|
 | **Search** | Google's results in about a third of a second, without an API key. Other engines step in when needed |
 | **Find companies, jobs, places, products, ads and posts** | Asks registers, directories and platforms, and answers with typed fields. `sonde search "tax firms" --topic company --location Mannheim --max 1000` |
+| **Find people and their addresses** | Reads who runs a company from its own website, and asks the mail server whether an address exists, without sending anything. `sonde email "Erika Mustermann@example.de"` |
 | **Check a list of sites** | Says which ones use a product, with the page that proves it, or what a site is built with |
 | **Scrape** | Turns a page, PDF or Office file into Markdown. Reads public posts, videos and profiles from [large platforms](docs/platforms.md), and says so when a page needs a login |
 | **Crawl and map** | Follows a site or lists its URLs. Survives a restart, and can report only what changed since last time |

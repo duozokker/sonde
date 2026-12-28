@@ -1,12 +1,15 @@
 //! What a scrape can read from the elements of a page, beyond its content.
 
-use crate::{contacts, signals};
+use crate::signals;
 use dom_smoothie::dom_query::{Document, Matcher};
 use sonde_proto::{
     AttributeQuery, AttributeValues, ErrorCode, ExtractFormat, ExtractOptions, ExtractRequest,
     ExtractedPage, Extractor, HeaderList, ScrapeOptions, Signal, SondeError, SondeResult,
 };
-use sonde_sources::tech::{self, DnsRecord, Site};
+use sonde_sources::{
+    contacts,
+    tech::{self, DnsRecord, Site},
+};
 use std::{
     collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind},

@@ -74,7 +74,7 @@ proptest! {
     fn no_page_breaks_a_parser(noise in "\\PC{0,80}", tail in "[A-Za-zäöüß0-9 .,:()&;<>/\n-]{0,120}") {
         let url = Url::parse("https://muster.example/impressum").unwrap();
         let html = format!("<h1>Impressum</h1>{noise}<p>Muster GmbH<br>Weg 1<br>68159 Ort</p>Geschäftsführer: {tail}HRB {noise}");
-        let _ = imprint::parse(&html, &url);
+        let _ = imprint::parse(&crate::page::Page::new(&html, url));
         let _ = visible(&noise);
         let _ = asked(&noise, None);
         let _ = trade::trade(&tail);

@@ -6,8 +6,8 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use sonde_proto::{
     ChallengeKind, CrawlItem, CrawlJob, CrawlJobStatus, Crawler, ExtractFormat, McpClientMode,
-    PageActionRequest, PageSnapshot, ScrapeRequest, ScrapeResponse, SearchRequest, SessionInfo,
-    SondeError, SondeResult, SondeRuntime, TakeoverInfo, TakeoverRequest, Url,
+    PageActionRequest, PageSnapshot, ScrapeRequest, ScrapeResponse, SearchRequest, SearchResponse,
+    SessionInfo, SondeError, SondeResult, SondeRuntime, TakeoverInfo, TakeoverRequest, Url,
 };
 use std::{fmt::Write, sync::LazyLock, time::Duration};
 use tokio::{sync::broadcast, time::Instant};
@@ -31,6 +31,7 @@ type Args = Map<String, Value>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Op {
     Search,
+    Email,
     Scrape,
     Crawl,
     Map,
@@ -76,6 +77,7 @@ impl Op {
     pub(crate) const fn script_name(self) -> &'static str {
         match self {
             Self::Search => "search",
+            Self::Email => "email",
             Self::Scrape => "scrape",
             Self::Crawl => "crawl",
             Self::Map => "map",
@@ -103,7 +105,15 @@ impl Op {
                 "required": ["file"],
             })
         });
+        static EMAIL: LazyLock<Value> = LazyLock::new(|| {
+            json!({
+                "type": "object",
+                "properties": { "question": { "type": "string" } },
+                "required": ["question"],
+            })
+        });
         let tool = match self {
+            Self::Email => return &EMAIL,
             Self::SessionList => return &LIST,
             Self::Read => return &READ,
             Self::Search => "sonde_search",
@@ -133,6 +143,11 @@ pub(crate) async fn run(
     crate::args::check(op.schema(), &args)?;
     match op {
         Op::Search => search(rt, args).await,
+        Op::Email => {
+            let question = text(&args, "question");
+            let found = sonde_sources::email(question, &*rt.fetcher(), &*rt.egress()).await?;
+            Ok(hits(&SearchRequest::new(question), &found))
+        }
         Op::Scrape => scrape(rt, args).await,
         Op::Crawl => crawl(rt, args, crawl_started).await,
         Op::Map => map(rt, args).await,
@@ -237,6 +252,10 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
             found.results[i].raw_content = page;
         }
     }
+    Ok(hits(&req, &found))
+}
+
+fn hits(req: &SearchRequest, found: &SearchResponse) -> ToolOutput {
     let mut body = String::new();
     let mut results = Vec::with_capacity(found.results.len());
     for (i, hit) in found.results.iter().enumerate() {
@@ -311,7 +330,7 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
     out.result = out
         .result
         .with_metadata(json!({ "results": count, "ms": found.response_time_ms }));
-    Ok(out)
+    out
 }
 
 /// Error pages and bot walls are not the content of the search result.
