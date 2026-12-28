@@ -60,11 +60,11 @@ dom_smoothie = "0.20"
 encoding_rs = "0.8"
 flate2 = "1"
 htmd = "0.8"
-quick-xml = "0.38"
+quick-xml = "0.43"
 scraper = "0.29"
 
 # Storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # HTTP server + WebSocket (tokio-tungstenite matches axum 0.8 and wreq)
 axum = { version = "0.8", features = ["macros", "ws"] }

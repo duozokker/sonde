@@ -2,11 +2,12 @@
 # Two images from one file. Build from the repository root:
 #   docker build -f docker/Dockerfile --target engine  -t sonde .          # search, scrape, crawl, map
 #   docker build -f docker/Dockerfile --target browser -t sonde-browser .  # engine + Chromium + Xvfb
-# apt's lists and archives live in cache mounts, so they never enter a layer.
+# apt's lists and archives live in cache mounts, so they never enter a layer. Stages
+# build at the same time, hence the lock.
 
 FROM rust:1.100-slim-trixie AS build
 # BoringSSL (Chrome TLS fingerprint) needs cmake, a C++ compiler and libclang.
-RUN --mount=type=cache,target=/var/lib/apt/lists --mount=type=cache,target=/var/cache/apt \
+RUN --mount=type=cache,sharing=locked,target=/var/lib/apt/lists --mount=type=cache,sharing=locked,target=/var/cache/apt \
     apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential clang cmake git libclang-dev perl pkg-config
@@ -20,7 +21,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -Dsm755 target/release/sonde /out/sonde
 
 FROM debian:trixie-slim AS engine
-RUN --mount=type=cache,target=/var/lib/apt/lists --mount=type=cache,target=/var/cache/apt \
+RUN --mount=type=cache,sharing=locked,target=/var/lib/apt/lists --mount=type=cache,sharing=locked,target=/var/cache/apt \
     apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tini \
  && groupadd --gid 10001 sonde \
@@ -40,7 +41,7 @@ CMD ["serve"]
 
 FROM engine AS browser
 USER root
-RUN --mount=type=cache,target=/var/lib/apt/lists --mount=type=cache,target=/var/cache/apt \
+RUN --mount=type=cache,sharing=locked,target=/var/lib/apt/lists --mount=type=cache,sharing=locked,target=/var/cache/apt \
     apt-get update \
  && apt-get install -y --no-install-recommends \
       chromium xvfb fonts-liberation fonts-noto-color-emoji fonts-noto-core
