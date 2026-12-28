@@ -55,8 +55,6 @@ Chromium only when a page needs it, and then skips images, video and fonts.
 Search engines often refuse the addresses of datacenters. On a server, use the private
 SearXNG from the [Docker setup](docs/install.md#docker), a Brave or Serper key, or a proxy.
 
-[docs/platforms.md](docs/platforms.md) covers reading social platforms.
-
 ## Try it
 
 ```sh
