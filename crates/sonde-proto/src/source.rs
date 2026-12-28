@@ -25,7 +25,8 @@ use serde_json::{Map, Value};
 ///   practice), `hours`
 /// - post: `author`, `author_url`, `handle`, `likes`, `comments`, `shares`, `views`, `age` for
 ///   a time only given as `2 days ago`, `transcript` with the language of the one in `text`,
-///   `kind` (`post`, `video`, `reel`, `short`, `thread`, `reply`, `repost`), `media` (a list of
+///   `kind` (`post`, `video`, `reel`, `short`, `live`, `article`, `thread`, `reply`,
+///   `repost`), `media` (a list of
 ///   `{type, url}` with `image`, `video`, `audio` or `link`), `lang`, `community`, `duration_s`,
 ///   `original_author` of a repost
 /// - comment and review, with the topic `post`: `parent_url` (what it is about), `author`,

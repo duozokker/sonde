@@ -1,6 +1,7 @@
 //! The tags of a page as written, for matching that needs no document tree.
 
 use regex::Regex;
+use scraper::Html;
 use std::sync::LazyLock;
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -78,4 +79,11 @@ fn closing(text: &str, name: &str) -> Option<usize> {
             .is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes()))
     };
     text.match_indices("</").map(|(i, _)| i).find(same)
+}
+
+/// The words of a piece of markup with their line breaks, as `white-space: pre-wrap` shows them.
+pub(crate) fn text(html: &str) -> String {
+    let html = html.replace("<br", "\n<br");
+    let page = Html::parse_fragment(&html);
+    page.root_element().text().collect()
 }

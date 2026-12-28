@@ -10,6 +10,8 @@ youtube     profile    0  https://www.youtube.com/@nosuchchannel000111222     !n
 youtube     posts      50 https://www.youtube.com/@NASA                       .
 youtube     posts      50 https://www.youtube.com/@Google                     YearInSearch
 youtube     posts      50 https://www.youtube.com/@GoogleDevelopers           .
+youtube     posts      20 https://www.youtube.com/@NASA/shorts                kind: short
+youtube     posts      10 https://www.youtube.com/hashtag/jwst                .
 youtube     post       0  https://www.youtube.com/watch?v=jNQXAC9IVRw         Me at the zoo
 youtube     post       0  https://www.youtube.com/watch?v=aircAruvnKk         But what is a neural network
 youtube     post       0  https://youtu.be/dQw4w9WgXcQ                        Never Gonna Give You Up
@@ -46,10 +48,12 @@ x           search     10 x.com:nasa+artemis:month                            ar
 linkedin    profile    0  https://www.linkedin.com/company/microsoft          followers: [0-9]{8}
 linkedin    profile    0  https://www.linkedin.com/company/siemens            Munich
 linkedin    profile    0  https://www.linkedin.com/in/satyanadella            Microsoft
+linkedin    profile    0  https://www.linkedin.com/school/stanford-university/ followers: [0-9]{6}
+linkedin    profile    0  https://www.linkedin.com/showcase/microsoft-azure/  followers: [0-9]{7}
 linkedin    profile    0  https://www.linkedin.com/company/nosuchcompany000111222  !not_found|empty|login|refused
 linkedin    posts      10 https://www.linkedin.com/company/microsoft          .
-linkedin    posts      10 https://www.linkedin.com/company/siemens            .
-linkedin    posts      10 https://www.linkedin.com/company/bmw-group          .
+linkedin    posts      50 https://www.linkedin.com/company/siemens            .
+linkedin    posts      50 https://www.linkedin.com/company/bmw-group          .
 linkedin    post       0  https://www.linkedin.com/posts/siemens_datacenters-ai-activity-7542574946422579201-EVE-  dynamo-electric
 linkedin    post       0  https://www.linkedin.com/posts/microsoft_december-2026-a-helping-hand-activity-7539373865462857728-mQ0N  helping hand
 linkedin    post       0  https://www.linkedin.com/posts/siemens_ces-2027-is-just-around-the-corner-four-activity-7540038229333368832-TgVH  CES
