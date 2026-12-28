@@ -32,12 +32,18 @@ instagram   profile   https://www.instagram.com/natgeo/                followers
 instagram   post      https://www.instagram.com/p/BsOGulcndj-/         world record
 instagram   post      https://www.instagram.com/p/DhGk5h5NZun/         worth the wait
 instagram   post      https://www.instagram.com/p/DhGO54zOslY/         alright, alright
+instagram   hashtag   https://www.instagram.com/explore/tags/jwst/     Popular reels
+instagram   hashtag   https://www.instagram.com/explore/tags/vanlife/  Popular reels
+instagram   hashtag   https://www.instagram.com/explore/tags/berlin/   Popular reels
 tiktok      profile   https://www.tiktok.com/@nasa                     followers: [0-9]{6}
 tiktok      profile   https://www.tiktok.com/@tiktok                   followers: [0-9]{6}
 tiktok      profile   https://www.tiktok.com/@duolingo                 followers: [0-9]{6}
 tiktok      video     https://www.tiktok.com/@scout2015/video/6718335390845095173  Scramble up
 tiktok      video     https://www.tiktok.com/@tiktok/video/7106594312292453675  how many frogs
 tiktok      video     https://www.tiktok.com/@nasa/video/7710369465740872974  week of exploration
+tiktok      hashtag   https://www.tiktok.com/tag/jwst                  Popular videos
+tiktok      hashtag   https://www.tiktok.com/tag/vanlife               Popular videos
+tiktok      hashtag   https://www.tiktok.com/tag/sourdough             Popular videos
 facebook    page      https://www.facebook.com/NASA                    followers: [0-9]{8}
 facebook    page      https://www.facebook.com/siemens                 followers: [0-9]{7}
 facebook    page      https://www.facebook.com/Microsoft               followers: [0-9]{7}

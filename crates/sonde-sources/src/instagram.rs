@@ -1,38 +1,413 @@
-//! Public Instagram profiles and posts, from the pages made for embedding them. The
-//! ordinary pages send servers to the login.
+//! Public Instagram profiles, posts, comments, and reels by hashtag or keyword, from the JSON
+//! that its own pages ask for on behalf of visitors without an account. The pages made for
+//! embedding know how many posts there are, and stand in when a query is gone.
 
-use crate::embedded::{headline, host, number, page, path, prose, unix};
+use crate::embedded::{headline, host, number, page, path, prose, unix, upstream};
 use crate::web::{self, between, fields, text as str_at};
-use serde_json::{Deserializer, Value};
+use futures_util::{StreamExt, TryStreamExt, join, stream};
+use serde_json::{Deserializer, Value, json};
 use sonde_proto::{
-    Fetcher, Record, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
+    FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic, Sensitive, SondeError,
+    SondeResult, Source, Url, Utc, async_trait,
 };
+use std::time::{Duration, Instant};
+
+/// Numbers under which Instagram keeps the queries of its pages, `Polaris…Query` in their scripts.
+const PROFILE: &str = "27981003384861049";
+const TIMELINE: &str = "29483846714553007";
+const POST: &str = "40693347346977537";
+const COMMENTS: &str = "29066632289630283";
+const POPULAR: &str = "29239994739034889";
+
+/// Longer lists end here, so that a part arrives before the caller gives up.
+const PATIENCE: Duration = Duration::from_secs(12);
+/// An account can pin this many posts above the newest ones.
+const PINS: usize = 3;
+/// Posts of a profile when nobody said how many.
+const FEW: usize = 6;
 
 pub(crate) struct Instagram;
 
+#[derive(Debug, PartialEq)]
 enum Target<'a> {
     Profile(&'a str),
     Post(&'a str),
+    Tag(&'a str),
 }
 
 fn target(url: &Url) -> Option<Target<'_>> {
-    const PARTS: [&str; 7] = [
+    const PARTS: [&str; 9] = [
         "about",
         "accounts",
         "developer",
         "direct",
         "explore",
         "legal",
+        "popular",
         "reels",
+        "stories",
     ];
     if host(url) != "instagram.com" {
         return None;
     }
     match path(url)[..] {
-        ["p" | "reel" | "tv", code] | [_, "p" | "reel", code] => Some(Target::Post(code)),
-        [name] if !PARTS.contains(&name) => Some(Target::Profile(name)),
+        ["explore", "tags", tag] | ["popular", tag] => Some(Target::Tag(tag)),
+        ["p" | "reel" | "reels" | "tv", code] | [_, "p" | "reel", code] => Some(Target::Post(code)),
+        [name] | [name, "reels"] if !PARTS.contains(&name) => Some(Target::Profile(name)),
         _ => None,
     }
+}
+
+/// The number that a short code stands for, in base 64.
+fn media_id(code: &str) -> Option<u64> {
+    // Posts of private accounts carry a longer code with a key behind it.
+    code.bytes().take(11).try_fold(0u64, |id, byte| {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        id.checked_mul(64)?.checked_add(digit.into())
+    })
+}
+
+async fn ask(http: &dyn Fetcher, query: &str, variables: Value) -> SondeResult<Value> {
+    let pairs = [("doc_id", query), ("variables", &variables.to_string())];
+    let form = web::with_query("https://form.invalid", &pairs)?;
+    let mut req = FetchRequest::new(web::url("https://www.instagram.com/api/graphql")?);
+    req.method = HttpMethod::Post;
+    req.only_asks = true;
+    req.timeout_ms = 8_000;
+    req.headers
+        .push("content-type", "application/x-www-form-urlencoded");
+    req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
+    if let Ok(mut got) = web::json(http, req.clone()).await
+        && got["data"].is_object()
+    {
+        return Ok(got["data"].take());
+    }
+    // An address that asked too much is told to log in, with a status that others use as well.
+    req.via_fallback = true;
+    let mut got = web::json(http, req).await?;
+    match got["data"].take() {
+        data @ Value::Object(_) => Ok(data),
+        _ => Err(upstream("Instagram no longer knows this query")),
+    }
+}
+
+fn nodes(list: &Value) -> impl Iterator<Item = &Value> {
+    let edges = list["edges"].as_array().into_iter().flatten();
+    edges.map(|e| &e["node"])
+}
+
+/// Where the next page of a list starts, if there is one.
+fn next(list: &Value) -> Option<Value> {
+    let info = &list["page_info"];
+    (info["has_next_page"] == true).then(|| info["end_cursor"].clone())
+}
+
+fn media(item: &Value) -> Vec<Value> {
+    let one = |m: &Value| {
+        let (kind, url) = match str_at(m, "/video_versions/0/url") {
+            "" => ("image", str_at(m, "/display_uri")),
+            video => ("video", video),
+        };
+        (!url.is_empty()).then(|| json!({ "type": kind, "url": url }))
+    };
+    match item["carousel_media"].as_array() {
+        Some(all) => all.iter().filter_map(one).collect(),
+        None => one(item).into_iter().collect(),
+    }
+}
+
+fn post(item: &Value) -> Option<Record> {
+    let handle = str_at(item, "/user/username");
+    let code = str_at(item, "/code");
+    if handle.is_empty() || code.is_empty() {
+        return None;
+    }
+    let text = str_at(item, "/caption/text");
+    // The account hides them, and what stands there instead is far too low.
+    let hidden = item["like_and_view_counts_disabled"] == true;
+    let shown = |key: &str| {
+        if hidden {
+            Value::Null
+        } else {
+            item[key].clone()
+        }
+    };
+    let kind = match (str_at(item, "/product_type"), &item["__typename"]) {
+        ("clips", _) => "reel",
+        (_, kind) if kind == "XIGPolarisVideoMedia" => "video",
+        _ => "post",
+    };
+    let name = Some(str_at(item, "/user/full_name")).filter(|n| !n.is_empty());
+    Some(Record {
+        topic: SearchTopic::Post,
+        title: format!("{handle}: {}", headline(text)),
+        url: format!("https://www.instagram.com/p/{code}/"),
+        text: text.to_owned(),
+        published_date: unix(&item["taken_at"]),
+        fields: fields([
+            ("author", name.unwrap_or(handle).into()),
+            ("handle", handle.into()),
+            ("author_url", home(handle).into()),
+            ("kind", kind.into()),
+            ("likes", shown("like_count")),
+            ("comments", item["comment_count"].clone()),
+            ("views", shown("play_count")),
+            ("media", media(item).into()),
+        ]),
+        ..Record::default()
+    })
+}
+
+fn home(handle: &str) -> String {
+    format!("https://www.instagram.com/{handle}/")
+}
+
+/// Text, time and counts of one post, and the comments that come with it.
+async fn whole(http: &dyn Fetcher, id: &str) -> SondeResult<(Record, Value)> {
+    let mut data = ask(http, POST, json!({ "media_id": id })).await?;
+    let media = &mut data["xig_polaris_media"];
+    let record = post(&media["if_not_gated_logged_out"]);
+    let record = record.ok_or_else(|| SondeError::not_found("public post", id))?;
+    Ok((record, media["comments_connection"].take()))
+}
+
+fn comment(item: &Value, post: &str) -> Record {
+    let name = str_at(item, "/user/username");
+    let text = str_at(item, "/text");
+    Record {
+        topic: SearchTopic::Post,
+        title: format!("{name}: {}", headline(text)),
+        url: format!("{post}c/{}/", str_at(item, "/pk")),
+        text: text.to_owned(),
+        published_date: unix(&item["created_at"]),
+        fields: fields([
+            ("parent_url", post.into()),
+            ("author", name.into()),
+            ("author_url", home(name).into()),
+            ("likes", item["comment_like_count"].clone()),
+            ("replies", item["child_comment_count"].clone()),
+        ]),
+        ..Record::default()
+    }
+}
+
+async fn comments(http: &dyn Fetcher, id: &str, after: Value) -> SondeResult<Value> {
+    let variables = json!({ "media_id": id, "first": 50, "after": after });
+    let mut data = ask(http, COMMENTS, variables).await?;
+    Ok(data["xig_polaris_media"]["comments_connection"].take())
+}
+
+/// The post, then its comments, newest first.
+async fn thread(http: &dyn Fetcher, id: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
+    let started = Instant::now();
+    let more = async {
+        match limit {
+            Some(1..) => Some(comments(http, id, Value::Null).await),
+            _ => None,
+        }
+    };
+    let (whole, more) = join!(whole(http, id), more);
+    let (record, some) = whole?;
+    let link = record.url.clone();
+    let mut out = vec![record];
+    let mut list = match more {
+        Some(Ok(list)) => list,
+        _ => some,
+    };
+    loop {
+        out.extend(nodes(&list).map(|c| comment(c, &link)));
+        let Some(after) = next(&list).filter(|_| limit.is_some_and(|n| out.len() <= n)) else {
+            break;
+        };
+        list = match comments(http, id, after).await {
+            Ok(list) if started.elapsed() < PATIENCE => list,
+            _ => {
+                out[0].cut = true;
+                break;
+            }
+        };
+    }
+    Ok(out)
+}
+
+/// The first posts may be pinned ones from years ago. Each moves to where its date belongs, or
+/// out when that is beyond what was read; `all` says that nothing is.
+fn newest_first(mut posts: Vec<Record>, all: bool) -> Vec<Record> {
+    let rest = posts.split_off(posts.len().min(PINS));
+    let oldest = rest.iter().map(|p| p.published_date.clone()).min();
+    posts.retain(|p| all || oldest.as_ref().is_none_or(|o| p.published_date >= *o));
+    posts.extend(rest);
+    posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+    posts
+}
+
+/// The newest posts of an account, also those it shares with another one. The list itself has
+/// no times, and the time in the id of a post is only when it was uploaded.
+async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<Vec<Record>> {
+    let started = Instant::now();
+    let pages = stream::try_unfold(Some(Value::Null), |after| async move {
+        let Some(after) = after else {
+            return SondeResult::Ok(None);
+        };
+        let variables = json!({ "username": name, "first": 12, "after": after,
+            "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false });
+        let data = ask(http, TIMELINE, variables).await?;
+        let list = &data["xig_user_by_username"]["polaris_ordered_timeline_connection"];
+        let ids = nodes(list).map(|p| Ok(str_at(p, "/pk").to_owned()));
+        let ids: Vec<SondeResult<String>> = ids.collect();
+        Ok(Some((stream::iter(ids), next(list))))
+    });
+    let posts = pages
+        .try_flatten()
+        .take(wanted.saturating_add(PINS))
+        .map(|id| async move { Ok(whole(http, &id?).await?.0) })
+        .buffered(4)
+        .take_until(tokio::time::sleep(PATIENCE))
+        .boxed();
+    let mut posts: Vec<SondeResult<Record>> = posts.collect().await;
+    if posts.len() == 1 && posts[0].is_err() {
+        return posts.remove(0).map(|post| vec![post]);
+    }
+    let late = started.elapsed() >= PATIENCE;
+    let missing = late || posts.iter().any(Result::is_err);
+    let all = !missing && posts.len() < wanted.saturating_add(PINS);
+    let mut posts = newest_first(posts.into_iter().flatten().collect(), all);
+    posts.truncate(wanted);
+    if let Some(first) = posts.first_mut() {
+        first.cut = missing;
+    }
+    Ok(posts)
+}
+
+fn account(user: &Value, posts: Value) -> Option<Record> {
+    let name = str_at(user, "/username");
+    if name.is_empty() {
+        return None;
+    }
+    let mut text = str_at(user, "/biography").to_owned();
+    if user["is_private"] == true {
+        text += "\n\nThis account is private: only followers it accepted see its posts.";
+    }
+    Some(Record {
+        title: match str_at(user, "/full_name") {
+            "" => name.to_owned(),
+            full => full.to_owned(),
+        },
+        url: home(name),
+        text: text.trim().to_owned(),
+        fields: fields([
+            ("kind", "account".into()),
+            ("handle", name.into()),
+            ("followers", user["follower_count"].clone()),
+            ("following", user["following_count"].clone()),
+            ("posts", posts),
+            ("verified", user["is_verified"].clone()),
+            ("website", str_at(user, "/bio_links/0/url").into()),
+        ]),
+        ..Record::default()
+    })
+}
+
+async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
+    let wanted = limit.unwrap_or(FEW);
+    let posts = async {
+        match wanted {
+            0 => Ok(Vec::new()),
+            _ => timeline(http, name, wanted).await,
+        }
+    };
+    let embed = web::url(&format!("https://www.instagram.com/{name}/embed/"))?;
+    let user = ask(http, PROFILE, json!({ "username": name }));
+    let (user, posts, embed) = join!(user, posts, page(http, embed));
+    let embed = embed.ok().and_then(|html| context(&html));
+    let count = embed
+        .as_ref()
+        .map_or(Value::Null, |e| e["posts_count"].clone());
+    match (user, posts) {
+        (Ok(user), Ok(posts)) => {
+            let head = account(&user["xig_user_by_username"], count);
+            let head = head.ok_or_else(|| SondeError::not_found("profile", name))?;
+            Ok([head].into_iter().chain(posts).collect())
+        }
+        (Err(e), _) | (_, Err(e)) => embed.and_then(|e| embedded_profile(&e)).ok_or(e),
+    }
+}
+
+fn is_tag(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Whether the text has exactly this hashtag, in any case.
+fn tagged(text: &str, tag: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut tags = text.split('#').skip(1);
+    tags.any(|t| {
+        t.strip_prefix(tag)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Reels that Instagram shows visitors for a keyword, best first, about 60 at most. `keep`
+/// chooses among them.
+async fn popular(
+    http: &dyn Fetcher,
+    keyword: &str,
+    wanted: usize,
+    keep: impl Fn(&Record) -> bool,
+) -> SondeResult<Vec<Record>> {
+    let started = Instant::now();
+    let mut out: Vec<Record> = Vec::new();
+    let mut after = Some(Value::Null);
+    while let Some(cursor) = after.take().filter(|_| out.len() < wanted) {
+        let variables = json!({ "keyword": keyword, "media_count": 24, "after": cursor,
+            "debug": null, "include_grid_engagement_signals": true, "include_post_date": true,
+            "include_grid_media_style": false, "include_media_accessibility_caption": false,
+            "include_reel_experience_fields": false });
+        let data = match ask(http, POPULAR, variables).await {
+            Err(e) if out.is_empty() => return Err(e),
+            got => got.unwrap_or_default(),
+        };
+        let list = &data["xig_logged_out_popular_search_media_info"];
+        let mut reels: Vec<_> = nodes(list).filter_map(post).filter(&keep).collect();
+        for reel in &mut reels {
+            reel.fields.insert("kind".into(), "reel".into());
+        }
+        out.extend(reels);
+        after = next(list).filter(|_| started.elapsed() < PATIENCE);
+    }
+    out.truncate(wanted);
+    Ok(out)
+}
+
+async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
+    let tag = percent_encoding::percent_decode_str(tag).decode_utf8_lossy();
+    let tag = tag.to_lowercase();
+    let wanted = limit.unwrap_or(24);
+    // `/popular/` also takes several words.
+    let words = tag.replace(['-', '+'], " ");
+    let keep = |r: &Record| !is_tag(&tag) || tagged(&r.text, &tag);
+    let mut posts = popular(http, &words, wanted, keep).await?;
+    if posts.is_empty() {
+        return Err(SondeError::not_found("public reels for", &tag));
+    }
+    posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+    let head = Record {
+        title: format!("#{tag}"),
+        url: format!("https://www.instagram.com/explore/tags/{tag}/"),
+        text: "Popular reels, newest first. Instagram shows the latest posts of a hashtag only \
+               after a login."
+            .to_owned(),
+        cut: true,
+        ..Record::default()
+    };
+    Ok([head].into_iter().chain(posts).collect())
 }
 
 /// The embed holds JSON inside a JSON string.
@@ -43,49 +418,32 @@ fn context(html: &str) -> Option<Value> {
     Some(context["context"].take())
 }
 
-fn profile(html: &str) -> Option<Vec<Record>> {
-    let about = context(html)?;
-    let name = about["username"].as_str()?;
-    let home = format!("https://www.instagram.com/{name}/");
-    let mut out = vec![Record {
-        title: match str_at(&about, "/full_name") {
-            "" => name.to_owned(),
-            full => full.to_owned(),
-        },
-        url: home.clone(),
-        fields: fields([
-            ("handle", name.into()),
-            ("followers", about["followers_count"].clone()),
-            ("posts", about["posts_count"].clone()),
-        ]),
-        ..Record::default()
-    }];
-    for item in about["graphql_media"].as_array().into_iter().flatten() {
-        let media = &item["shortcode_media"];
-        let text = str_at(media, "/edge_media_to_caption/edges/0/node/text");
-        out.push(Record {
-            topic: SearchTopic::Post,
-            title: format!("{name}: {}", headline(text)),
-            url: format!(
-                "https://www.instagram.com/p/{}/",
-                str_at(media, "/shortcode")
-            ),
-            text: text.to_owned(),
-            published_date: unix(&media["taken_at_timestamp"]),
-            fields: fields([
-                ("author", name.into()),
-                ("author_url", home.clone().into()),
-                ("likes", media["edge_liked_by"]["count"].clone()),
-                ("comments", media["edge_media_to_comment"]["count"].clone()),
-                ("views", media["video_view_count"].clone()),
-            ]),
-            ..Record::default()
-        });
-    }
+/// Followers and the six newest posts, without the biography.
+fn embedded_profile(about: &Value) -> Option<Vec<Record>> {
+    let user = json!({ "username": about["username"], "full_name": about["full_name"],
+        "follower_count": about["followers_count"], "is_verified": about["verified"] });
+    let mut out = vec![account(&user, about["posts_count"].clone())?];
+    out[0].cut = true;
+    let items = about["graphql_media"].as_array().into_iter().flatten();
+    out.extend(items.filter_map(|item| {
+        let m = &item["shortcode_media"];
+        post(&json!({
+            "code": m["shortcode"],
+            "user": { "username": about["username"] },
+            "caption": m["edge_media_to_caption"]["edges"][0]["node"],
+            "taken_at": m["taken_at_timestamp"],
+            "like_count": m["edge_liked_by"]["count"],
+            "comment_count": m["edge_media_to_comment"]["count"],
+            "like_and_view_counts_disabled": m["like_and_view_counts_disabled"],
+            "display_uri": m["display_url"],
+            "__typename": if m["is_video"] == true { "XIGPolarisVideoMedia" } else { "" },
+        }))
+    }));
     Some(out)
 }
 
-fn post(html: &str, code: &str) -> Option<Record> {
+/// A post without its time.
+fn embedded_post(html: &str, code: &str) -> Option<Record> {
     let caption = between(html, "class=\"Caption\"", "class=\"Footer\"")?;
     let (author, body) = caption
         .split_once("class=\"CaptionUsername\"")?
@@ -97,22 +455,13 @@ fn post(html: &str, code: &str) -> Option<Record> {
         let (_, words) = between(html, class, "</a>")?.rsplit_once('>')?;
         words.split_whitespace().find_map(number)
     };
-    Some(Record {
-        topic: SearchTopic::Post,
-        title: format!("{author}: {}", headline(&body)),
-        url: format!("https://www.instagram.com/p/{code}/"),
-        text: body,
-        fields: fields([
-            ("author", author.into()),
-            (
-                "author_url",
-                format!("https://www.instagram.com/{author}/").into(),
-            ),
-            ("likes", count("class=\"SocialProof\"").into()),
-            ("comments", count("class=\"CaptionCommentsExpand\"").into()),
-        ]),
-        ..Record::default()
-    })
+    post(&json!({
+        "code": code,
+        "user": { "username": author },
+        "caption": { "text": body },
+        "like_count": count("class=\"SocialProof\""),
+        "comment_count": count("class=\"CaptionCommentsExpand\""),
+    }))
 }
 
 #[async_trait]
@@ -120,29 +469,47 @@ impl Source for Instagram {
     fn name(&self) -> &'static str {
         "instagram"
     }
+    fn topics(&self) -> &'static [SearchTopic] {
+        &[SearchTopic::Post]
+    }
+    /// Reels only. A single `#hashtag` finds those that carry it.
+    async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        let query = req.query.trim().to_lowercase();
+        let tag = query.strip_prefix('#').filter(|t| is_tag(t));
+        let since = req.time_range.map(|range| {
+            let start = Utc::now().timestamp() - i64::from(web::days(range)) * 86_400;
+            unix(&start.into())
+        });
+        let keep = |r: &Record| {
+            tag.is_none_or(|t| tagged(&r.text, t))
+                && since.as_ref().is_none_or(|s| r.published_date >= *s)
+        };
+        popular(http, &query.replace('#', ""), req.max_results, keep).await
+    }
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
-        let embed = |path: String| web::url(&format!("https://www.instagram.com/{path}"));
         match target(url) {
-            Some(Target::Profile(name)) => {
-                let html = page(http, embed(format!("{name}/embed/"))?).await?;
-                profile(&html).ok_or_else(|| SondeError::not_found("public profile", name))
-            }
+            Some(Target::Profile(name)) => profile(http, name, limit).await,
+            Some(Target::Tag(tag)) => hashtag(http, tag, limit).await,
             Some(Target::Post(code)) => {
-                let html = page(http, embed(format!("p/{code}/embed/captioned/"))?).await?;
-                let post = post(&html, code);
-                Ok(vec![post.ok_or_else(|| {
-                    SondeError::not_found("public post", code)
-                })?])
+                let id = media_id(code).ok_or_else(|| SondeError::not_found("post", code))?;
+                match thread(http, &id.to_string(), limit).await {
+                    Ok(records) => Ok(records),
+                    Err(e) => {
+                        let embed = format!("https://www.instagram.com/p/{code}/embed/captioned/");
+                        let html = page(http, web::url(&embed)?).await?;
+                        Ok(vec![embedded_post(&html, code).ok_or(e)?])
+                    }
+                }
             }
-            None => Err(SondeError::invalid("not a profile or post")),
+            None => Err(SondeError::invalid("not a profile, post or hashtag")),
         }
     }
 }
@@ -150,24 +517,115 @@ impl Source for Instagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
-    fn a_profile_with_recent_posts() {
-        let got = profile(include_str!("../fixtures/instagram_profile.html")).unwrap();
+    fn addresses_and_short_codes() {
+        let ask = |path: &str| {
+            let url = Url::parse(&format!("https://www.instagram.com/{path}")).unwrap();
+            format!("{:?}", target(&url))
+        };
+        assert_eq!(ask("example/"), "Some(Profile(\"example\"))");
+        assert_eq!(ask("example/reel/DhV/"), "Some(Post(\"DhV\"))");
+        assert_eq!(ask("explore/tags/b/"), "Some(Tag(\"b\"))");
+        assert_eq!(ask("explore/"), "None");
+        assert_eq!(media_id("DhV6BgVjfta"), Some(4_059_405_829_282_855_770));
+        assert_eq!(media_id("a.b"), None);
+    }
+
+    #[test]
+    fn a_post_with_its_media_and_without_hidden_counts() {
+        let mut item = json!({
+            "code": "DhV", "product_type": "carousel_container", "taken_at": 1_798_212_600,
+            "user": { "username": "example", "full_name": "Example" },
+            "caption": { "text": "First line\nand more" }, "like_count": 9, "comment_count": 2,
+            "carousel_media": [
+                { "display_uri": "https://a.example/1.jpg" },
+                { "display_uri": "https://a.example/2.jpg",
+                  "video_versions": [{ "url": "https://a.example/2.mp4" }] },
+            ],
+        });
+        let got = post(&item).unwrap();
+        assert_eq!(got.title, "example: First line");
+        assert_eq!(got.published_date.as_deref(), Some("2026-12-25T15:30:00Z"));
+        assert_eq!(got.fields["author"], "Example");
+        assert_eq!(got.fields["likes"], 9);
+        assert_eq!(got.fields["media"][1]["type"], "video");
+        item["like_and_view_counts_disabled"] = true.into();
+        let got = post(&item).unwrap();
+        assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);
+        assert!(post(&json!({})).is_none());
+    }
+
+    #[test]
+    fn a_private_account_says_so() {
+        let user = json!({ "username": "example", "biography": "Hi", "is_private": true });
+        let got = account(&user, 3.into()).unwrap();
+        assert!(got.text.starts_with("Hi\n\nThis account is private"));
+        assert_eq!(got.fields["posts"], 3);
+    }
+
+    #[test]
+    fn only_the_exact_hashtag_counts() {
+        assert!(tagged("New #Köln, #b", "köln") && tagged("#a#b", "b"));
+        assert!(!tagged("#berlinfood berlin", "berlin"));
+    }
+
+    #[test]
+    fn the_embeds_stand_in() {
+        let html = include_str!("../fixtures/instagram_profile.html");
+        let got = embedded_profile(&context(html).unwrap()).unwrap();
         assert_eq!(got[0].title, "Example");
         assert_eq!(got[0].fields["followers"], 104_391_773);
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].url, "https://www.instagram.com/p/DhV6BgVjfta/");
         assert!(got[1].fields["likes"].is_u64() && got[1].published_date.is_some());
-        assert!(profile("<html></html>").is_none());
-    }
+        assert!(context("<html></html>").is_none());
 
-    #[test]
-    fn a_post_with_its_counts() {
-        let got = post(include_str!("../fixtures/instagram_post.html"), "Bs").unwrap();
+        let html = include_str!("../fixtures/instagram_post.html");
+        let got = embedded_post(html, "Bs").unwrap();
         assert_eq!(got.fields["author"], "example");
         assert_eq!(got.text, "One line.\n\n#example");
         assert_eq!(got.fields["likes"], 60_107_923);
         assert_eq!(got.fields["comments"], 3_754_227);
+    }
+
+    fn dated(days: &[u8]) -> Vec<Record> {
+        let record = |day: &u8| Record {
+            published_date: Some(format!("2026-12-{day:02}")),
+            ..Record::default()
+        };
+        days.iter().map(record).collect()
+    }
+
+    fn days(posts: &[Record]) -> Vec<&str> {
+        let dates = posts.iter().filter_map(|p| p.published_date.as_deref());
+        dates.map(|d| &d[8..]).collect()
+    }
+
+    #[test]
+    fn pinned_posts_are_not_the_newest() {
+        let part = newest_first(dated(&[2, 18, 20, 19, 17]), false);
+        assert_eq!(days(&part), ["20", "19", "18", "17"]);
+        let all = newest_first(dated(&[2, 18, 20, 19, 17]), true);
+        assert_eq!(days(&all), ["20", "19", "18", "17", "02"]);
+    }
+
+    proptest! {
+        #[test]
+        fn posts_come_newest_first(pins in prop::collection::vec(1u8..29, 0..4), rest in 0u8..20) {
+            let mut list = pins;
+            list.extend((1..=rest).rev());
+            let got = newest_first(dated(&list), false);
+            let got = days(&got);
+            prop_assert!(got.is_sorted_by(|a, b| a >= b));
+            prop_assert!(got.len() + PINS >= list.len());
+        }
+
+        #[test]
+        fn any_code_is_survived(code in "\\PC{0,30}") {
+            media_id(&code);
+            tagged(&code, "a");
+        }
     }
 }
