@@ -77,6 +77,13 @@ fn check(message: &mut Value, downloads: &Path, depth: u8) -> Result<(), &'stati
         "Browser.setDownloadBehavior" | "Page.setDownloadBehavior"
             if params.is_object() =>
         {
+            match params["behavior"].as_str() {
+                Some("allow" | "allowAndName" | "deny") => {}
+                // To Chromium that is the server account's own download folder. The
+                // default of a session is not to save anything.
+                Some("default") => params["behavior"] = "deny".into(),
+                _ => return Err("unknown download behavior"),
+            }
             // Playwright always sends a path of its own machine. Keep ours.
             params["downloadPath"] = downloads.to_string_lossy().into();
         }
@@ -208,6 +215,14 @@ mod tests {
         let m = forwarded(json!({"id": 1, "method": "Browser.setDownloadBehavior",
             "params": {"behavior": "allow", "downloadPath": "/home/me/.ssh"}}));
         assert_eq!(m["params"]["downloadPath"], "/dl");
+        assert_eq!(m["params"]["behavior"], "allow");
+        for method in ["Browser.setDownloadBehavior", "Page.setDownloadBehavior"] {
+            let m =
+                forwarded(json!({"id": 1, "method": method, "params": {"behavior": "default"}}));
+            assert_eq!(m["params"]["behavior"], "deny");
+            refused(method, json!({"behavior": "elsewhere"}));
+            refused(method, json!({}));
+        }
         assert_eq!(
             run(json!({"id": 3, "method": "Browser.close"})),
             Verdict::Close(r#"{"id":3,"result":{}}"#.into())

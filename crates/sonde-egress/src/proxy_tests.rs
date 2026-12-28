@@ -519,3 +519,25 @@ async fn tunnels_move_a_lot_of_data_intact() {
     rd.read_to_end(&mut echoed).await.unwrap();
     assert!(echoed == data);
 }
+
+#[tokio::test]
+async fn connections_of_another_user_get_no_answer() {
+    let mut origin = Server::start(PAGE).await;
+    let mut egress = proxy_allowing(&[origin.addr]);
+    let url = format!("http://{}/", origin.addr);
+    let ours = egress.open(ProxyRoute::Direct).await.unwrap().addr;
+    assert!(get(ours, &url).await.ends_with("hello"));
+    origin.next().await;
+
+    egress.may_connect = |_, _| false;
+    let theirs = egress.open(ProxyRoute::Direct).await.unwrap().addr;
+    let mut s = TcpStream::connect(theirs).await.unwrap();
+    let _ = s
+        .write_all(format!("GET {url} HTTP/1.1\r\n\r\n").as_bytes())
+        .await;
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out));
+    let _ = read.await.expect("closed at once");
+    assert!(out.is_empty(), "{out:?}");
+    assert!(origin.untouched());
+}

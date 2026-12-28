@@ -576,7 +576,11 @@ impl Tab {
 
     /// Empty the password and code fields of all frames. `false` if some may be left.
     pub async fn scrub(&self) -> SondeResult<bool> {
-        let mut budget = Budget::new();
+        // More than for reading: a tab with a frame left out is closed.
+        let mut budget = Budget {
+            frames: 200,
+            ..Budget::new()
+        };
         self.everywhere(None, "scrub()", &mut Vec::new(), &mut budget)
             .await
     }

@@ -17,7 +17,7 @@
 <body>
 <span id="status" role="status">Connecting…</span>
 <form id="login" hidden>
-  <input id="token" type="password" placeholder="API token" autocomplete="off">
+  <input id="token" type="password" placeholder="View or API token" autocomplete="off">
   <button>Watch</button>
 </form>
 <canvas id="screen"></canvas>
@@ -54,7 +54,7 @@
       else if (msg.type === "ended") status(`Ended: ${msg.reason}`);
     };
     ws.onclose = ev => {
-      if (ev.code === 4401) { $("login").hidden = false; status("Enter the API token."); }
+      if (ev.code === 4401) { $("login").hidden = false; status("This link has no valid token. Enter one."); }
     };
   }
 

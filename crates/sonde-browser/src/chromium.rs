@@ -673,6 +673,25 @@ fn connect_pipes(command: &mut Command) -> std::io::Result<(UnixStream, UnixStre
     Ok((ours(commands)?, ours(answers)?))
 }
 
+/// Make `folder` the download folder of a profile. `Browser.setDownloadBehavior` ends with
+/// the client that sent it, and then Chromium would save to the home directory of the
+/// server's account.
+fn keep_downloads(user_data_dir: &Path, folder: &Path) -> std::io::Result<()> {
+    let file = user_data_dir.join("Default/Preferences");
+    let saved = std::fs::read(&file).ok();
+    // Chromium replaces a damaged file too.
+    let mut preferences = saved
+        .and_then(|saved| serde_json::from_slice::<Value>(&saved).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !preferences["download"].is_object() {
+        preferences["download"] = json!({});
+    }
+    preferences["download"]["default_directory"] = folder.to_string_lossy().into();
+    std::fs::create_dir_all(user_data_dir.join("Default"))?;
+    std::fs::write(file, preferences.to_string())
+}
+
 #[async_trait]
 impl ChromiumBackend for RealChromiumBackend {
     async fn launch(&self, spec: LaunchSpec) -> SondeResult<Arc<dyn CdpTransport>> {
@@ -682,6 +701,8 @@ impl ChromiumBackend for RealChromiumBackend {
         for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
             let _ = std::fs::remove_file(spec.user_data_dir.join(stale));
         }
+        keep_downloads(&spec.user_data_dir, &spec.downloads)
+            .map_err(|e| SondeError::internal(format!("cannot prepare the profile: {e}")))?;
         let screen = self.screen(&spec).await?;
         let flags = Flags {
             spec: &spec,
@@ -798,6 +819,7 @@ mod tests {
     fn spec() -> LaunchSpec {
         LaunchSpec {
             user_data_dir: "/data/p".into(),
+            downloads: "/data/d".into(),
             proxy: ([127, 0, 0, 1], 4321).into(),
             viewport: Viewport::default(),
             stealth: true,

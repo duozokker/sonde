@@ -19,6 +19,9 @@ use url::Url;
 /// Slack on top of the fetcher's own timeout before we give up on it.
 const FETCH_GRACE: Duration = Duration::from_secs(1);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Whatever a caller asks for: a page holds one of few slots meanwhile.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
+const MAX_WAIT_MS: u64 = 60_000;
 
 pub(crate) struct Pipeline {
     pub fetcher: Arc<dyn Fetcher>,
@@ -115,7 +118,9 @@ impl Pipeline {
         slot: Slot,
     ) -> SondeResult<Scraped> {
         let started = Instant::now();
-        let ScrapeRequest { url, options } = req;
+        let ScrapeRequest { url, mut options } = req;
+        options.timeout_ms = options.timeout_ms.min(MAX_TIMEOUT_MS);
+        options.wait_ms = options.wait_ms.min(MAX_WAIT_MS);
         let budget = Duration::from_millis(options.timeout_ms);
 
         let (got, rendered) = if options.render == RenderMode::Always {

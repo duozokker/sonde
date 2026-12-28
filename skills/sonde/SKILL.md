@@ -28,7 +28,7 @@ Use this for passwords, 2FA codes, passkeys, payments and captchas. The person t
 1. Request a takeover for the session with a reason the person can act on: "Sign in to GitHub, then press Finish."
 2. Give the person the full takeover URL. It works once and expires after 10 minutes. Keep it out of logs, files and commits.
 3. Wait for `handoff.finished`, or check the takeover state. Your connection to the session closes while the person drives.
-4. Reconnect and take a fresh snapshot: the page may have changed. A ref works as long as its element exists. Continue once the snapshot shows the expected page. If the takeover expired, ask before sending a new link.
+4. Reconnect and take a fresh snapshot: the page may have changed. An old `connectUrl` no longer works, so read the new one from `GET /v1/sessions/{id}`. A ref works as long as its element exists. Continue once the snapshot shows the expected page. If the takeover expired, ask before sending a new link.
 
 ## MCP
 

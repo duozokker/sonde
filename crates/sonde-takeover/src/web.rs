@@ -11,7 +11,7 @@ use axum::{
         Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -28,7 +28,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 
 /// The whole viewer: one file, no external resources.
 pub const TAKEOVER_HTML: &str = include_str!("takeover.html");
@@ -40,6 +40,8 @@ pub const FRAME_HEADER_BYTES: usize = 16;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keeps idle connections open through reverse proxies.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Sockets that have not redeemed anything yet, each for a few seconds at most.
+const UNPROVEN_SOCKETS: usize = 64;
 /// Room for pasted text.
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
@@ -147,17 +149,30 @@ pub fn takeover_router(controller: Arc<dyn TakeoverController>) -> Router {
     Router::new()
         .route("/takeover/{id}", get(|| async { takeover_page() }))
         .route("/takeover/{id}/ws", get(upgrade))
-        .with_state(controller)
+        .with_state(Viewers {
+            controller,
+            unproven: Arc::new(Semaphore::new(UNPROVEN_SOCKETS)),
+        })
+}
+
+#[derive(Clone)]
+struct Viewers {
+    controller: Arc<dyn TakeoverController>,
+    unproven: Arc<Semaphore>,
 }
 
 async fn upgrade(
-    State(controller): State<Arc<dyn TakeoverController>>,
+    State(viewers): State<Viewers>,
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Strangers reach this route, so they must not be able to open any number of sockets.
+    let Ok(place) = viewers.unproven.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve(socket, controller, id))
+        .on_upgrade(move |socket| serve(socket, viewers.controller, id, place))
 }
 
 /// `None` when the connection is gone.
@@ -245,7 +260,12 @@ async fn ended(
     }
 }
 
-async fn serve(socket: WebSocket, controller: Arc<dyn TakeoverController>, id: String) {
+async fn serve(
+    socket: WebSocket,
+    controller: Arc<dyn TakeoverController>,
+    id: String,
+    place: OwnedSemaphorePermit,
+) {
     let controller = &*controller;
     let (mut sink, mut stream) = socket.split();
     // Subscribed first, so an early end is not missed.
@@ -272,6 +292,7 @@ async fn serve(socket: WebSocket, controller: Arc<dyn TakeoverController>, id: S
             return;
         }
     };
+    drop(place);
     let granted = ServerMessage::Granted {
         control_token: token.clone(),
         reason,

@@ -143,6 +143,121 @@ async fn connect_url_opens_its_own_session_only() {
 }
 
 #[tokio::test]
+async fn a_takeover_ends_the_connect_url_and_the_api_token_gets_a_new_one() {
+    let s = server().await;
+    let made = post(&s.app, "/v1/sessions", json!({ "keepAlive": true })).await;
+    let id = made.json()["id"].as_str().expect("id").to_owned();
+    let path = |reply: Value| {
+        let url = reply["connectUrl"].as_str().expect("url").to_owned();
+        url.strip_prefix("ws://127.0.0.1:7317")
+            .expect("base")
+            .to_owned()
+    };
+    let read = async || path(get(&s.app, &format!("/v1/sessions/{id}")).await.json());
+    let old = path(made.json());
+    assert_eq!(read().await, old, "the same until something happens");
+    ws(s.addr, &old, None).await.expect("connect");
+
+    s.rt.browser().begin_takeover(&id).await.expect("takeover");
+    assert!(!read().await.contains("signingKey"));
+    s.rt.browser().end_takeover(&id).await.expect("end");
+    assert_eq!(handshake_status(ws(s.addr, &old, None).await), 401);
+    let listed = get(&s.app, "/v1/sessions").await;
+    assert!(!listed.text.contains("signingKey"), "{}", listed.text);
+
+    let new = read().await;
+    assert_ne!(new, old);
+    ws(s.addr, &new, None).await.expect("connect");
+    assert_eq!(read().await, new);
+    assert_eq!(handshake_status(ws(s.addr, &old, None).await), 401);
+}
+
+/// Browsers let any page open a WebSocket to any host and only name the page.
+#[tokio::test]
+async fn sockets_of_foreign_pages_are_refused() {
+    let s = server().await;
+    let id = s.session(true).await;
+    let (takeover, _) = s.take_over(&s.session(true).await).await;
+    let own = format!("http://{}", s.addr);
+    for path in [
+        format!("/cdp/{id}"),
+        format!("/v1/sessions/{id}/cdp"),
+        format!("/live/{id}/ws"),
+        format!("/v1/takeover/{takeover}/ws"),
+    ] {
+        for foreign in ["https://evil.example", "null"] {
+            let refused = ws_from(s.addr, &path, Some(TOKEN), foreign).await;
+            assert_eq!(handshake_status(refused), 403, "{path} {foreign}");
+        }
+        let ours = ws_from(s.addr, &path, Some(TOKEN), &own).await;
+        assert!(ours.is_ok(), "{path}");
+    }
+}
+
+/// Follow a live view link as its page does.
+async fn watch(s: &Server, id: &str, token: &str) -> Client {
+    let mut socket = ws(s.addr, &format!("/live/{id}/ws"), None)
+        .await
+        .expect("connect");
+    let auth = json!({ "type": "auth", "token": token });
+    socket
+        .send(Message::text(auth.to_string()))
+        .await
+        .expect("send");
+    socket
+}
+
+#[tokio::test]
+async fn a_live_view_link_opens_that_view_and_nothing_else() {
+    let s = server().await;
+    let (id, other) = (s.session(true).await, s.session(true).await);
+    let session = get(&s.app, &format!("/v1/sessions/{id}")).await.json();
+    let link = session["liveViewUrl"].as_str().expect("link");
+    let (_, token) = link.split_once("#token=").expect("token");
+
+    let mut own = watch(&s, &id, token).await;
+    assert_eq!(next_json(&mut own).await["type"], "ready");
+    let mut foreign = watch(&s, &other, token).await;
+    assert_eq!(until_closed(&mut foreign).await, Some(4401));
+    for path in [
+        format!("/cdp/{id}"),
+        format!("/cdp/{id}?signingKey={token}"),
+    ] {
+        assert_eq!(handshake_status(ws(s.addr, &path, Some(token)).await), 401);
+    }
+    let mut request = anonymous(axum::http::Method::GET, "/v1/sessions", None);
+    let bearer = format!("Bearer {token}").parse().expect("header");
+    request.headers_mut().insert("authorization", bearer);
+    assert_eq!(send(&s.app, request).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn strangers_cannot_open_any_number_of_sockets() {
+    let s = server().await;
+    let id = s.session(true).await;
+    let path = format!("/live/{id}/ws");
+    let mut idle = Vec::new();
+    for _ in 0..64 {
+        idle.push(ws(s.addr, &path, None).await.expect("connect"));
+    }
+    for path in [&path, "/v1/takeover/take_1/ws"] {
+        assert_eq!(handshake_status(ws(s.addr, path, None).await), 503);
+    }
+    // Those who send their token along are not affected, and a place is free again as
+    // soon as someone leaves or has shown a token.
+    let mut known = ws(s.addr, &path, Some(TOKEN)).await.expect("connect");
+    assert_eq!(next_json(&mut known).await["type"], "ready");
+    let mut shown = idle.pop().expect("socket");
+    let auth = json!({ "type": "auth", "token": TOKEN });
+    shown
+        .send(Message::text(auth.to_string()))
+        .await
+        .expect("send");
+    assert_eq!(next_json(&mut shown).await["type"], "ready");
+    ws(s.addr, &path, None).await.expect("a free place");
+}
+
+#[tokio::test]
 async fn takeover_revocation_drops_both_cdp_sockets() {
     let mut s = server().await;
     let id = s.session(false).await;

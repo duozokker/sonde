@@ -16,6 +16,7 @@ futures-util.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+sonde-egress.workspace = true
 sonde-proto.workspace = true
 tokio.workspace = true
 tracing.workspace = true

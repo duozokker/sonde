@@ -1,24 +1,21 @@
 //! `sonde_execute`: a confined PsychoScript program whose only capability is `sonde`.
 //!
-//! The interpreter cannot interrupt a single regular-expression match. Each program
-//! therefore runs on its own thread, so the call still returns on time. A stuck thread
-//! keeps its slot until the match ends, which bounds how many there can be.
+//! The program itself runs elsewhere, see [`crate::worker`]. This side makes its calls,
+//! with every limit on them, and reports what became of it.
 
 use crate::{
     ops::{self, Op},
-    output::{ToolOutput, with_fix},
+    output::ToolOutput,
+    worker::{self, Args, Ended},
 };
-use psychoscript::{
-    DiagnosticKind, HostError, HostFunction, HostResult, HostValue, LimitNames, Limits,
-    ProgramOptions, Runtime,
-};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sonde_proto::{ErrorCode, SondeError, SondeResult, SondeRuntime};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::Semaphore;
 
 pub(crate) const MAX_TIMEOUT_MS: u64 = 55_000;
 /// Host calls of one program that run at the same time.
@@ -28,7 +25,7 @@ const PARALLEL_CALLS: usize = 8;
 const SLOT_WAIT: Duration = Duration::from_secs(10);
 
 /// Hard limits on one program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptLimits {
     /// Wall clock, waiting for the engine included.
     pub timeout_ms: u64,
@@ -79,8 +76,7 @@ impl Run {
         self.log.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn call(&self, op: Op, args: SondeResult<Map<String, Value>>) -> SondeResult<Value> {
-        let args = args?;
+    async fn call(&self, op: Op, args: Args) -> SondeResult<Value> {
         if args.contains_key("screenshot") {
             return Err(
                 SondeError::invalid("screenshots are not available in scripts")
@@ -121,77 +117,6 @@ impl Run {
     }
 }
 
-/// `f("x", {a})`, `f({x, a})` and `f()` all become `{x, a}`.
-fn call_args(args: &[HostValue], positional: Option<&str>) -> SondeResult<Map<String, Value>> {
-    let mut out = Map::new();
-    let mut rest = args;
-    if let (Some(key), Some(HostValue::String(s))) = (positional, args.first()) {
-        out.insert(key.into(), s.to_string_lossy().into());
-        rest = &args[1..];
-    }
-    for arg in rest {
-        match arg.to_json() {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(o)) => out.extend(o),
-            Some(_) => {
-                let first = positional.map_or(String::new(), |p| format!("{p}, "));
-                return Err(SondeError::invalid("unexpected argument")
-                    .with_fix(format!("Call it as ({first}{{options}}).")));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn host_function(run: &Arc<Run>, op: Op, positional: Option<&'static str>) -> HostValue {
-    let run = run.clone();
-    HostFunction::new_async(move |args, _| {
-        let run = run.clone();
-        let args = call_args(&args, positional);
-        async move {
-            match run.call(op, args).await {
-                Ok(v) => HostResult::Ok(HostValue::from_json(&v)),
-                Err(e) => Err(thrown(with_fix(e))),
-            }
-        }
-    })
-    .named(op.script_name())
-    .into()
-}
-
-/// A catchable `Error` with `code`, `fix` and `retryable`.
-fn thrown(e: SondeError) -> HostValue {
-    let fix = e.fix.clone().unwrap_or_default();
-    HostError::new(format!("{e}\nfix: {fix}"))
-        .with_field("code", e.code.as_str())
-        .with_field("fix", fix)
-        .with_field("retryable", e.is_retryable())
-        .into()
-}
-
-fn sonde_object(run: &Arc<Run>) -> HostValue {
-    let f = |op, positional| host_function(run, op, positional);
-    HostValue::object([
-        ("search", f(Op::Search, Some("query"))),
-        ("scrape", f(Op::Scrape, Some("url"))),
-        ("crawl", f(Op::Crawl, Some("url"))),
-        ("map", f(Op::Map, Some("url"))),
-        ("handoff", f(Op::SessionHandoff, Some("session_id"))),
-        ("status", f(Op::Status, None)),
-        ("read", f(Op::Read, Some("file"))),
-        (
-            "session",
-            HostValue::object([
-                ("create", f(Op::SessionCreate, None)),
-                ("list", f(Op::SessionList, None)),
-                ("act", f(Op::SessionAct, Some("session_id"))),
-                ("handoff", f(Op::SessionHandoff, Some("session_id"))),
-                ("close", f(Op::SessionClose, Some("session_id"))),
-            ]),
-        ),
-    ])
-}
-
 /// Run `code`. Always untrusted: whatever it returns, logs or throws may quote a page.
 pub(crate) async fn execute(
     runtime: Arc<dyn SondeRuntime>,
@@ -211,74 +136,29 @@ pub(crate) async fn execute(
         slots: Semaphore::new(PARALLEL_CALLS),
         log: Mutex::default(),
     });
-    let globals = run.clone();
-    let vm = Runtime::make()
-        // It already has a thread of its own.
-        .offload(false)
-        .globals(move |_| [("sonde", sonde_object(&globals))])
-        .limits(Limits {
-            timeout_ms: Some(limits.timeout_ms.max(1)),
-            slice_ms: Some(limits.slice_ms.max(1)),
-            max_steps: Some(limits.max_steps.max(1)),
-            max_heap_bytes: Some(limits.max_heap_bytes.max(1)),
-            max_source_bytes: Some(limits.max_source_bytes.max(1)),
-            max_result_bytes: Some(limits.max_result_bytes.max(1)),
-            max_output_bytes: Some(limits.max_log_bytes),
-            max_array_length: Some(1_000_000),
-            names: LimitNames {
-                max_result_bytes: Some("the result size"),
-                ..LimitNames::default()
-            },
-            ..Limits::default()
-        });
-    let program = vm.program(code, &ProgramOptions::new());
-    let (mut tx, rx) = oneshot::channel();
-    let engine = tokio::runtime::Handle::current();
-    // Not `spawn_blocking`: a stuck program would keep the process from shutting down.
-    let thread = std::thread::Builder::new()
-        .name("sonde-script".into())
-        .spawn(move || {
-            let _slot = slot;
-            let outcome = engine.block_on(async {
-                tokio::select! {
-                    outcome = program.run_async() => Some(outcome),
-                    // The caller gave up or disconnected.
-                    () = tx.closed() => None,
-                }
-            });
-            if let Some(outcome) = outcome {
-                let _ = tx.send(outcome);
-            }
-        });
-    if thread.is_err() {
-        return ToolOutput::error(SondeError::internal("could not start a thread"));
-    }
+    let caller = run.clone();
+    let call: worker::Caller = Arc::new(move |op, args| {
+        let run = caller.clone();
+        Box::pin(async move { run.call(op, args).await })
+    });
     // The interpreter enforces its own timeout; this catches what it cannot interrupt.
     let grace = Duration::from_millis(limits.timeout_ms.saturating_add(1_000));
-    let outcome = match tokio::time::timeout(grace, rx).await {
-        Ok(Ok(Ok(outcome))) => outcome,
-        Ok(_) => {
-            return failure(
-                &run,
-                SondeError::internal("the program was interrupted"),
-                &[],
-            );
-        }
-        Err(_) => {
-            let e = SondeError::timeout("the program", limits.timeout_ms).with_fix(
-                "Simplify any regular expression with nested repetition, or do less per program.",
-            );
-            return failure(&run, e, &[]);
-        }
+    let ended = match worker::run(code, limits, call, slot, grace).await {
+        Ok(ended) => ended,
+        Err(e) => return failure(&run, e, &[]),
     };
-    let logs = outcome.log_lines();
-    match outcome.json() {
+    let Ended {
+        result,
+        logs,
+        logs_truncated,
+    } = ended;
+    match result {
         Ok(result) => {
             let mut v = json!({ "result": result });
             if !logs.is_empty() {
                 v["logs"] = json!(logs);
             }
-            if outcome.truncated {
+            if logs_truncated {
                 v["logs_truncated"] = true.into();
             }
             let calls = run.log().calls;
@@ -286,52 +166,7 @@ pub(crate) async fn execute(
             out.result = out.result.with_metadata(json!({ "calls": calls }));
             out
         }
-        Err(d) => {
-            let (code, fix) = explain(&d.kind);
-            let at = d.location.map_or(String::new(), |(line, col)| {
-                format!(" at line {line}, column {col}")
-            });
-            let message = format!("{}{at}: {}", d.kind, d.message_lossy());
-            failure(&run, SondeError::new(code, message).with_fix(fix), &logs)
-        }
-    }
-}
-
-const TIMEOUT_FIX: &str =
-    "Do less per program: fewer pages, or start a crawl and continue with its job_id.";
-
-fn explain(kind: &DiagnosticKind) -> (ErrorCode, &'static str) {
-    use DiagnosticKind::*;
-    match kind {
-        ParseError => (
-            ErrorCode::InvalidRequest,
-            "Fix the syntax. Pass a plain JavaScript program body, not a module or a function.",
-        ),
-        UnsupportedSyntax => (
-            ErrorCode::InvalidRequest,
-            "Rewrite that line with simpler JavaScript.",
-        ),
-        InvalidDataValue => (
-            ErrorCode::InvalidRequest,
-            "Return plain JSON data: await promises and leave out functions.",
-        ),
-        TimeoutExceeded => (ErrorCode::Timeout, TIMEOUT_FIX),
-        SliceExceeded | StepExceeded => (
-            ErrorCode::PayloadTooLarge,
-            "Loop less: filter early and handle fewer items per program.",
-        ),
-        MemoryLimitExceeded | ObjectLimitExceeded | StringLimitExceeded => (
-            ErrorCode::PayloadTooLarge,
-            "Keep less in memory: slice page text as soon as it arrives.",
-        ),
-        ResultLimitExceeded => (
-            ErrorCode::PayloadTooLarge,
-            "Return less: pick fields and slice long text.",
-        ),
-        _ => (
-            ErrorCode::InvalidRequest,
-            "Read the message and correct the program. Wrap sonde calls in try/catch to keep partial results.",
-        ),
+        Err(e) => failure(&run, e, &logs),
     }
 }
 

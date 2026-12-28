@@ -777,14 +777,15 @@ async fn sessions_can_be_found_by_metadata() {
 }
 
 #[tokio::test]
-async fn debug_links_carry_no_credential_and_touch_nothing() {
+async fn debug_links_only_open_the_view_and_touch_nothing() {
     let (app, rt) = app();
     let id = create_session(&app, json!({})).await;
     let session = get(&app, &format!("/v1/sessions/{id}")).await.json();
     let connect = session["connectUrl"].as_str().expect("url");
     let (_, key) = connect.split_once("signingKey=").expect("key");
     let path = format!("/v1/sessions/{id}/debug");
-    let live = format!("http://127.0.0.1:7317/live/{id}");
+    let live = session["liveViewUrl"].as_str().expect("url");
+    assert!(live.starts_with(&format!("http://127.0.0.1:7317/live/{id}#token=")));
     let expected = json!({
         "debuggerUrl": live, "debuggerFullscreenUrl": live, "pages": [],
         "wsUrl": format!("ws://127.0.0.1:7317/v1/sessions/{id}/cdp"),

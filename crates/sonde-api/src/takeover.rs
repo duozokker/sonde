@@ -5,7 +5,8 @@
 //! `GET /v1/takeover/{id}/ws` (control) and `GET /live/{id}/ws` (watch only).
 //!
 //! - Client first sends `{"type":"auth","control_token":"…"}` (live view:
-//!   `"token"` = the API token), unless it sent `Authorization: Bearer`.
+//!   `"token"` = the one in the link's fragment, or the API token), unless it sent
+//!   `Authorization: Bearer`.
 //! - Server answers `{"type":"ready"}`.
 //! - Each frame is `{"type":"frame","seq","width","height"}` followed by one binary
 //!   message holding the JPEG.
@@ -36,9 +37,15 @@ use sonde_proto::{
     ErrorCode, FrameViewer, InputEvent, ScreenFrame, Sensitive, SondeError, TakeoverEvent,
     TakeoverGrant, TakeoverInfo, TakeoverRequest,
 };
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{
-    sync::broadcast::{self, error::RecvError},
+    sync::{
+        OwnedSemaphorePermit,
+        broadcast::{self, error::RecvError},
+    },
     time::timeout,
 };
 
@@ -47,6 +54,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Room for a large paste.
 const MAX_VIEWER_MESSAGE: usize = 1 << 20;
+/// The live view only ever sends its token.
+const MAX_LIVE_MESSAGE: usize = 4 << 10;
 const UNAUTHORIZED_CLOSE: u16 = 4401;
 
 pub(crate) const LIVE_HTML: &str = include_str!("live.html");
@@ -270,6 +279,18 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
+/// A place among the sockets that still have to prove something. It is free again once
+/// they have, so strangers cannot open any number of them.
+fn unproven(state: &ApiState) -> ApiResult<OwnedSemaphorePermit> {
+    Arc::clone(&state.unproven)
+        .try_acquire_owned()
+        .map_err(|_| {
+            SondeError::new(ErrorCode::CapacityExhausted, "too many viewers connecting")
+                .with_fix("Retry in a few seconds.")
+                .into()
+        })
+}
+
 async fn reject(state: &ApiState, mut socket: WebSocket) {
     state
         .metrics()
@@ -287,14 +308,23 @@ pub(crate) async fn control_ws(
     Path(id): Path<String>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> Response {
+) -> ApiResult<Response> {
     let header = bearer(&headers).map(Sensitive::from);
-    ws.max_message_size(MAX_VIEWER_MESSAGE)
+    let place = unproven(&state)?;
+    let response = ws
+        .max_message_size(MAX_VIEWER_MESSAGE)
         .max_frame_size(MAX_VIEWER_MESSAGE)
-        .on_upgrade(move |socket| control(state, id, header, socket))
+        .on_upgrade(move |socket| control(state, id, header, place, socket));
+    Ok(response)
 }
 
-async fn control(state: ApiState, id: String, header: Option<Sensitive>, mut socket: WebSocket) {
+async fn control(
+    state: ApiState,
+    id: String,
+    header: Option<Sensitive>,
+    place: OwnedSemaphorePermit,
+    mut socket: WebSocket,
+) {
     let Some(token) = authenticate(&mut socket, header).await else {
         return reject(&state, socket).await;
     };
@@ -304,6 +334,7 @@ async fn control(state: ApiState, id: String, header: Option<Sensitive>, mut soc
     let Ok(mut frames) = takeover.frames(&id, token.expose()).await else {
         return reject(&state, socket).await;
     };
+    drop(place);
     let _gauge = Gauge::new(&state, |m| &m.viewer_connections);
     let (mut sink, mut stream) = socket.split();
     if !send_json(&mut sink, json!({ "type": "ready" })).await {
@@ -372,22 +403,47 @@ pub(crate) async fn live_ws(
     Path(id): Path<String>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> Response {
-    let header_ok = api_token(state.config()).is_some() && is_operator(state.config(), &headers);
-    ws.max_message_size(MAX_VIEWER_MESSAGE)
-        .max_frame_size(MAX_VIEWER_MESSAGE)
-        .on_upgrade(move |socket| live(state, id, header_ok, socket))
+) -> ApiResult<Response> {
+    let is_operator = is_operator(state.config(), &headers);
+    let place = (!is_operator).then(|| unproven(&state)).transpose()?;
+    let response = ws
+        .max_message_size(MAX_LIVE_MESSAGE)
+        .max_frame_size(MAX_LIVE_MESSAGE)
+        .on_upgrade(move |socket| live(state, id, place, socket));
+    Ok(response)
 }
 
-async fn live(state: ApiState, id: String, header_ok: bool, mut socket: WebSocket) {
-    if let Some(expected) = api_token(state.config()).filter(|_| !header_ok) {
-        let ok = authenticate(&mut socket, None)
-            .await
-            .is_some_and(|t| constant_time_eq(t.expose().as_bytes(), expected.as_bytes()));
+/// Whether `token` opens the live view of session `id`: the one in its link, or the API
+/// token.
+async fn may_watch(state: &ApiState, id: &str, token: &Sensitive) -> bool {
+    let is = |expected: &str| constant_time_eq(token.expose().as_bytes(), expected.as_bytes());
+    if api_token(state.config()).is_some_and(is) {
+        return true;
+    }
+    let session = state.runtime().browser().get(id).await;
+    session.is_ok_and(|s| {
+        let link = s.live_view_url.split_once("#token=");
+        link.is_some_and(|(_, expected)| !expected.is_empty() && is(expected))
+    })
+}
+
+/// With `place` the client has yet to say who it is.
+async fn live(
+    state: ApiState,
+    id: String,
+    place: Option<OwnedSemaphorePermit>,
+    mut socket: WebSocket,
+) {
+    if place.is_some() {
+        let ok = match authenticate(&mut socket, None).await {
+            Some(token) => may_watch(&state, &id, &token).await,
+            None => false,
+        };
         if !ok {
             return reject(&state, socket).await;
         }
     }
+    drop(place);
     let pool = state.runtime().browser();
     let mut changes = pool.subscribe();
     // Live viewers get nothing during a takeover; the pool enforces that.

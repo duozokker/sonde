@@ -23,8 +23,10 @@
 mod guard;
 mod http;
 mod ip;
+mod owner;
 mod proxy;
 mod upstream;
 
 pub use guard::DefaultEgressGuard;
-pub use proxy::LocalEgressProxy;
+pub use ip::is_public;
+pub use proxy::{ERROR_HEADER, LocalEgressProxy};

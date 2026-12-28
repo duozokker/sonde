@@ -3,7 +3,7 @@
 use crate::{
     politeness::{HostLimiter, Slot},
     robots::Robots,
-    scrape::Pipeline,
+    scrape::{MAX_TIMEOUT_MS, Pipeline},
     urls::origin_of,
 };
 use futures_util::future::join_all;
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 use url::Url;
@@ -36,6 +36,14 @@ const PARALLEL_SITEMAPS: usize = 4;
 const ROBOTS_MAX_BYTES: usize = 512 * 1024;
 /// Limit of the sitemap protocol, and what the parser accepts.
 const SITEMAP_MAX_BYTES: usize = 50 * 1024 * 1024;
+/// Few are larger. Those are loaded again in full, taking turns.
+const SITEMAP_USUAL_BYTES: usize = 4 * 1024 * 1024;
+
+// For the whole process: together they bound the memory that sitemaps can take, however
+// many jobs meet sites that send as much as they can.
+static LARGE_SITEMAPS: Semaphore = Semaphore::const_new(2);
+/// Parsing one may unpack it to its full size first.
+static PARSED_SITEMAPS: Semaphore = Semaphore::const_new(4);
 
 /// What `robots.txt` of one origin told us.
 #[derive(Debug, Clone)]
@@ -76,7 +84,7 @@ impl Net<'_> {
         let mut request = FetchRequest::new(url);
         request.profile = self.options.profile;
         request.proxy = self.options.proxy.clone();
-        request.timeout_ms = self.options.timeout_ms;
+        request.timeout_ms = self.options.timeout_ms.min(MAX_TIMEOUT_MS);
         request.max_bytes = max_bytes;
         Ok((self.pipeline.fetcher.fetch(request).await?, slot))
     }
@@ -217,7 +225,14 @@ impl Net<'_> {
 
     async fn sitemap(self, url: Url) -> SondeResult<SitemapRead> {
         let host = url.host_str().unwrap_or_default().to_owned();
-        let (response, slot) = self.fetch(url, SITEMAP_MAX_BYTES).await?;
+        let (mut response, mut slot) = self.fetch(url.clone(), SITEMAP_USUAL_BYTES).await?;
+        let mut large = None;
+        if response.truncated {
+            // Holds neither memory nor a slot while it waits.
+            drop((response, slot));
+            large = LARGE_SITEMAPS.acquire().await.ok();
+            (response, slot) = self.fetch(url, SITEMAP_MAX_BYTES).await?;
+        }
         match response.status {
             200..=299 => {}
             status @ (429 | 500..) => {
@@ -233,8 +248,9 @@ impl Net<'_> {
             tracing::warn!(%host, limit = SITEMAP_MAX_BYTES, "sitemap truncated, entries are missing");
         }
         let extractor = self.pipeline.extractor.clone();
+        let parsed = PARSED_SITEMAPS.acquire().await.ok();
         tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _held = (slot, large, parsed);
             let entries = extractor.parse_sitemap(&response.body)?;
             Ok(SitemapRead { entries, truncated })
         })

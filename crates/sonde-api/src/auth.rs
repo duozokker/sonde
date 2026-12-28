@@ -82,16 +82,25 @@ pub(crate) async fn require_token(
 /// Without a token the only thing between a web page and this server is the
 /// browser's same-origin policy. Refuse foreign `Origin`s (cross-site POSTs and
 /// WebSockets) and foreign `Host`s (DNS rebinding).
+///
+/// That policy does not cover WebSockets at all, so those of a foreign page are refused
+/// with a token too. Clients other than browsers send no `Origin`.
 pub(crate) async fn guard_local(
     State(state): State<ApiState>,
     req: Request,
     next: Next,
 ) -> Response {
     let config = state.config();
-    if api_token(config).is_none() && !is_local_request(config, req.headers()) {
+    let headers = req.headers();
+    let foreign = if api_token(config).is_none() {
+        !is_local_request(config, headers)
+    } else {
+        headers.contains_key(header::UPGRADE) && !is_own_origin(config, headers)
+    };
+    if foreign {
         return ApiError::from(
             SondeError::new(ErrorCode::Forbidden, "cross-origin request refused")
-                .with_fix("Set api_token, or call the server through its own origin."),
+                .with_fix("Call the server through its own origin, see `public_url`."),
         )
         .into_response();
     }
@@ -99,16 +108,15 @@ pub(crate) async fn guard_local(
 }
 
 fn is_local_request(config: &SondeConfig, headers: &HeaderMap) -> bool {
-    let host = match headers.get(header::HOST) {
-        None => None,
-        Some(value) => match value.to_str() {
-            Ok(host) => Some(host),
-            Err(_) => return false,
-        },
+    let trusted = match headers.get(header::HOST).map(|h| h.to_str()) {
+        None => true,
+        Some(host) => host.is_ok_and(|h| is_trusted_host(config, h)),
     };
-    if host.is_some_and(|h| !is_trusted_host(config, h)) {
-        return false;
-    }
+    trusted && is_own_origin(config, headers)
+}
+
+/// No `Origin`, that of `public_url`, or that of the host the request was sent to.
+fn is_own_origin(config: &SondeConfig, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -122,7 +130,7 @@ fn is_local_request(config: &SondeConfig, headers: &HeaderMap) -> bool {
     {
         return true;
     }
-    // Same origin as the (trusted) host the request was sent to.
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     host.and_then(|h| Url::parse(&format!("{}://{h}", origin.scheme())).ok())
         .is_some_and(|h| h.origin() == origin.origin())
 }

@@ -20,7 +20,8 @@ pub(crate) fn classify(ip: IpAddr) -> IpClass {
     }
 }
 
-pub(crate) fn is_public(ip: IpAddr) -> bool {
+/// Whether an address belongs to the public internet.
+pub fn is_public(ip: IpAddr) -> bool {
     classify(ip) == IpClass::Public
 }
 
