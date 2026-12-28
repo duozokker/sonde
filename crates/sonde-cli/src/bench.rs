@@ -37,7 +37,7 @@ pub struct BenchReport {
     pub measured_at: String,
     /// Set by `SONDE_COMMIT` at build time.
     pub commit: Option<&'static str>,
-    pub command: &'static str,
+    pub command: String,
     pub machine: Machine,
     pub measurements: BTreeMap<&'static str, Measurement>,
 }
@@ -181,9 +181,8 @@ async fn search_timings(rt: &dyn SondeRuntime) -> SondeResult<Vec<f64>> {
 }
 
 /// Open every session the pool allows at once, then count those that answer.
-async fn sessions(rt: &dyn SondeRuntime) -> Measurement {
+async fn sessions(rt: &dyn SondeRuntime, max: usize) -> Measurement {
     let pool = rt.browser();
-    let max = pool.stats().await.max;
     let mut tasks = JoinSet::new();
     for _ in 0..max {
         let pool = Arc::clone(&pool);
@@ -268,12 +267,13 @@ pub(crate) async fn run(rt: &dyn SondeRuntime, engine_is_real: bool) -> BenchRep
     ];
     m.insert("extract_ms_p50", timing(extract_timings(rt, all).await));
     m.insert("search_cache_ms_p50", timing(search_timings(rt).await));
-    m.insert("sessions", sessions(rt).await);
+    let max = rt.browser().stats().await.max;
+    m.insert("sessions", sessions(rt, max).await);
     let release = !cfg!(debug_assertions);
     BenchReport {
         schema_version: 1,
         commit: option_env!("SONDE_COMMIT"),
-        command: "sonde bench",
+        command: format!("SONDE_MAX_SESSIONS={max} sonde bench"),
         machine: machine(rt.config().chromium_path.as_deref()).await,
         status: if engine_is_real && release {
             "measured"

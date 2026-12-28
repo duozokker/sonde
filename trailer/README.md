@@ -31,6 +31,11 @@ under each figure.
 
 `./target/contact --params` lists every parameter.
 
+## Render on GitHub
+
+The [Trailer workflow](../.github/workflows/trailer.yml) renders the film on many
+runners at once and uploads `contact.mp4`. Start it by hand.
+
 ## Render on a Mac (MetalRT)
 
 Needs Apple Silicon, macOS 15 or newer, the Xcode Command Line Tools and FFmpeg.

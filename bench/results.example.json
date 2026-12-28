@@ -15,20 +15,17 @@
     "html_to_md_p50": {
       "value": null,
       "unit": "ms",
-      "samples": null,
-      "method": "Median time to turn one HTML page of the corpus into Markdown, in process, without network."
+      "samples": null
     },
     "sessions": {
       "value": null,
       "unit": "count",
-      "samples": null,
-      "method": "Largest number of open browser sessions where every session finished the same task."
+      "samples": null
     },
     "binary_mb": {
       "value": null,
       "unit": "MB",
-      "samples": null,
-      "method": "Size of the stripped release binary `sonde`, 1 MB = 1000000 bytes."
+      "samples": null
     }
   }
 }
