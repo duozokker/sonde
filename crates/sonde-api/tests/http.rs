@@ -25,8 +25,16 @@ async fn auth_guards_every_protected_route() {
         (Method::DELETE, "/v2/crawl/x"),
         (Method::GET, "/v2/crawl/x/errors"),
         (Method::POST, "/v2/map"),
+        (Method::POST, "/v2/search"),
+        (Method::GET, "/v2/crawl/active"),
+        (Method::POST, "/v2/batch/scrape"),
+        (Method::GET, "/v2/batch/scrape/x"),
+        (Method::DELETE, "/v2/batch/scrape/x"),
+        (Method::GET, "/v2/batch/scrape/x/errors"),
+        (Method::GET, "/api/crawl/x/changes"),
         (Method::GET, "/v1/sessions"),
         (Method::POST, "/v1/sessions"),
+        (Method::POST, "/v1/contexts"),
         (Method::GET, "/v1/sessions/x"),
         (Method::POST, "/v1/sessions/x"),
         (Method::DELETE, "/v1/sessions/x"),
@@ -128,6 +136,16 @@ async fn native_routes_round_trip_proto_types() {
     assert_eq!(all.len(), 1);
     let act = json!({ "action": "snapshot" });
     let _: PageSnapshot = read(&post(&app, &format!("/api/sessions/{}/act", s.id), act).await);
+    let files = format!("/api/sessions/{}/files", s.id);
+    // More than other requests may have.
+    let large = "A".repeat(4 << 20);
+    let file = json!({ "name": "cv.pdf", "content_base64": large });
+    let stored = post(&app, &files, file).await;
+    assert_eq!(stored.json()["bytes"], 3 << 20, "{}", stored.text);
+    let bad = json!({ "name": "cv.pdf", "content_base64": "%" });
+    let bad = post(&app, &files, bad).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
     let ask = TakeoverRequest::new(s.id.clone(), "2FA");
     let ticket: TakeoverTicket = read(&post(&app, "/api/takeover", to(&ask)).await);
     assert_eq!(ticket.session_id, s.id);
@@ -311,7 +329,7 @@ async fn firecrawl_errors_have_the_firecrawl_shape() {
     let (app, _) = app();
     for (body, status, code) in [
         (
-            json!({ "url": "https://example.com", "formats": ["screenshot"] }),
+            json!({ "url": "https://example.com", "formats": ["summary"] }),
             400,
             "invalid_request",
         ),
@@ -336,6 +354,191 @@ async fn firecrawl_errors_have_the_firecrawl_shape() {
         assert_eq!(out["error"], out["message"]);
         assert!(out.as_object().expect("object").contains_key("fix"));
     }
+}
+
+#[tokio::test]
+async fn firecrawl_screenshots_leave_no_session_behind() {
+    let (app, rt) = app();
+    for wait in [0, 1] {
+        let body = json!({
+            "url": "https://example.com/", "waitFor": wait,
+            "formats": [{ "type": "screenshot", "viewport": { "width": 800, "height": 600 } }],
+        });
+        let reply = post(&app, "/v2/scrape", body).await;
+        let data = &reply.json()["data"];
+        assert_eq!(data["screenshot"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(data["markdown"], Value::Null);
+        assert_eq!(data["metadata"]["statusCode"], 200);
+    }
+    // The page fails here, and the browser refuses it as well.
+    let blocked = json!({ "url": "http://127.0.0.1/", "formats": ["screenshot"] });
+    let reply = post(&app, "/v2/scrape", blocked).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let sessions = rt.browser().list().await.expect("list");
+    assert_eq!(sessions.len(), 3);
+    assert!(sessions.iter().all(|s| s.state.is_terminal()));
+
+    let cookie = json!({
+        "url": "https://example.com/", "formats": ["screenshot"], "headers": { "Cookie": "a=b" },
+    });
+    let reply = post(&app, "/v2/scrape", cookie).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    for (path, body) in [
+        (
+            "/v2/crawl",
+            json!({ "url": "https://example.com/", "scrapeOptions": { "formats": ["screenshot"] } }),
+        ),
+        (
+            "/v2/batch/scrape",
+            json!({ "urls": ["https://example.com/"], "formats": ["screenshot"] }),
+        ),
+        (
+            "/v2/search",
+            json!({ "query": "q", "scrapeOptions": { "formats": ["screenshot"] } }),
+        ),
+    ] {
+        let reply = post(&app, path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(reply.json()["success"], false, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn firecrawl_batches() {
+    let (app, _) = app();
+    let body = json!({
+        "urls": ["https://example.com/a", "nonsense://"], "ignoreInvalidURLs": true,
+        "formats": ["markdown"],
+    });
+    let reply = post(&app, "/v2/batch/scrape", body.clone()).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let started = reply.json();
+    let id = started["id"].as_str().expect("id");
+    let path = format!("/v2/batch/scrape/{id}");
+    assert_eq!(started["url"], format!("http://127.0.0.1:7317{path}"));
+    assert_eq!(started["invalidURLs"], json!(["nonsense://"]));
+    let status = get(&app, &path).await.json();
+    assert_eq!(status["status"], "completed");
+    assert!(status["createdAt"].is_string() && status["completedAt"].is_string());
+    assert_eq!(
+        status["data"][0]["markdown"],
+        sonde_proto::mock::PAGE_MARKDOWN
+    );
+    assert_eq!(status["data"][0]["links"], Value::Null, "not asked for");
+    let errors = get(&app, &format!("{path}/errors")).await.json();
+    assert_eq!(errors, json!({ "errors": [], "robotsBlocked": [] }));
+    assert_eq!(delete(&app, &path).await.json()["success"], true);
+
+    let mut strict = body;
+    strict["ignoreInvalidURLs"] = false.into();
+    let reply = post(&app, "/v2/batch/scrape", strict).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+
+    let ok = scrape_response().await;
+    let app = scripted(|s| {
+        s.page_size = 1;
+        s.items = vec![
+            sonde_proto::CrawlItem {
+                url: "https://example.com/".into(),
+                depth: 0,
+                result: Some(ok),
+                error: None,
+            };
+            2
+        ];
+    });
+    let next = get(&app, "/v2/batch/scrape/b1").await.json()["next"].clone();
+    assert_eq!(next, "http://127.0.0.1:7317/v2/batch/scrape/b1?cursor=1");
+}
+
+#[tokio::test]
+async fn active_crawls_and_changes() {
+    use sonde_proto::{CrawlJob, CrawlJobStatus};
+    let job = |id: &str, status| CrawlJob {
+        id: id.into(),
+        status,
+        url: "https://example.com/".into(),
+        total: 0,
+        completed: 0,
+        failed: 0,
+        created_at: chrono::Utc::now(),
+        finished_at: None,
+        error: None,
+    };
+    let app = scripted(|s| {
+        s.jobs = vec![
+            job("crawl_1", CrawlJobStatus::Running),
+            job("crawl_2", CrawlJobStatus::Completed),
+            job("batch_3", CrawlJobStatus::Running),
+            job("crawl_4", CrawlJobStatus::Queued),
+        ];
+    });
+    let active = get(&app, "/v2/crawl/active").await.json();
+    let entry = |id: &str| {
+        json!({
+            "id": id, "teamId": "sonde", "url": "https://example.com/", "status": "scraping",
+            "options": null,
+        })
+    };
+    assert_eq!(
+        active,
+        json!({ "success": true, "crawls": [entry("crawl_1"), entry("crawl_4")] })
+    );
+
+    let changes = get(&app, "/api/crawl/crawl_2/changes?cursor=7")
+        .await
+        .json();
+    assert_eq!(changes["previous"], "crawl_before");
+    assert_eq!(changes["next_cursor"], "7");
+    let bad = get(&app, "/api/crawl/crawl_2/changes?limit=x").await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn firecrawl_search_finds_and_scrapes() {
+    let app = scripted(|s| {
+        s.urls = vec![
+            ("https://example.com/fine", Some("2026-12-01")),
+            ("ftp://example.com/file", None),
+            ("https://example.com/error", None),
+            ("https://example.com/slow", None),
+        ];
+        s.delay = Duration::from_secs(120);
+    });
+    let plain = post(
+        &app,
+        "/v2/search",
+        json!({ "query": "q", "sources": ["web", "news"], "limit": 2 }),
+    )
+    .await
+    .json();
+    assert_eq!(plain["success"], true);
+    assert_eq!(plain["warning"], Value::Null);
+    let web = &plain["data"]["web"][0];
+    assert_eq!(web["url"], "https://example.com/fine");
+    assert_eq!(web["position"], 1);
+    assert!(web["description"].is_string() && web.get("date").is_none());
+    assert!(web.get("metadata").is_none(), "nothing was scraped");
+    let news = &plain["data"]["news"][0];
+    assert_eq!(news["date"], "2026-12-01");
+    assert!(news["snippet"].is_string() && news.get("description").is_none());
+    assert_eq!(plain["data"]["web"].as_array().map(Vec::len), Some(1));
+
+    let started = tokio::time::Instant::now();
+    let body = json!({
+        "query": "q", "limit": 60, "timeout": 5000, "scrapeOptions": { "formats": ["markdown"] },
+    });
+    let scraped = post(&app, "/v2/search", body).await.json();
+    assert!(started.elapsed() < Duration::from_secs(6));
+    let web = &scraped["data"]["web"];
+    assert_eq!(web[0]["markdown"], sonde_proto::mock::PAGE_MARKDOWN);
+    assert!(scraped["data"].get("news").is_none());
+    for failed in [1, 2] {
+        assert!(web[failed]["metadata"]["error"].is_string(), "{failed}");
+        assert_eq!(web[failed]["markdown"], Value::Null);
+    }
+    let warning = scraped["warning"].as_str().expect("warning");
+    assert!(warning.contains("At most 50"));
 }
 
 #[tokio::test]
@@ -482,8 +685,17 @@ async fn browserbase_options_that_cannot_be_honoured_are_refused() {
         rule
     };
     for bad in [
-        json!({ "browserSettings": { "context": { "id": "c" } } }),
         json!({ "browserSettings": { "context": { "id": "c", "persist": false } } }),
+        json!({ "browserSettings": { "context": { "id": "c", "persist": true, "ttl": 1 } } }),
+        json!({ "browserSettings": { "allowedDomains": ["example.com"] } }),
+        json!({ "browserSettings": { "extensionId": "e" } }),
+        json!({ "browserSettings": { "solveCaptchas": true } }),
+        json!({ "browserSettings": { "os": "windows" } }),
+        json!({ "extensionId": "e" }),
+        json!({ "proxySettings": { "caCertificates": ["c"] } }),
+        json!({ "region": "eu-central-1" }),
+        json!({ "keepalive": true }),
+        json!({ "proxies": [with("pasword", json!("x"))] }),
         json!({ "proxies": [with("domainPattern", json!("x\\.com")), external] }),
         json!({ "proxies": [{ "domainPattern": "x" }] }),
         json!({ "proxies": [{ "type": "browserbase", "geolocation": { "country": "DE" } }] }),
@@ -494,7 +706,14 @@ async fn browserbase_options_that_cannot_be_honoured_are_refused() {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
         assert!(reply.json()["error"]["fix"].is_string(), "{bad}");
     }
+    let off = json!({
+        "extensionId": null, "proxySettings": {}, "stagehand": false,
+        "browserSettings": {
+            "allowedDomains": [], "recordSession": false, "size": "regular", "os": "linux",
+        },
+    });
     for (body, proxied) in [
+        (off, false),
         (json!({ "proxies": [{ "type": "none" }] }), false),
         // The first rule fits every domain, so the second never applies.
         (
@@ -504,7 +723,12 @@ async fn browserbase_options_that_cannot_be_honoured_are_refused() {
     ] {
         let reply = post(&app, "/v1/sessions", body).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
-        assert_eq!(reply.json()["has_proxy"], proxied);
+        let session = reply.json();
+        assert_eq!(session["has_proxy"], proxied);
+        let bytes = if proxied { Value::Null } else { json!(0) };
+        assert_eq!(session["proxyBytes"], bytes);
+        assert_eq!(session["seleniumRemoteUrl"], Value::Null);
+        assert_eq!(session["warnings"], Value::Null);
     }
 
     let mut config = config(Some(TOKEN));
@@ -513,6 +737,29 @@ async fn browserbase_options_that_cannot_be_honoured_are_refused() {
     let bypass = json!({ "proxies": [{ "type": "none" }] });
     let reply = post(&app, "/v1/sessions", bypass).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn contexts_are_made_and_used() {
+    let (app, _) = app();
+    let reply = post(&app, "/v1/contexts", json!({ "projectId": "p" })).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let context = reply.json();
+    let id = context["id"].as_str().expect("id");
+    assert!(id.len() <= 64 && id.starts_with("ctx_"), "{id}");
+    assert_eq!(context["projectId"], "p");
+    let another = send(&app, request(Method::POST, "/v1/contexts", None)).await;
+    assert_ne!(another.json()["id"], context["id"]);
+    let named = post(&app, "/v1/contexts", json!({ "name": "mine" })).await;
+    assert_eq!(named.status, StatusCode::BAD_REQUEST);
+
+    // Browserbase's default for `persist`: allowed, but not silently different.
+    let body = json!({ "browserSettings": { "context": { "id": id } } });
+    let reply = post(&app, "/v1/sessions", body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let session = reply.json();
+    assert_eq!(session["contextId"], *id);
+    assert_eq!(session["warnings"].as_array().map(Vec::len), Some(1));
 }
 
 #[tokio::test]
@@ -580,6 +827,7 @@ async fn browserbase_sessions() {
     let bare = format!("ws://127.0.0.1:7317/v1/sessions/{id}/cdp");
     let key = connect.strip_prefix(&format!("{bare}?signingKey="));
     assert_eq!(key.map(str::len), Some(64), "{connect}");
+    assert_eq!(s["signingKey"].as_str(), key);
     assert_eq!(s["cdp_ws_url"], bare);
     assert!(!reply.text.contains(TOKEN));
     // Native clients read the same object.
@@ -590,6 +838,8 @@ async fn browserbase_sessions() {
     assert_eq!(list.as_array().map(Vec::len), Some(1));
     let one = get(&app, &format!("/v1/sessions/{id}")).await.json();
     assert_eq!(one["keepAlive"], true);
+    // Only its creator is told the key.
+    assert!(one.get("signingKey").is_none() && one.get("endedAt").is_none());
 
     let snap = post(
         &app,
@@ -616,6 +866,7 @@ async fn browserbase_sessions() {
     .await
     .json();
     assert_eq!(released["status"], "COMPLETED");
+    assert!(released["endedAt"].is_string());
     assert_eq!(
         delete(&app, &format!("/v1/sessions/{id}")).await.status,
         StatusCode::OK

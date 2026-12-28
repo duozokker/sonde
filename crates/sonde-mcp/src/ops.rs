@@ -21,6 +21,8 @@ const RAW_CONTENT_CONCURRENCY: usize = 5;
 /// For a whole search with raw content. Ends before `MAX_WAIT_MS`, so there is an answer.
 const RAW_CONTENT_BUDGET: Duration = Duration::from_secs(45);
 const READ_DEFAULT: u64 = 32 * 1024;
+/// Shown of a page that is too large. Enough to go on with, as its refs are in the text.
+const PAGE_PREVIEW: usize = 6 * 1024;
 
 type Args = Map<String, Value>;
 
@@ -560,42 +562,98 @@ async fn act(rt: &dyn SondeRuntime, mut args: Args) -> SondeResult<ToolOutput> {
     if let sonde_proto::PageAction::Navigate { url } = &req.action {
         check_url(rt, url)?;
     }
+    let finding = matches!(req.action, sonde_proto::PageAction::Find { .. });
     let snap = rt.browser().act(&id, req).await?;
-    Ok(snapshot_output(&id, snap))
+    let limit = rt.config().file_offload_bytes;
+    Ok(snapshot_output(&id, snap, finding, limit))
 }
 
-fn snapshot_output(id: &str, snap: PageSnapshot) -> ToolOutput {
-    let mut body = format!(
-        "Title: {}\nURL: {}\n\n{}\n",
-        snap.title, snap.url, snap.text
-    );
-    let mut elements = Vec::with_capacity(snap.elements.len());
-    if !snap.elements.is_empty() {
-        body.push_str("\nElements:\n");
-    }
-    for e in &snap.elements {
-        let _ = write!(body, "[{}] {} {:?}", e.r#ref, e.role, e.name);
-        let mut v = json!({ "ref": e.r#ref, "role": e.role, "name": e.name });
-        if let Some(value) = &e.value {
-            let _ = write!(body, " = {value:?}");
-            v["value"] = value.as_str().into();
-        }
-        body.push('\n');
-        elements.push(v);
-    }
+/// Refs and states of elements are in the page text, so the model needs no list of them.
+fn snapshot_output(id: &str, snap: PageSnapshot, finding: bool, limit: usize) -> ToolOutput {
     let mut value = json!({
-        "session_id": id, "url": snap.url, "title": snap.title, "text": snap.text, "elements": elements,
+        "session_id": id, "url": snap.url, "title": snap.title,
+        "text": snap.text, "elements": snap.elements,
     });
+    for e in value["elements"].as_array_mut().into_iter().flatten() {
+        if let Some(e) = e.as_object_mut() {
+            e.retain(|_, v| !v.is_null());
+        }
+    }
+    let mut body = format!("Title: {}\nURL: {}\n", snap.title, snap.url);
+    if !snap.tabs.is_empty() {
+        value["tabs"] = json!(snap.tabs);
+        body.push_str("Tabs:\n");
+        for t in &snap.tabs {
+            let active = if t.active { " (active)" } else { "" };
+            let _ = writeln!(body, "- {}{active}: {} {}", t.id, t.title, t.url);
+        }
+    }
+    if !snap.dialogs.is_empty() {
+        value["dialogs"] = json!(snap.dialogs);
+        for d in &snap.dialogs {
+            let done = if d.accepted { "accepted" } else { "dismissed" };
+            let _ = writeln!(body, "Dialog {done}: {} {:?}", d.kind, d.message);
+        }
+        if snap
+            .dialogs
+            .iter()
+            .any(|d| !d.accepted && d.kind != "alert")
+        {
+            body.push_str(
+                "To accept it: answer_dialog with accept true, then repeat the action.\n",
+            );
+        }
+    }
+    if let Some(folder) = &snap.upload_dir {
+        value["upload_dir"] = folder.as_str().into();
+        let _ = writeln!(
+            body,
+            "The page asks for a file. Put it into {folder} in the data directory, then call upload with this ref."
+        );
+    }
     if let Some(result) = snap.eval_result {
-        let _ = writeln!(body, "\nEvaluate result: {result}");
+        let _ = writeln!(body, "Evaluate result: {result}");
         value["eval_result"] = result;
     }
-    let count = snap.elements.len();
+    let mut brief = None;
+    if let Some(changes) = &snap.changes {
+        value["changes"] = changes.as_str().into();
+        body.push_str(if changes.is_empty() {
+            "\nThe page text did not change.\n"
+        } else {
+            "\nChanges since the last snapshot; action snapshot shows the whole page:\n"
+        });
+        body.push_str(changes);
+        let mut v = value.clone();
+        if let Some(v) = v.as_object_mut() {
+            v.remove("text");
+            v.remove("elements");
+        }
+        brief = Some(v);
+    } else {
+        let text = if finding && snap.text.is_empty() {
+            "No line of the page contains this text."
+        } else {
+            &snap.text
+        };
+        let _ = writeln!(body, "\n{text}");
+        if value.to_string().len() > limit {
+            let mut v = value.clone();
+            if let Some(v) = v.as_object_mut() {
+                v.remove("elements");
+            }
+            brief = Some(v);
+        }
+    }
     let mut out = ToolOutput::untrusted(value)
         .with_text(body)
         .keeping("session_id", id.into());
+    out.brief = brief;
+    out.preview_bytes = PAGE_PREVIEW;
     out.image_base64 = snap.screenshot_png_base64;
-    out.result = out.result.with_metadata(json!({ "elements": count }));
+    out.result = out
+        .result
+        .with_metadata(json!({ "elements": snap.elements.len() }));
     out
 }
 
@@ -723,4 +781,115 @@ async fn read(rt: &dyn SondeRuntime, args: &Args) -> SondeResult<ToolOutput> {
         v["next_offset"] = slice.end.into();
     }
     Ok(ToolOutput::untrusted(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        output::{FileAccess, read_file, render},
+        protocol::Era,
+    };
+    use sonde_proto::{PageDialog, SnapshotElement, SondeConfig, UNTRUSTED_PREFIX};
+
+    fn page(lines: usize) -> PageSnapshot {
+        let elements = (1..=lines).map(|i| SnapshotElement {
+            r#ref: format!("e{i}"),
+            role: "link".into(),
+            name: format!("Item {i}"),
+            ..SnapshotElement::default()
+        });
+        PageSnapshot {
+            url: "https://shop.example/".into(),
+            title: "Shop".into(),
+            text: (1..=lines)
+                .map(|i| format!("[e{i} link \"Item {i}\"]\n"))
+                .collect(),
+            elements: elements.collect(),
+            ..PageSnapshot::default()
+        }
+    }
+
+    async fn shown(snap: PageSnapshot, config: &SondeConfig) -> (String, Value) {
+        let out = snapshot_output("sess_1", snap, false, config.file_offload_bytes);
+        let mut wire = render(out, config, FileAccess::Remote, Era::Modern).await;
+        let text = wire["content"][0]["text"].as_str().unwrap().to_owned();
+        assert!(text.starts_with(UNTRUSTED_PREFIX), "{text}");
+        assert_eq!(wire["structuredContent"]["_untrusted"], UNTRUSTED_PREFIX);
+        assert_eq!(wire["structuredContent"]["session_id"], "sess_1");
+        (text, wire["structuredContent"].take())
+    }
+
+    #[tokio::test]
+    async fn elements_are_listed_once() {
+        let (text, value) = shown(page(3), &SondeConfig::default()).await;
+        assert_eq!(text.matches("Item 2").count(), 1, "{text}");
+        let second = json!({ "ref": "e2", "role": "link", "name": "Item 2" });
+        assert_eq!(value["elements"][1], second);
+        // Too long only because of the list: the page itself is still shown whole.
+        let (text, value) = shown(page(200), &SondeConfig::default()).await;
+        assert!(text.contains("[e200 link") && value["elements"].is_null());
+        assert!(value["file"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_action_on_a_long_page_shows_only_what_changed() {
+        let mut snap = page(2_000);
+        snap.changes = Some("+Saved [e2001 button \"Undo\"]\n".into());
+        snap.dialogs = vec![PageDialog {
+            kind: "confirm".into(),
+            message: "Save?".into(),
+            accepted: false,
+        }];
+        let full = snapshot_output("sess_1", snap.clone(), false, 8192);
+        assert_eq!(
+            full.result.output["elements"][1999]["ref"], "e2000",
+            "scripts get all"
+        );
+        let (text, value) = shown(snap, &SondeConfig::default()).await;
+        assert!(
+            text.contains("e2001") && text.contains("answer_dialog"),
+            "{text}"
+        );
+        assert!(text.len() < 600 && value.to_string().len() < 600, "{text}");
+        assert_eq!(value["dialogs"][0]["message"], "Save?");
+    }
+
+    #[tokio::test]
+    async fn a_long_page_is_readable_up_to_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SondeConfig {
+            data_dir: dir.path().to_owned(),
+            ..SondeConfig::default()
+        };
+        let (text, value) = shown(page(2_000), &config).await;
+        assert!(text.contains("[e150 link \"Item 150\"]\n"), "{text}");
+        assert!(text.contains("Action find"));
+        assert!(text.len() <= 8192 && value.to_string().len() <= 8192);
+        assert!(
+            value["preview"].as_str().unwrap().ends_with("\"]"),
+            "whole lines"
+        );
+        let file = value["file"].as_str().unwrap();
+        assert!(
+            read_file(&config, file)
+                .await
+                .unwrap()
+                .contains("[e2000 link")
+        );
+    }
+
+    #[test]
+    fn every_listed_action_exists() {
+        let schema = Op::SessionAct.schema();
+        for action in schema["properties"]["action"]["enum"].as_array().unwrap() {
+            let all = json!({
+                "action": action, "ref": "e1", "to": "e2", "text": "t", "value": "v",
+                "url": "https://e.com", "key": "Enter", "delta_x": 1.0, "delta_y": 1.0,
+                "timeout_ms": 1, "expression": "1", "files": ["f"], "accept": true, "tab": "t1",
+            });
+            serde_json::from_value::<PageActionRequest>(all)
+                .unwrap_or_else(|e| panic!("{action}: {e}"));
+        }
+    }
 }

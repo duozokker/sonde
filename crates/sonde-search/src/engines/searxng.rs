@@ -1,8 +1,9 @@
 use super::{Client, RawHit, api_request, json, query_with_sites};
+use crate::{fusion::rrf_score, text::Language};
 use serde::Deserialize;
 use sonde_proto::{
-    EgressTrust, ErrorCode, Fetcher, SearchEngine, SearchRequest, SearchResponse, SearchTopic,
-    SondeResult, TimeRange, Url, async_trait,
+    Citation, EgressTrust, ErrorCode, FetchRequest, Fetcher, SearchEngine, SearchRequest,
+    SearchResponse, SearchTopic, SondeError, SondeResult, TimeRange, Url, async_trait,
 };
 use std::sync::Arc;
 
@@ -32,13 +33,20 @@ impl SearxngEngine {
         }
     }
 
-    fn request_url(&self, req: &SearchRequest) -> SondeResult<Url> {
+    fn request(&self, req: &SearchRequest, page: u32) -> SondeResult<FetchRequest> {
         let mut url = self.endpoint.clone();
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("q", &query_with_sites(req, MAX_QUERY_CHARS)?)
                 .append_pair("format", "json")
-                .append_pair("language", "auto")
+                .append_pair(
+                    "language",
+                    match Language::detect(&req.query) {
+                        Language::German => "de",
+                        // English is only the lack of German markers. SearXNG can tell more.
+                        Language::English => "auto",
+                    },
+                )
                 .append_pair(
                     "categories",
                     match req.topic {
@@ -46,6 +54,9 @@ impl SearxngEngine {
                         SearchTopic::General | SearchTopic::Finance => "general",
                     },
                 );
+            if page > 1 {
+                q.append_pair("pageno", &page.to_string());
+            }
             if let Some(range) = req.time_range {
                 q.append_pair(
                     "time_range",
@@ -58,13 +69,18 @@ impl SearxngEngine {
                 );
             }
         }
-        Ok(url)
+        let mut request = api_request(url, "application/json");
+        request.trust = EgressTrust::Operator;
+        Ok(request)
     }
 }
 
 #[derive(Deserialize)]
 struct Answer {
     results: Vec<Item>,
+    /// Pairs of name and reason.
+    #[serde(default)]
+    unresponsive_engines: Vec<Vec<serde_json::Value>>,
 }
 #[derive(Deserialize)]
 struct Item {
@@ -73,22 +89,73 @@ struct Item {
     content: Option<String>,
     #[serde(rename = "publishedDate")]
     published: Option<String>,
+    /// Who found it, and at which rank each.
+    #[serde(default)]
+    engines: Vec<String>,
+    #[serde(default)]
+    positions: Vec<u32>,
+}
+
+impl Item {
+    fn sources(&self) -> Vec<Citation> {
+        let found = self.engines.iter().zip(&self.positions);
+        found
+            .map(|(name, rank)| Citation {
+                engine: format!("{NAME}/{name}"),
+                rank: *rank,
+            })
+            .collect()
+    }
+}
+
+/// SearXNG answers normally when its own engines are blocked, just without results.
+fn nobody_answered(unresponsive: &[Vec<serde_json::Value>]) -> SondeError {
+    let engines: Vec<_> = unresponsive
+        .iter()
+        .map(|e| {
+            let part = |i: usize| e.get(i).and_then(|v| v.as_str()).unwrap_or("?");
+            format!("{} ({})", part(0), part(1))
+        })
+        .collect();
+    SondeError::new(
+        ErrorCode::UpstreamFailed,
+        format!(
+            "SearXNG found nothing, and these of its engines did not answer: {}",
+            engines.join(", ")
+        ),
+    )
+    .with_fix("Enable other engines in the SearXNG settings.yml, or give it a proxy.")
 }
 
 fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
     let answer: Answer = json(NAME, body)?;
-    Ok(answer
+    if answer.results.is_empty() && !answer.unresponsive_engines.is_empty() {
+        return Err(nobody_answered(&answer.unresponsive_engines));
+    }
+    let mut hits: Vec<_> = answer
         .results
         .into_iter()
-        .filter_map(|i| {
-            Some(RawHit {
+        .zip(1..)
+        .filter_map(|(i, listed_at)| {
+            let sources = i.sources();
+            // The list is grouped for display: rank 2 can come tenth.
+            let votes: f64 = if sources.is_empty() {
+                rrf_score(1.0, listed_at)
+            } else {
+                sources.iter().map(|s| rrf_score(1.0, s.rank)).sum()
+            };
+            let hit = RawHit {
                 url: i.url?,
                 title: i.title.unwrap_or_default(),
                 snippet: i.content.unwrap_or_default(),
                 published: i.published,
-            })
+                sources,
+            };
+            Some((votes, hit))
         })
-        .collect())
+        .collect();
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
 }
 
 #[async_trait]
@@ -97,9 +164,8 @@ impl SearchEngine for SearxngEngine {
         NAME
     }
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
-        let mut request = api_request(self.request_url(req)?, "application/json");
-        request.trust = EgressTrust::Operator;
-        self.client.run(req, request, parse).await.map_err(|e| {
+        let page = |number| self.request(req, number);
+        self.client.run_pages(req, page, parse).await.map_err(|e| {
             if e.code == ErrorCode::Forbidden {
                 e.with_fix("Add `json` to `search.formats` in the SearXNG settings.yml.")
             } else {
@@ -137,6 +203,85 @@ mod tests {
         assert_eq!(sent.url.port(), Some(8888));
         assert!(sent.url.as_str().contains("format=json"));
         assert!(sent.url.as_str().contains("time_range=week"));
+        assert!(sent.url.as_str().contains("language=auto"));
+        let cited: Vec<_> = r.results[0].citations.iter().map(|c| &*c.engine).collect();
+        assert_eq!(cited, ["searxng", "searxng/startpage", "searxng/mojeek"]);
+    }
+
+    fn page(found: &[(&str, &[&str], &[u32])]) -> String {
+        let results: Vec<_> = found
+            .iter()
+            .map(|(url, engines, positions)| {
+                serde_json::json!({
+                    "url": url, "title": "t", "content": "c",
+                    "engines": engines, "positions": positions,
+                })
+            })
+            .collect();
+        serde_json::json!({ "results": results, "unresponsive_engines": [["x", "CAPTCHA"]] })
+            .to_string()
+    }
+    async fn ask(mock: &MockFetcher, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        let base = Url::parse("http://localhost:8888").unwrap();
+        SearxngEngine::new(mock.shared(), &base).search(req).await
+    }
+
+    #[tokio::test]
+    async fn results_are_ordered_by_rank_and_agreement() {
+        let body = page(&[
+            ("https://first.com/", &["a"], &[1]),
+            ("https://fourth.com/", &["a"], &[4]),
+            ("https://second.com/", &["a"], &[2]),
+            ("https://both.com/", &["a", "b"], &[3, 5]),
+        ]);
+        let mock = MockFetcher::new().on("localhost", reply(200, &body));
+        let mut req = SearchRequest::new("öffnungszeiten");
+        req.max_results = 3;
+        let r = ask(&mock, &req).await.unwrap();
+        let urls: Vec<_> = r.results.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://both.com/",
+                "https://first.com/",
+                "https://second.com/"
+            ]
+        );
+        assert!(mock.requests()[0].url.as_str().contains("language=de"));
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_a_working_engine_says_so() {
+        let mock = MockFetcher::new().on("localhost", reply(200, &page(&[])));
+        let e = ask(&mock, &SearchRequest::new("x")).await.unwrap_err();
+        assert!(e.message.contains("x (CAPTCHA)"), "{}", e.message);
+        assert!(e.fix.is_some());
+        let mock = MockFetcher::new().on("localhost", reply(200, r#"{"results":[]}"#));
+        let r = ask(&mock, &SearchRequest::new("x")).await.unwrap();
+        assert!(r.results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn further_pages_only_when_the_first_is_too_short() {
+        let urls: Vec<_> = (0..20).map(|i| format!("https://site{i}.com/")).collect();
+        let found: Vec<_> = urls
+            .iter()
+            .zip(1..)
+            .map(|(u, rank)| (u.as_str(), &["a"][..], [rank]))
+            .collect();
+        let found: Vec<_> = found.iter().map(|(u, e, r)| (*u, *e, &r[..])).collect();
+        let mock = MockFetcher::new().on("localhost", reply(200, &page(&found)));
+        let mut req = SearchRequest::new("x");
+        req.max_results = 20;
+        assert_eq!(ask(&mock, &req).await.unwrap().results.len(), 20);
+        assert_eq!(mock.requests().len(), 1);
+
+        // The same page again brings nothing new and ends it.
+        req.max_results = 50;
+        assert_eq!(ask(&mock, &req).await.unwrap().results.len(), 20);
+        let sent = mock.requests();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[2].url.as_str().contains("pageno=2"));
     }
 
     #[tokio::test]

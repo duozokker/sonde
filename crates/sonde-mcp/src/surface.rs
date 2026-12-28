@@ -63,7 +63,7 @@ sonde.search(query, {max_results, search_depth, topic, time_range, include_domai
 sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms}) -> {url,title,status,markdown}
 sonde.map(url, {search, limit, include_subdomains}) -> {links:[{url,title}]}
 sonde.crawl(url, {limit, max_depth, include_paths, exclude_paths, wait_ms}) -> {job_id,state,pages,next_cursor}; while there is a next_cursor, get more pages with sonde.crawl({job_id, cursor: next_cursor})
-sonde.session.create({profile_id, timeout_secs, keep_alive}) -> {session_id}; .list() -> {sessions}; .act(session_id, {action, ref, text, url, ...}) -> {url,title,text,elements:[{ref,role,name}]}; .close(session_id)
+sonde.session.create({profile_id, timeout_secs, keep_alive}) -> {session_id}; .list() -> {sessions}; .act(session_id, {action, ref, text, url, ...}) -> {url,title,text,changes,elements:[{ref,role,name,value}]}; .close(session_id)
 sonde.handoff(session_id, {reason}) -> {takeover_id,url}; show the url to the user, then sonde.handoff({takeover_id, wait_ms})
 sonde.read({file, offset, limit}) -> {text,next_offset} reads an offloaded result
 sonde.status()
@@ -76,21 +76,39 @@ const CRAWL: &str = "Crawl a site and return its pages as Markdown. A crawl that
 the result has state \"running\" and a job_id; call again with job_id to wait, page through results with cursor, or cancel.";
 const MAP: &str = "List the URLs of a site without fetching every page.";
 const CREATE: &str = "Start a browser session. Returns its id. Close it when done.";
-const ACT: &str = "Act on the page in a browser session and get the new page state. Elements are addressed by the \
-ref from the latest snapshot. If a human has control the call is refused until they finish.";
+const ACT: &str = "Act on the page in a browser session and get what changed, or the page if it is new. Elements are \
+addressed by the ref shown in the page text; a ref stays valid while its element exists. On long pages use find. If a human has control the call is refused until they finish.";
 const HANDOFF: &str = "Hand a browser session to a human for logins, 2FA or captchas. With session_id and reason: \
 returns a single-use url to show to the user. With takeover_id: waits for the human to finish.";
 const CLOSE: &str = "Close a browser session.";
 const SESSION: &str = "Control a real browser. op=create starts a session (profile_id, timeout_secs, keep_alive); \
-list shows sessions; act performs `action` in session_id and returns the page state, with elements addressed by the ref \
-from the latest snapshot; handoff gives the session to a human for logins, 2FA or captchas: pass session_id and reason, \
+list shows sessions; act performs `action` in session_id and returns what changed, or the page if it is new. Elements are \
+addressed by the ref shown in the page text, which stays valid while the element exists; on long pages use find; handoff gives the session to a human for logins, 2FA or captchas: pass session_id and reason, \
 show the returned url to the user, then pass takeover_id to wait; close ends it.";
 const STATUS: &str = "Engine health, active browser sessions, recent crawl jobs. With job_id or takeover_id: \
 the state of that job or handoff.";
 
-const ACTIONS: [&str; 12] = [
-    "navigate", "click", "fill", "select", "press", "scroll", "wait_for", "evaluate", "back",
-    "forward", "reload", "snapshot",
+const ACTIONS: [&str; 20] = [
+    "navigate",
+    "click",
+    "fill",
+    "select",
+    "hover",
+    "drag",
+    "upload",
+    "answer_dialog",
+    "press",
+    "scroll",
+    "wait_for",
+    "evaluate",
+    "back",
+    "forward",
+    "reload",
+    "snapshot",
+    "find",
+    "list_tabs",
+    "switch_tab",
+    "close_tab",
 ];
 
 fn string(description: &str) -> Value {
@@ -202,9 +220,13 @@ fn create_properties() -> Value {
 }
 fn act_properties() -> Value {
     json!({
-        "action": one_of(&ACTIONS, "What to do. snapshot only reads the page."),
-        "ref": string("Element from the latest snapshot, e.g. e12 (click, fill, select)."),
-        "text": string("Text to enter (fill) or to wait for (wait_for)."),
+        "action": one_of(&ACTIONS, "What to do. snapshot shows the whole page, find only matching lines."),
+        "ref": string("Element, e.g. e12 (click, fill, select, hover, drag, upload)."),
+        "to": string("Ref to drop on (drag)."),
+        "text": string("Text to enter (fill), wait for (wait_for), look for (find) or answer a prompt with (answer_dialog)."),
+        "files": strings("Files in the session's upload folder (upload)."),
+        "accept": boolean("Accept or dismiss the next dialog (answer_dialog). Unanswered ones are dismissed."),
+        "tab": string("Tab id, e.g. t2 (switch_tab, close_tab)."),
         "value": string("Option to choose (select)."),
         "url": string("Where to go (navigate)."),
         "key": string("Key or chord such as Enter or Control+A (press)."),

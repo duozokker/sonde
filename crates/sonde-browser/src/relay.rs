@@ -4,7 +4,7 @@
 //! revocation itself and screens every command (see `filter`).
 
 use crate::{
-    cdp::ws_config,
+    cdp::{CdpClient, ClientSink, ws_config},
     filter::{Verdict, screen},
     lifecycle::Lease,
     lock,
@@ -25,7 +25,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, accept_hdr_async_with_config, connect_async_with_config,
+    WebSocketStream, accept_hdr_async_with_config,
     tungstenite::{
         Message,
         handshake::server::{ErrorResponse, Request, Response},
@@ -135,6 +135,7 @@ async fn connection(pool: Arc<Inner>, tcp: TcpStream) {
         End::Revoked => (CloseCode::Library(4001), "agent access was revoked"),
         End::AgentLeft | End::CloseRequested => (CloseCode::Normal, ""),
         End::BrowserLeft => (CloseCode::Error, "the browser went away"),
+        End::TooSlow => (CloseCode::Policy, "the client does not keep up"),
     };
     let frame = CloseFrame {
         code,
@@ -168,49 +169,49 @@ enum End {
     /// The agent sent `Browser.close`.
     CloseRequested,
     BrowserLeft,
+    TooSlow,
 }
 
 async fn relay(session: &Session, agent: &mut WebSocketStream<TcpStream>) -> End {
     let Ok(live) = session.live() else {
         return End::BrowserLeft;
     };
-    let url = live.transport.ws_url();
-    let connect = connect_async_with_config(url.expose(), Some(ws_config()), true);
-    let Ok(Ok((browser, _))) = timeout(HANDSHAKE, connect).await else {
+    let Ok(Ok(client)) = timeout(HANDSHAKE, live.transport.client()).await else {
         return End::BrowserLeft;
     };
+    let CdpClient {
+        to_browser,
+        mut from_browser,
+    } = client;
     let (mut to_agent, from_agent) = agent.split();
-    let (to_browser, mut from_browser) = browser.split();
-    let (reply, mut replies) = mpsc::channel::<Message>(16);
+    let (reply, mut replies) = mpsc::channel::<String>(16);
 
     let outbound = async {
         loop {
             let message = tokio::select! {
                 Some(m) = replies.recv() => m,
                 m = from_browser.next() => match m {
-                    Some(Ok(m @ Message::Text(_))) => m,
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return End::BrowserLeft,
-                    Some(Ok(_)) => continue,
+                    Some(m) => m,
+                    None if *live.transport.closed().borrow() => return End::BrowserLeft,
+                    None => return End::TooSlow,
                 },
             };
-            if to_agent.send(message).await.is_err() {
+            if to_agent.send(Message::text(message)).await.is_err() {
                 return End::AgentLeft;
             }
         }
     };
     tokio::select! {
         end = outbound => end,
-        end = inbound(from_agent, to_browser, reply, &live.downloads) => end,
+        end = inbound(from_agent, &*to_browser, reply, &live.downloads) => end,
     }
 }
-
-type Browser = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn inbound(
     mut agent: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
     + Unpin,
-    mut browser: futures_util::stream::SplitSink<Browser, Message>,
-    reply: mpsc::Sender<Message>,
+    browser: &dyn ClientSink,
+    reply: mpsc::Sender<String>,
     downloads: &Path,
 ) -> End {
     loop {
@@ -222,15 +223,15 @@ async fn inbound(
         };
         match screen(&text, downloads) {
             Verdict::Forward(m) => {
-                if browser.send(Message::text(m)).await.is_err() {
+                if !browser.send(m).await {
                     return End::BrowserLeft;
                 }
             }
             Verdict::Refuse(m) => {
-                let _ = reply.send(Message::text(m)).await;
+                let _ = reply.send(m).await;
             }
             Verdict::Close(m) => {
-                let _ = reply.send(Message::text(m)).await;
+                let _ = reply.send(m).await;
                 // Let the answer out first.
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 return End::CloseRequested;

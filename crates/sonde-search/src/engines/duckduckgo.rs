@@ -76,6 +76,7 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                     .select(&DATE)
                     .map(|d| d.text().collect::<String>())
                     .find(|d| d.contains(|c: char| c.is_ascii_digit())),
+                ..RawHit::default()
             })
         })
         .collect())

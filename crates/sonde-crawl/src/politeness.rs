@@ -66,3 +66,65 @@ impl HostLimiter {
         *slot = (*slot).max(until);
     }
 }
+
+/// Break a host gets after its first refusal, and the longest one.
+const FIRST_GAP: Duration = Duration::from_millis(500);
+const MAX_GAP: Duration = Duration::from_secs(30);
+const GAP_GONE: Duration = Duration::from_millis(100);
+/// Good answers in a row before a host is asked a little faster again.
+const FIRST_CALM: u32 = 8;
+const MAX_CALM: u32 = 128;
+
+/// How fast one job asks one host. A refusal (429) slows it down to one request at a time
+/// with a gap in between; every run of good answers then takes back a part of that. Each
+/// further refusal doubles the gap and the run, so the pace settles near what the host
+/// allows. The idea is Scrapy's AutoThrottle.
+#[derive(Debug, Default)]
+pub(crate) struct Pace {
+    /// Parallel requests taken away.
+    held: usize,
+    gap: Duration,
+    calm: u32,
+    needed: u32,
+    /// No good answer since the last refusal.
+    refused: bool,
+}
+
+impl Pace {
+    /// Requests that may run at the same time out of `full`.
+    pub fn slots(&self, full: usize) -> usize {
+        full.saturating_sub(self.held).max(1)
+    }
+
+    pub fn gap(&self) -> Duration {
+        self.gap
+    }
+
+    pub fn refused(&mut self) {
+        // Requests that were under way together report the same refusal.
+        if self.refused {
+            return;
+        }
+        self.refused = true;
+        self.held = usize::MAX;
+        self.gap = (self.gap * 2).clamp(FIRST_GAP, MAX_GAP);
+        self.needed = (self.needed * 2).clamp(FIRST_CALM, MAX_CALM);
+        self.calm = 0;
+    }
+
+    pub fn answered(&mut self, full: usize) {
+        self.refused = false;
+        if self.held == 0 && self.gap.is_zero() {
+            return;
+        }
+        self.calm += 1;
+        if self.calm >= self.needed {
+            self.calm = 0;
+            self.held = self.held.min(full.saturating_sub(1)).saturating_sub(1);
+            self.gap /= 2;
+            if self.gap < GAP_GONE {
+                self.gap = Duration::ZERO;
+            }
+        }
+    }
+}

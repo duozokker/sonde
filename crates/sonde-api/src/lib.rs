@@ -5,8 +5,8 @@
 //! | Health | `GET /health`, `/healthz` (open), `GET /metrics` |
 //! | Native | `/api/*`: `sonde-proto` types as they are |
 //! | Tavily | `POST /search`, `/tavily/search` |
-//! | Firecrawl v2 | `POST /v2/scrape`, `/v2/crawl`, `/v2/map`; `GET`, `DELETE /v2/crawl/{id}`; `GET …/errors` |
-//! | Browserbase v1 | `GET`, `POST /v1/sessions`; `GET`, `POST`, `DELETE /v1/sessions/{id}`; `GET …/debug`; `POST …/act` |
+//! | Firecrawl v2 | `POST /v2/scrape`, `/v2/search`, `/v2/map`, `/v2/crawl`, `/v2/batch/scrape`; `GET`, `DELETE /v2/{crawl,batch/scrape}/{id}`; `GET …/errors`, `/v2/crawl/active` |
+//! | Browserbase v1 | `GET`, `POST /v1/sessions`; `GET`, `POST`, `DELETE /v1/sessions/{id}`; `GET …/debug`; `POST …/act`; `POST /v1/contexts` |
 //! | CDP | `GET /v1/sessions/{id}/cdp`, `/cdp/{id}` (WebSocket; API token or the session's `signingKey`) |
 //! | Takeover | `POST /v1/sessions/{id}/takeover`, `GET /v1/takeover/{id}` |
 //! | Takeover (ticket) | `GET /takeover/{id}`; `POST /v1/takeover/{id}/{redeem,finish,cancel}`; `GET …/ws` |
@@ -29,9 +29,11 @@ mod metrics;
 mod native;
 pub mod takeover;
 pub mod tavily;
+mod unknown;
 
 pub use error::{ApiError, ApiResult};
 pub use mcp::{McpHttpHandler, McpHttpRequest};
+pub use unknown::Unknown;
 
 use axum::{
     Router,
@@ -40,14 +42,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sonde_proto::{
-    ErrorCode, ExtractFormat, Sensitive, SondeConfig, SondeError, SondeResult, SondeRuntime,
-};
+use sonde_proto::{ErrorCode, Sensitive, SondeConfig, SondeError, SondeResult, SondeRuntime};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
@@ -76,8 +77,17 @@ pub(crate) struct SessionMeta {
     pub signing_key: Option<Sensitive>,
 }
 
+/// When a session last changed, seen from here.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SessionTimes {
+    pub updated: Option<DateTime<Utc>>,
+    pub ended: Option<DateTime<Utc>>,
+    /// Ended through this API rather than by itself.
+    pub released: bool,
+}
+
 /// Requested formats per crawl job, oldest first.
-type CrawlFormats = VecDeque<(String, Vec<ExtractFormat>)>;
+type CrawlFormats = VecDeque<(String, firecrawl::Wanted)>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -93,6 +103,9 @@ pub struct ApiState {
     max_body_bytes: usize,
     metrics: Arc<metrics::Metrics>,
     sessions: Arc<Mutex<HashMap<String, SessionMeta>>>,
+    times: Arc<Mutex<HashMap<String, SessionTimes>>>,
+    /// Whether something fills `times` yet.
+    watching: Arc<AtomicBool>,
     crawls: Arc<Mutex<CrawlFormats>>,
 }
 
@@ -106,6 +119,8 @@ impl ApiState {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             metrics: Arc::default(),
             sessions: Arc::default(),
+            times: Arc::default(),
+            watching: Arc::default(),
             crawls: Arc::default(),
         }
     }
@@ -163,7 +178,7 @@ impl ApiState {
         lock(&self.sessions)
     }
 
-    pub(crate) fn remember_crawl(&self, id: &str, formats: Vec<ExtractFormat>) {
+    pub(crate) fn remember_crawl(&self, id: &str, formats: firecrawl::Wanted) {
         let mut crawls = lock(&self.crawls);
         if crawls.len() >= REMEMBERED_CRAWLS {
             crawls.pop_front();
@@ -171,7 +186,7 @@ impl ApiState {
         crawls.push_back((id.to_owned(), formats));
     }
 
-    pub(crate) fn crawl_formats(&self, id: &str) -> Option<Vec<ExtractFormat>> {
+    pub(crate) fn crawl_formats(&self, id: &str) -> Option<firecrawl::Wanted> {
         lock(&self.crawls)
             .iter()
             .find(|(job, _)| job == id)
@@ -196,7 +211,15 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/search", post(tavily::search))
         .route("/tavily/search", post(tavily::search))
         .route("/v2/scrape", post(firecrawl::scrape))
+        .route("/v2/search", post(firecrawl::search))
+        .route("/v2/batch/scrape", post(firecrawl::start_batch))
+        .route(
+            "/v2/batch/scrape/{id}",
+            get(firecrawl::batch_status).delete(firecrawl::cancel_crawl),
+        )
+        .route("/v2/batch/scrape/{id}/errors", get(firecrawl::crawl_errors))
         .route("/v2/crawl", post(firecrawl::start_crawl))
+        .route("/v2/crawl/active", get(firecrawl::active_crawls))
         .route(
             "/v2/crawl/{id}",
             get(firecrawl::crawl_status).delete(firecrawl::cancel_crawl),
@@ -213,6 +236,7 @@ pub fn build_router(state: ApiState) -> Router {
                 .post(browserbase::update)
                 .delete(browserbase::release),
         )
+        .route("/v1/contexts", post(browserbase::create_context))
         .route("/v1/sessions/{id}/debug", get(browserbase::debug))
         .route("/v1/sessions/{id}/act", post(browserbase::act))
         .route("/v1/sessions/{id}/takeover", post(takeover::request))

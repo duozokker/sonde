@@ -16,7 +16,6 @@ const OFFICIAL_DOMAINS: &[&str] = &[
     "docs.rs",
     "europa.eu",
     "gesetze-im-internet.de",
-    "github.com",
     "go.dev",
     "gv.at",
     "ietf.org",
@@ -71,7 +70,7 @@ const SPAM_DOMAINS: &[&str] = &[
 ];
 
 /// Ranking factor: above 1 for official sources and documentation hosts, below 1
-/// for known scraper mirrors, 1 otherwise. A boost is worth about nine ranks.
+/// for known scraper mirrors, 1 otherwise. A boost is worth two or three ranks near the top.
 pub fn domain_quality(host: &str) -> f64 {
     let any = |list: &[&str]| list.iter().any(|d| host_matches(host, d));
     if any(SPAM_DOMAINS) {
@@ -95,7 +94,6 @@ mod tests {
     #[test]
     fn tiers() {
         for official in [
-            "github.com",
             "de.wikipedia.org",
             "www.gesetze-im-internet.de",
             "doc.rust-lang.org",
@@ -111,6 +109,8 @@ mod tests {
         for plain in [
             "example.com",
             "docs.com",
+            // Anyone can publish there, and most queries are not about code.
+            "github.com",
             "notgithub.com",
             "gov.example.com",
         ] {

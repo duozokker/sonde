@@ -129,6 +129,7 @@ fn parse_web(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                     .trim_start_matches(|c: char| c.is_whitespace() || c == '·')
                     .to_owned(),
                 published: result.select(&DATE).next().map(|d| d.text().collect()),
+                ..RawHit::default()
             })
         })
         .collect())
@@ -161,6 +162,7 @@ fn parse_news(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                     .next()
                     .and_then(|d| d.attr("aria-label"))
                     .map(str::to_owned),
+                ..RawHit::default()
             })
         })
         .collect();

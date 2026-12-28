@@ -19,8 +19,8 @@ pub mod serve;
 mod status;
 
 pub use args::{
-    Action, AgentChoice, Cli, Command, CrawlArgs, DEFAULT_PORT, Depth, EnvLookup, Format,
-    InstallArgs, MapArgs, McpMode, ScrapeArgs, SearchArgs, ServeArgs, SessionCommand,
+    Action, AgentChoice, Cli, Command, CrawlArgs, DEFAULT_PORT, Depth, DialogAnswer, EnvLookup,
+    Format, InstallArgs, MapArgs, McpMode, ScrapeArgs, SearchArgs, ServeArgs, SessionCommand,
 };
 pub use bench::{BenchReport, Measurement};
 pub use install::{AgentKind, InstallAction, InstallReport};
@@ -31,7 +31,7 @@ use base64::Engine as _;
 use clap::Parser as _;
 use serde_json::json;
 use sonde_proto::{
-    CrawlJobStatus, CrawlRequest, CreateSessionRequest, ErrorCode, ExtractFormat, MapRequest,
+    Bytes, CrawlJobStatus, CrawlRequest, CreateSessionRequest, ErrorCode, MapRequest,
     McpClientMode, PageAction, PageActionRequest, ProxyConfig, RenderMode, ScrapeRequest,
     SearchRequest, Secret, SondeConfig, SondeError, SondeResult, SondeRuntime, TakeoverRequest,
     async_trait,
@@ -40,7 +40,7 @@ use std::{
     ffi::OsString,
     future::Future,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, Mutex},
 };
@@ -261,7 +261,7 @@ async fn dispatch(
     let proxy = |p: Option<Secret>| -> SondeResult<Option<ProxyConfig>> {
         p.map(|p| ProxyConfig::parse(p.expose())).transpose()
     };
-    let mut format = ExtractFormat::Markdown;
+    let mut format = Format::Markdown;
     let mut screenshot: Option<PathBuf> = None;
     let mut session_scoped = false;
 
@@ -311,9 +311,10 @@ async fn dispatch(
             Operation::Search(req)
         }
         Command::Scrape(a) => {
-            format = a.format.into();
+            format = a.format;
             let mut req = ScrapeRequest::new(args::web_url(&a.url)?);
-            req.options.extract.formats = vec![format, ExtractFormat::Metadata];
+            format.request(&mut req.options);
+            req.options.max_age_ms = a.max_age.map(|s| s.saturating_mul(1000));
             req.options.proxy = proxy(a.proxy)?;
             if a.js {
                 req.options.render = RenderMode::Always;
@@ -328,6 +329,7 @@ async fn dispatch(
             let mut request = CrawlRequest::new(args::web_url(&a.url)?);
             request.limit = a.max_pages;
             request.max_depth = a.max_depth;
+            request.incremental = a.incremental;
             // Without a daemon the job dies with this process, so always wait.
             let local = remote.as_ref().is_ok_and(Option::is_none);
             if local && !a.wait {
@@ -371,12 +373,16 @@ async fn dispatch(
                     action,
                     screenshot: file,
                 } => {
+                    let files = match &action {
+                        Action::Upload { files, .. } => read_files(files)?,
+                        _ => Vec::new(),
+                    };
                     let request = PageActionRequest {
                         action: page_action(action)?,
                         screenshot: file.is_some(),
                     };
                     screenshot = file;
-                    Operation::SessionAct { id, request }
+                    Operation::SessionAct { id, request, files }
                 }
                 SessionCommand::Handoff {
                     id,
@@ -460,6 +466,24 @@ async fn dispatch(
     })
 }
 
+/// Name and content of each file.
+fn read_files(paths: &[PathBuf]) -> SondeResult<Vec<(String, Bytes)>> {
+    let read = |path: &PathBuf| {
+        let content = std::fs::read(path).map_err(|e| {
+            SondeError::invalid(format!("cannot read {}: {e}", path.display()))
+                .with_fix("Check the path.")
+        })?;
+        Ok((file_name(path)?, Bytes::from(content)))
+    };
+    paths.iter().map(read).collect()
+}
+
+fn file_name(path: &Path) -> SondeResult<String> {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let name = name.ok_or_else(|| SondeError::invalid("this path has no usable file name"))?;
+    Ok(name.to_owned())
+}
+
 fn page_action(action: Action) -> SondeResult<PageAction> {
     Ok(match action {
         Action::Navigate { url } => PageAction::Navigate {
@@ -471,6 +495,19 @@ fn page_action(action: Action) -> SondeResult<PageAction> {
             text: text.expose().into(),
         },
         Action::Select { r#ref, value } => PageAction::Select { r#ref, value },
+        Action::Hover { r#ref } => PageAction::Hover { r#ref },
+        Action::Drag { r#ref, to } => PageAction::Drag { r#ref, to },
+        Action::Upload { r#ref, files } => PageAction::Upload {
+            r#ref,
+            files: files
+                .iter()
+                .map(|f| file_name(f))
+                .collect::<Result<_, _>>()?,
+        },
+        Action::Dialog { answer, text } => PageAction::AnswerDialog {
+            accept: answer == DialogAnswer::Accept,
+            text: text.map(|t| t.expose().into()),
+        },
         Action::Press { key } => PageAction::Press { key },
         Action::Scroll { delta_x, delta_y } => PageAction::Scroll { delta_x, delta_y },
         Action::Wait { text, timeout_ms } => PageAction::WaitFor { text, timeout_ms },
@@ -479,6 +516,10 @@ fn page_action(action: Action) -> SondeResult<PageAction> {
         Action::Forward => PageAction::Forward,
         Action::Reload => PageAction::Reload,
         Action::Snapshot => PageAction::Snapshot,
+        Action::Find { text } => PageAction::Find { text },
+        Action::Tabs => PageAction::ListTabs,
+        Action::SwitchTab { tab } => PageAction::SwitchTab { tab },
+        Action::CloseTab { tab } => PageAction::CloseTab { tab },
     })
 }
 

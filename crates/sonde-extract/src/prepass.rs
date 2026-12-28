@@ -396,8 +396,67 @@ fn is_ld_json(tag: &Tag<'_>) -> bool {
         .is_some_and(|t| t.to_ascii_lowercase().contains("ld+json"))
 }
 
+/// A page showing at least this much text does not need its `<noscript>` copy.
+const ENOUGH_TEXT: usize = 1500;
+/// Shorter `<noscript>` text is a notice or a link. `sonde-fetch` (`challenge.rs`)
+/// uses the same rules to decide whether a page needs a browser.
+const MIN_NOSCRIPT_TEXT: usize = 500;
+/// "Please enable JavaScript" stands at the start of a notice; forum threads
+/// mention JavaScript later on.
+const NOTICE_START: usize = 300;
+
+/// Non-whitespace characters outside tags, for HTML that went through [`run`].
+fn visible_text(html: &str) -> impl Iterator<Item = char> {
+    let mut in_tag = false;
+    html.chars().filter(move |c| {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c => return !in_tag && !c.is_whitespace(),
+        }
+        false
+    })
+}
+
+/// The text length of a `<noscript>` body that stands in for the page.
+fn fallback_text(noscript: &str) -> Option<usize> {
+    let html = run(noscript, false).cleaned.html;
+    let len = visible_text(&html).count();
+    let start: String = visible_text(&html).take(NOTICE_START).collect();
+    let notice = len < ENOUGH_TEXT && start.to_ascii_lowercase().contains("javascript");
+    (len >= MIN_NOSCRIPT_TEXT && !notice).then_some(len)
+}
+
+/// Forums such as Discourse send the readable page only inside `<noscript>`:
+/// it is kept when it says much more than the rest of the page.
 pub(crate) fn prepass(s: &str) -> Cleaned {
+    let Pass { cleaned, noscript } = run(s, false);
+    if noscript.is_empty() {
+        return cleaned;
+    }
+    let shown = visible_text(&cleaned.html).take(ENOUGH_TEXT).count();
+    if shown == ENOUGH_TEXT {
+        return cleaned;
+    }
+    let hidden: usize = noscript.iter().filter_map(|n| fallback_text(n)).sum();
+    if hidden > shown * 2 {
+        run(s, true).cleaned
+    } else {
+        cleaned
+    }
+}
+
+struct Pass<'a> {
+    cleaned: Cleaned,
+    /// Bodies of the dropped `<noscript>` elements.
+    noscript: Vec<&'a str>,
+}
+
+fn run(s: &str, unwrap_noscript: bool) -> Pass<'_> {
     let b = s.as_bytes();
+    let mut noscript = Vec::new();
+    // Start tags up to here belong to an unwrapped `<noscript>`.
+    let mut unwrapped = 0;
     let mut out = String::with_capacity(s.len() / 2);
     let mut json_ld = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
@@ -441,6 +500,9 @@ pub(crate) fn prepass(s: &str) -> Cleaned {
             };
             i = tag.end;
             let name = tag.name;
+            if name.eq_ignore_ascii_case("noscript") {
+                continue;
+            }
             if let Some(j) = overflow
                 .iter()
                 .rev()
@@ -469,7 +531,19 @@ pub(crate) fn prepass(s: &str) -> Cleaned {
         let name = tag.name;
 
         if is_one_of(name, DROP_RAW) {
+            let is_noscript = name.eq_ignore_ascii_case("noscript");
+            if is_noscript && lt < unwrapped {
+                continue;
+            }
             let (content_end, after) = raw_text_end(s, tag.end, name);
+            if is_noscript && content_end < s.len() {
+                let body = &s[tag.end..content_end];
+                if unwrap_noscript && fallback_text(body).is_some() {
+                    unwrapped = after;
+                    continue;
+                }
+                noscript.push(body);
+            }
             if name.eq_ignore_ascii_case("script") && is_ld_json(&tag) && json_ld.len() < 32 {
                 json_ld.push(s[tag.end..content_end].to_string());
             }
@@ -557,7 +631,10 @@ pub(crate) fn prepass(s: &str) -> Cleaned {
             break;
         }
     }
-    Cleaned { html: out, json_ld }
+    Pass {
+        cleaned: Cleaned { html: out, json_ld },
+        noscript,
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +649,31 @@ mod tests {
         );
         assert_eq!(c.html, "<p>ab</p>");
         assert_eq!(c.json_ld, ["{\"a\":1}"]);
+    }
+
+    #[test]
+    fn noscript_counts_only_when_it_is_the_page() {
+        let post = "Ein Beitrag im Forum, den nur dieser Block enthält. ".repeat(20);
+        let page = |shown: &str, noscript: &str| {
+            prepass(&format!(
+                "<body><p>{shown}</p><noscript><div>{noscript}</div></noscript><i>end</i></body>"
+            ))
+            .html
+        };
+        assert!(page("Lädt", &post).contains("Ein Beitrag"));
+        // Discourse closes with this line; it does not make the page a notice.
+        let footer = format!("{post} Best viewed with JavaScript enabled");
+        assert!(page("", &footer).contains("Ein Beitrag"));
+        assert!(!page(&post.repeat(3), &post).contains("<div>"));
+        for notice in [
+            "Please enable JavaScript.".to_string(),
+            format!(
+                "Please enable JavaScript. {}",
+                "Follow the steps. ".repeat(40)
+            ),
+        ] {
+            assert_eq!(page("x", &notice), "<body><p>x</p><i>end</i></body>");
+        }
     }
 
     #[test]

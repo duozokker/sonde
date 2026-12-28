@@ -61,6 +61,15 @@ struct State {
     last_error: Option<SondeError>,
 }
 
+/// What another process needs to know about an engine in trouble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Trouble {
+    pub failures: u32,
+    pub pauses: u32,
+    pub pause_left: Duration,
+    pub code: ErrorCode,
+}
+
 #[derive(Debug)]
 pub(crate) struct Breaker {
     config: BreakerConfig,
@@ -102,6 +111,31 @@ impl Breaker {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Continue where an earlier process stopped.
+    pub fn restore(&self, trouble: &Trouble, now: Instant) {
+        let code = trouble.code;
+        let mut s = self.state();
+        s.failures = trouble.failures;
+        s.pauses = trouble.pauses;
+        s.last_error = Some(SondeError::new(code, format!("failed earlier with {code}")));
+        // A pause that is over leaves the probe to the next caller.
+        s.open_until =
+            (trouble.pauses > 0).then(|| now + trouble.pause_left.min(self.config.max_backoff));
+    }
+
+    /// `None` when the engine is fine.
+    pub fn trouble(&self, now: Instant) -> Option<Trouble> {
+        let s = self.state();
+        Some(Trouble {
+            failures: s.failures,
+            pauses: s.pauses,
+            pause_left: s
+                .open_until
+                .map_or(Duration::ZERO, |t| t.duration_since(now)),
+            code: s.last_error.as_ref()?.code,
+        })
     }
 
     pub fn is_open(&self, now: Instant) -> bool {
@@ -252,6 +286,53 @@ mod tests {
         let second = b.acquire(t + LEASE, LEASE).expect("lost probe expires");
         b.success(second);
         assert!(!b.is_open(t));
+    }
+
+    #[test]
+    fn a_permanently_blocked_engine_is_asked_about_once_an_hour() {
+        let b = Breaker::new(BreakerConfig::default());
+        let start = Instant::now();
+        let mut asked = 0;
+        for minute in 0..24 * 60 {
+            let t = start + secs(60 * minute);
+            if let Ok(p) = b.acquire(t, LEASE) {
+                asked += 1;
+                b.failure(p, t, &err(ErrorCode::ChallengeBlocked));
+            }
+        }
+        assert!((20..=30).contains(&asked), "{asked}");
+    }
+
+    #[test]
+    fn a_new_process_continues_the_pause() {
+        let t = Instant::now();
+        let old = Breaker::new(BreakerConfig::default());
+        assert_eq!(old.trouble(t), None);
+        let p = old.acquire(t, LEASE).unwrap();
+        old.failure(p, t, &err(ErrorCode::ChallengeBlocked));
+        let trouble = old.trouble(t).unwrap();
+
+        let new = Breaker::new(BreakerConfig::default());
+        new.restore(&trouble, t);
+        let refused = new.acquire(t, LEASE).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ChallengeBlocked);
+        assert_eq!(refused.retry_after_ms, Some(60_000));
+        let probe = new.acquire(t + secs(60), LEASE).unwrap();
+        new.failure(probe, t, &err(ErrorCode::ChallengeBlocked));
+        assert_eq!(new.snapshot("e", t).retry_after_ms, Some(120_000));
+
+        // Failures that have not led to a pause yet count too.
+        let one = Trouble {
+            failures: 2,
+            pauses: 0,
+            pause_left: Duration::ZERO,
+            code: ErrorCode::Timeout,
+        };
+        let new = Breaker::new(BreakerConfig::default());
+        new.restore(&one, t);
+        let p = new.acquire(t, LEASE).unwrap();
+        new.failure(p, t, &err(ErrorCode::Timeout));
+        assert!(new.is_open(t));
     }
 
     #[test]

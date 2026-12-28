@@ -4,7 +4,14 @@
     /passw|passphrase|pwd|2fa|mfa|totp|one.?time|(verif|security|auth).{0,12}code|cvv|cvc|(^|[^a-z])(otp|pin|tan)([^a-z]|$)/i;
   // Remembered, so "show password" toggles do not turn a password into plain text.
   const secrets = new WeakSet();
-  let refs = [];
+  // A ref belongs to its element for good. The server hands out the numbers, so that none is
+  // ever used twice in a session. After `computeAriaRef` in Playwright (Apache-2.0).
+  const refs = new WeakMap();
+  const byRef = new Map();
+  // Frames of other origins, which the server reads on its own.
+  const frameKeys = new WeakMap();
+  const byFrameKey = new Map();
+  const FRAME_MARK = "\uE000";
 
   const squash = (s, max) => {
     const t = (s || "").replace(/\s+/g, " ").trim();
@@ -23,6 +30,22 @@
       (el.maxLength === 1 && el.type !== "hidden");
     if (hit) secrets.add(el);
     return hit;
+  };
+
+  const parentOf = (el) => el.assignedSlot ?? el.parentElement ?? el.getRootNode().host ?? null;
+
+  const isDrawn = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && el.checkVisibility({ visibilityProperty: true });
+  };
+
+  // Styled checkboxes and file fields hide the real one behind its label.
+  const controlOf = (el) => (el.localName === "label" && el.control) || el;
+
+  const isDisabled = (el) => {
+    if (el.matches(":disabled")) return true;
+    for (let n = el; n; n = parentOf(n)) if (attr(n, "aria-disabled") === "true") return true;
+    return false;
   };
 
   const roleOf = (el) => {
@@ -87,12 +110,44 @@
     try { return el.contentDocument; } catch { return null; }
   };
 
-  const snapshot = (maxElements, maxText) => {
-    refs = [];
+  const frameKey = (el) => {
+    let key = frameKeys.get(el);
+    if (!key) {
+      key = `f${byFrameKey.size + 1}`;
+      frameKeys.set(el, key);
+      byFrameKey.set(key, new WeakRef(el));
+    }
+    return key;
+  };
+
+  const describe = (el, give) => {
+    const c = controlOf(el);
+    const aria = (name) => ({ true: true, false: false })[attr(c, `aria-${name}`)] ?? null;
+    const toggle = c.localName === "input" && /^(checkbox|radio)$/.test(c.type);
+    const [word, checked] = toggle ? ["checked", c.checked] :
+      ["checked", "pressed", "selected"].map((w) => [w, aria(w)]).find(([, on]) => on !== null) ?? ["", null];
+    const expanded = c.localName === "summary" ? !!c.parentElement?.open : aria("expanded");
+    const item = {
+      ref: give(el), role: roleOf(c), name: nameOf(el), value: valueOf(c),
+      disabled: isDisabled(c), checked, expanded,
+    };
+    const states = [
+      item.value && !toggle && `value="${squash(item.value, 200)}"`,
+      checked && word,
+      expanded !== null && (expanded ? "expanded" : "collapsed"),
+      item.disabled && "disabled",
+      c.localName === "input" && c.type === "file" && "file",
+    ].filter(Boolean);
+    return { item, states };
+  };
+
+  // The page as readable lines. `give` names the ref of an element; without it the text
+  // comes without any marks.
+  const outline = (give, maxElements, maxText) => {
     const elements = [];
     let text = "";
     let truncated = false;
-    const say = (s) => { text += s; };
+    const say = (s) => { text += s.replaceAll(FRAME_MARK, ""); };
     const line = () => { if (text && !text.endsWith("\n")) text += "\n"; };
 
     const children = (el) => {
@@ -103,7 +158,8 @@
       }
       return el.childNodes;
     };
-    const walk = (node, visible) => {
+    // `inside`: an ancestor already takes the click.
+    const walk = (node, visible, inside) => {
       if (text.length > maxText) { truncated = true; return; }
       if (node.nodeType === 3) {
         if (!visible) return;
@@ -128,59 +184,192 @@
       if (el.localName === "br") line();
       if (el.localName === "img" && visible && el.alt) say(`[image: ${squash(el.alt, 120)}]`);
       if (el.localName === "iframe") {
-        const body = frameDocument(el)?.body;
-        if (body) walk(body, true); else say("[embedded frame]");
+        const doc = frameDocument(el);
+        if (doc?.body) walk(doc.body, true, false);
+        else if (give && visible) {
+          if (!doc && isDrawn(el)) text += FRAME_MARK + frameKey(el) + FRAME_MARK;
+          else say("[embedded frame]");
+        }
         line();
         return;
       }
 
-      let leaf = false;
-      if (visible && isInteractive(el) && elements.length < maxElements) {
-        refs.push(el);
-        const item = { ref: `e${refs.length}`, role: roleOf(el), name: nameOf(el), value: valueOf(el) };
+      const field = /^(input|select|textarea)$/.test(el.localName);
+      const control = controlOf(el);
+      const clickable = isInteractive(el) ||
+        // Clickable by script only: all that tells is the cursor.
+        (!inside && style.cursor === "pointer" && !/^(html|body)$/.test(el.localName) &&
+          control === el && isDrawn(el)) ||
+        (control !== el && !isDrawn(control));
+      let leaf = field;
+      if (give && visible && clickable && elements.length < maxElements) {
+        const { item, states } = describe(el, give);
         elements.push(item);
-        say(`[${item.ref} ${item.role}${item.name ? ` "${item.name}"` : ""}] `);
-        leaf = /^(a|button|input|select|textarea|summary)$/.test(el.localName) || el.isContentEditable;
-      } else if (/^(input|select|textarea)$/.test(el.localName)) {
-        leaf = true;
+        leaf ||= /^(a|button|summary)$/.test(el.localName) || el.isContentEditable;
+        // The text of other elements follows anyway.
+        const name = item.name && (leaf || item.name !== squash(el.innerText, 120)) ? [`"${item.name}"`] : [];
+        say(`[${[item.ref, item.role, ...name, ...states].join(" ")}] `);
       }
-      if (!leaf) for (const c of children(el)) walk(c, visible);
+      if (!leaf) for (const c of children(el)) walk(c, visible, inside || clickable);
       if (block) line();
       else if (/^t[dh]$/.test(el.localName)) say(" | ");
     };
-    if (document.body) walk(document.body, true);
+    if (document.body) walk(document.body, true, false);
     text = text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-    if (truncated) text = text.slice(0, maxText) + "\n[truncated]";
-    return { url: location.href, title: document.title, text, elements };
+    return { text, elements, truncated };
   };
+
+  // New refs count up from `first`.
+  const snapshot = (first, maxElements, maxText) => {
+    for (const [n, el] of byRef) if (!el.deref()) byRef.delete(n);
+    let next = first;
+    const give = (el) => {
+      if (!refs.has(el)) {
+        refs.set(el, next);
+        byRef.set(next++, new WeakRef(el));
+      }
+      return `e${refs.get(el)}`;
+    };
+    return { url: location.href, title: squash(document.title, 300), ...outline(give, maxElements, maxText), next };
+  };
+
+  const plain = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  // Finds what a snapshot shows, and text that its marks would interrupt.
+  const hasText = (wanted) => [null, () => "e"]
+    .some((give) => plain(outline(give, Infinity, Infinity).text).includes(plain(wanted)));
+
+  // Every element, in same-origin frames and shadow trees too.
+  function* everything(root) {
+    for (const el of root.querySelectorAll("*")) {
+      yield el;
+      if (el.shadowRoot) yield* everything(el.shadowRoot);
+      const doc = el.localName === "iframe" && frameDocument(el);
+      if (doc) yield* everything(doc);
+    }
+  }
+  const otherFrames = () => [...everything(document)]
+    .filter((el) => el.localName === "iframe" && !frameDocument(el)).map(frameKey);
 
   const find = (ref) => {
-    const el = refs[+ref.slice(1) - 1];
-    return el?.isConnected ? el : null;
+    const el = byRef.get(+ref.slice(1))?.deref();
+    // Without a view, its frame is gone.
+    return el?.isConnected && el.ownerDocument.defaultView ? el : null;
   };
 
-  // Centre of the element in top-level viewport coordinates.
-  const locate = (ref) => {
+  // Names only what cannot carry page text: these words end up in error messages.
+  const obstacleInfo = (el) => {
+    const known = !el.localName.includes("-") && `${el}` !== "[object HTMLUnknownElement]";
+    const role = /^(dialog|alertdialog|banner|alert|status|tooltip|menu|listbox|navigation|region|presentation)$/
+      .exec(attr(el, "role"))?.[0];
+    const within = [];
+    for (const [n, held] of byRef) {
+      let e = held.deref();
+      if (!e?.isConnected || !isDrawn(e)) continue;
+      while (e && e !== el) e = parentOf(e);
+      if (e && within.push(`e${n}`) === 3) break;
+    }
+    return { error: "covered", tag: known ? el.localName : "element", role, refs: within };
+  };
+
+  // What a click at this point would hit instead of `el`, or null.
+  // After `expectHitTarget` in Playwright (Apache-2.0).
+  const obstacle = (el, x, y) => {
+    const roots = [];
+    for (let n = el; n; n = roots.at(-1).host) roots.push(n.getRootNode());
+    let hit = null;
+    for (let i = roots.length - 1; i >= 0; i--) {
+      const inner = roots[i].elementsFromPoint(x, y)[0];
+      if (!inner) break;
+      hit = inner;
+      if (i && inner !== roots[i - 1].host) break;
+    }
+    if (!hit) return { error: "hidden" };
+    const chain = [];
+    for (let n = hit; n; n = parentOf(n)) {
+      if (n === el || (n.localName === "label" && n.control === el)) return null;
+      chain.push(n);
+    }
+    // The outermost element that does not also contain `el`.
+    for (let n = el; n; n = parentOf(n)) {
+      const i = chain.indexOf(n);
+      if (i >= 0) return obstacleInfo(chain[Math.max(i - 1, 0)]);
+    }
+    return obstacleInfo(hit);
+  };
+
+  // From a point in the document of `el` to the viewport of this window.
+  const climb = (el, x, y) => {
+    for (;;) {
+      const blocked = obstacle(el, x, y);
+      if (blocked) return blocked;
+      const view = el.ownerDocument.defaultView;
+      if (view === window) return { x, y };
+      el = view.frameElement;
+      ({ x, y } = leaveFrame(el, x, y));
+    }
+  };
+  const leaveFrame = (frame, x, y) => {
+    const r = frame.getBoundingClientRect();
+    const style = getComputedStyle(frame);
+    // Differs from 1 if the frame is scaled.
+    const kx = r.width / frame.offsetWidth || 1;
+    const ky = r.height / frame.offsetHeight || 1;
+    return {
+      x: r.left + (frame.clientLeft + parseFloat(style.paddingLeft) + x) * kx,
+      y: r.top + (frame.clientTop + parseFloat(style.paddingTop) + y) * ky,
+    };
+  };
+
+  // Hidden tabs draw no frames, hence the timer.
+  const nextFrame = () => new Promise((resolve) => {
+    const timer = setTimeout(resolve, 50);
+    requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+  });
+
+  // Where to click the element, in viewport coordinates of this window.
+  const locate = async (ref) => {
     const el = find(ref);
     if (!el) return { error: "stale" };
-    if (el.disabled) return { error: "disabled" };
+    if (isDisabled(controlOf(el))) return { error: "disabled" };
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    const box = [...el.getClientRects()].find((r) => r.width > 0 && r.height > 0);
+    const measure = () => [...el.getClientRects()].find((r) => r.width > 0 && r.height > 0);
+    await nextFrame();
+    const before = measure();
+    await nextFrame();
+    const box = measure();
     if (!box) return { error: "hidden" };
-    let x = box.left + box.width / 2;
-    let y = box.top + box.height / 2;
-    const hit = el.getRootNode().elementFromPoint(x, y);
-    if (!hit) return { error: "hidden" };
-    if (!el.contains(hit) && !hit.contains(el) && hit.closest("label")?.control !== el) {
-      return { error: "covered" };
+    const moving = !before || ["x", "y", "width", "height"].some((k) => before[k] !== box[k]);
+    return { ...climb(el, box.left + box.width / 2, box.top + box.height / 2), moving };
+  };
+
+  // The same for a point inside a frame of another origin.
+  const locateInFrame = (key, x, y) => {
+    const el = byFrameKey.get(key)?.deref();
+    if (!el?.isConnected) return { error: "stale" };
+    let at = leaveFrame(el, x, y);
+    const view = el.ownerDocument.defaultView;
+    if (at.x < 0 || at.y < 0 || at.x >= view.innerWidth || at.y >= view.innerHeight) {
+      view.scrollBy({
+        left: at.x - view.innerWidth / 2, top: at.y - view.innerHeight / 2, behavior: "instant",
+      });
+      at = leaveFrame(el, x, y);
     }
-    for (let w = el.ownerDocument.defaultView; w !== window; w = w.parent) {
-      const frame = w.frameElement;
-      const r = frame.getBoundingClientRect();
-      x += r.left + frame.clientLeft;
-      y += r.top + frame.clientTop;
-    }
-    return { x, y };
+    return climb(el, at.x, at.y);
+  };
+
+  const fileField = (ref) => {
+    const el = find(ref);
+    if (!el) return null;
+    const isFile = (e) => e?.localName === "input" && e.type === "file";
+    return isFile(controlOf(el)) ? controlOf(el) : el.querySelector("input[type=file]");
+  };
+  const checkFiles = (ref, count) => {
+    const el = find(ref);
+    if (!el) return { error: "stale" };
+    const field = fileField(ref);
+    if (isDisabled(field ?? el)) return { error: "disabled" };
+    if (field && count > 1 && !field.multiple) return { error: "one_file" };
+    return { direct: !!field };
   };
 
   const changed = (el) => {
@@ -190,9 +379,10 @@
 
   // Focus and select the old content. "type" asks for the text to be inserted next.
   const fill = (ref, value) => {
-    const el = find(ref);
-    if (!el) return { error: "stale" };
-    if (el.disabled || el.readOnly) return { error: "disabled" };
+    const found = find(ref);
+    if (!found) return { error: "stale" };
+    const el = controlOf(found);
+    if (isDisabled(el) || el.readOnly) return { error: "disabled" };
     const typed = el.localName === "textarea" ||
       (el.localName === "input" && /^(text|search|url|tel|email|password|number)$/.test(el.type));
     if (!typed && !el.isContentEditable) {
@@ -224,10 +414,11 @@
   };
 
   const select = (ref, value) => {
-    const el = find(ref);
-    if (!el) return { error: "stale" };
+    const found = find(ref);
+    if (!found) return { error: "stale" };
+    const el = controlOf(found);
     if (el.localName !== "select") return { error: "not_select" };
-    if (el.disabled) return { error: "disabled" };
+    if (isDisabled(el)) return { error: "disabled" };
     const options = [...el.options];
     const option = options.find((o) => o.value === value) ||
       options.find((o) => squash(o.label, 1000) === squash(value, 1000));
@@ -241,20 +432,13 @@
   // Empty every password and code field, in same-origin frames and shadow trees too.
   const scrub = () => {
     let count = 0;
-    const visit = (root) => {
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) visit(el.shadowRoot);
-        if (el.localName === "iframe") {
-          const doc = frameDocument(el);
-          if (doc) visit(doc);
-        } else if (isSecret(el) && el.value) {
-          el.value = "";
-          changed(el);
-          count++;
-        }
+    for (const el of everything(document)) {
+      if (isSecret(el) && el.value) {
+        el.value = "";
+        changed(el);
+        count++;
       }
-    };
-    visit(document);
+    }
     return count;
   };
 
@@ -278,8 +462,10 @@
   };
 
   return {
-    snapshot, locate, fill, select, scrub, quiet, html,
-    hasText: (t) => !!document.body?.innerText.includes(t),
+    snapshot, hasText, otherFrames, locate, locateInFrame, fill, select, fileField, checkFiles,
+    scrub, quiet, html,
+    unselect: () => getSelection()?.removeAllRanges(),
+    frame: (key) => byFrameKey.get(key)?.deref(),
     ready: () => document.readyState,
     centre: () => ({ x: innerWidth / 2, y: innerHeight / 2 }),
   };

@@ -390,32 +390,75 @@ fn is_html(content_type: Option<&str>, body: &[u8]) -> bool {
     }
 }
 
+/// `<noscript>` text this long is the readable page, as Discourse forums send it.
+/// `sonde-extract` (`prepass.rs`) keeps such text by the same rules.
+const MIN_NOSCRIPT_TEXT: usize = 500;
+/// Up to this length, "JavaScript" near the start makes it a notice.
+const MAX_NOTICE_TEXT: usize = 1500;
+const NOTICE_START: usize = 300;
+
 /// Count visible non-space characters, stopping at `cap`. Multi-byte characters
 /// count once.
 fn visible_text(html: &[u8], cap: usize) -> usize {
+    let mut count = 0;
+    each_visible(html, true, |_| {
+        count += 1;
+        count < cap
+    });
+    count
+}
+
+/// Calls `see` with the first byte of every visible non-space character until it
+/// returns false.
+fn each_visible(html: &[u8], look_into_noscript: bool, mut see: impl FnMut(u8) -> bool) {
     const HIDDEN: [&[u8]; 6] = [
+        b"noscript",
         b"script",
         b"style",
-        b"noscript",
         b"template",
         b"title",
         b"svg",
     ];
-    let mut count = 0;
     let mut rest = html;
-    while count < cap && !rest.is_empty() {
+    while !rest.is_empty() {
         if rest[0] != b'<' {
-            count += usize::from(!rest[0].is_ascii_whitespace() && rest[0] & 0xC0 != 0x80);
+            let visible = !rest[0].is_ascii_whitespace() && rest[0] & 0xC0 != 0x80;
+            if visible && !see(rest[0]) {
+                return;
+            }
             rest = &rest[1..];
         } else if rest.starts_with(b"<!--") {
             rest = after(&rest[4..], b"-->");
         } else if let Some(name) = HIDDEN.iter().find(|name| opens(rest, name)) {
-            rest = after_close(rest, name);
+            let next = after_close(rest, name);
+            if look_into_noscript && name == &HIDDEN[0] {
+                let body = after(&rest[..rest.len() - next.len()], b">");
+                for b in fallback_text(body) {
+                    if !see(b) {
+                        return;
+                    }
+                }
+            }
+            rest = next;
         } else {
             rest = after(rest, b">");
         }
     }
-    count
+}
+
+/// The text of a `<noscript>` body, or nothing when it is only a notice.
+fn fallback_text(noscript: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    each_visible(noscript, false, |b| {
+        text.push(b.to_ascii_lowercase());
+        text.len() < MAX_NOTICE_TEXT
+    });
+    let start = &text[..text.len().min(NOTICE_START)];
+    let notice = text.len() < MAX_NOTICE_TEXT && start.windows(10).any(|w| w == b"javascript");
+    if text.len() < MIN_NOSCRIPT_TEXT || notice {
+        text.clear();
+    }
+    text
 }
 
 fn opens(html: &[u8], name: &[u8]) -> bool {
@@ -687,6 +730,31 @@ mod tests {
         assert_eq!(count("<style>never closed"), 0);
         assert_eq!(count("<scripty>yes</scripty>"), 3);
         assert_eq!(visible_text(&[b'a'; 50], 10), 10);
+    }
+
+    #[test]
+    fn a_page_inside_noscript_needs_no_browser() {
+        let post = "A forum post that only this block contains. ".repeat(20);
+        let page = |noscript: &str| {
+            html(
+                200,
+                &format!("<div id=app></div><script></script><noscript>{noscript}</noscript>"),
+            )
+        };
+        assert_eq!(page(&post).kind, None);
+        assert_eq!(
+            page(&format!("{post} Best viewed with JavaScript.")).kind,
+            None
+        );
+        let notice = format!(
+            "Please enable JavaScript. {}",
+            "Follow the steps. ".repeat(40)
+        );
+        assert_eq!(page(&notice).kind, EmptySpaShell);
+        assert_eq!(page("Loading failed").kind, EmptySpaShell);
+        // A refusal stays one, whatever its fallback says.
+        let wall = format!("<div class=h-captcha></div><noscript>{post}</noscript><p>");
+        assert_eq!(html(403, &wall).kind, HCaptcha);
     }
 
     /// Every blocking body with the kind it must produce on a 403.

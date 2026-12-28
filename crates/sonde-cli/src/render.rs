@@ -1,11 +1,11 @@
 //! Human and JSON output. Web content is always marked and stripped of terminal
 //! control sequences.
 
-use crate::ops::Reply;
+use crate::{args::Format, ops::Reply};
 use serde_json::{Value, json};
 use sonde_proto::{
-    ChallengeKind, CrawlItem, ErrorCode, ExtractFormat, SessionInfo, SondeError, SondeResult,
-    UNTRUSTED_PREFIX,
+    ChallengeKind, Contacts, CrawlItem, ErrorCode, PageChange, SessionInfo, SondeError,
+    SondeResult, UNTRUSTED_PREFIX,
 };
 use std::fmt::Write as _;
 
@@ -93,7 +93,17 @@ pub(crate) fn reply_json(reply: &Reply) -> SondeResult<Value> {
     Ok(match reply {
         Reply::Search(r) => untrusted(value(r)?),
         Reply::Scrape(r) => untrusted(value(r)?),
-        Reply::Crawl { job, items } => untrusted(json!({ "job": job, "items": items })),
+        Reply::Crawl {
+            job,
+            items,
+            changes,
+        } => {
+            let mut v = json!({ "job": job, "items": items });
+            if let Some(changes) = changes {
+                v["changes"] = value(changes)?;
+            }
+            untrusted(v)
+        }
         Reply::Map(r) => untrusted(value(r)?),
         Reply::Session(s) => value(s)?,
         Reply::Sessions(s) => json!({ "sessions": s }),
@@ -130,6 +140,21 @@ fn session_row(s: &SessionInfo) -> String {
     )
 }
 
+fn contact_rows(c: &Contacts) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    rows.extend(c.emails.iter().map(|e| format!("email    {}", line(e))));
+    rows.extend(c.phones.iter().map(|p| format!("phone    {}", line(p))));
+    for s in &c.socials {
+        rows.push(format!("{:<8} {}", line(&s.network), line(&s.url)));
+    }
+    rows.extend(
+        c.imprint_url
+            .iter()
+            .map(|u| format!("imprint  {}", line(u))),
+    );
+    rows.join("\n")
+}
+
 fn crawl_row(item: &CrawlItem) -> String {
     match (&item.result, &item.error) {
         (Some(r), _) => format!(
@@ -146,7 +171,7 @@ fn crawl_row(item: &CrawlItem) -> String {
     }
 }
 
-pub(crate) fn reply_human(reply: &Reply, format: ExtractFormat) -> Rendered {
+pub(crate) fn reply_human(reply: &Reply, format: Format) -> Rendered {
     let (mut out, mut err) = (String::new(), String::new());
     match reply {
         Reply::Search(r) => {
@@ -191,16 +216,18 @@ pub(crate) fn reply_human(reply: &Reply, format: ExtractFormat) -> Rendered {
         Reply::Scrape(r) => {
             let page = &r.page;
             let content = match format {
-                ExtractFormat::Html => page.html.clone(),
-                ExtractFormat::Text => page.text.clone(),
-                ExtractFormat::Links => Some(
+                Format::Html => page.html.clone(),
+                Format::Text => page.text.clone(),
+                Format::Links => Some(
                     page.links
                         .iter()
                         .map(|l| format!("{}  {}", line(&l.url), line(&l.text)))
                         .collect::<Vec<_>>()
                         .join("\n"),
                 ),
-                _ => page.markdown.clone(),
+                Format::Images => Some(page.images.join("\n")),
+                Format::Contacts => page.contacts.as_ref().map(contact_rows),
+                Format::Markdown => page.markdown.clone(),
             };
             out = match content.filter(|c| !c.is_empty()) {
                 Some(c) => framed(&format!("{}\n", clean(&c).trim_end())),
@@ -230,7 +257,11 @@ pub(crate) fn reply_human(reply: &Reply, format: ExtractFormat) -> Rendered {
                 );
             }
         }
-        Reply::Crawl { job, items } => {
+        Reply::Crawl {
+            job,
+            items,
+            changes,
+        } => {
             if !items.is_empty() {
                 out = framed(&items.iter().map(crawl_row).collect::<String>());
             }
@@ -243,6 +274,23 @@ pub(crate) fn reply_human(reply: &Reply, format: ExtractFormat) -> Rendered {
                 out = summary;
             } else {
                 err = summary;
+            }
+            if let Some(c) = changes {
+                let since = if c.previous.is_some() {
+                    "since the last crawl"
+                } else {
+                    "in the first crawl"
+                };
+                let _ = writeln!(
+                    err,
+                    "{} new · {} changed · {} removed · {} same · {} unchecked {since}",
+                    c.new, c.changed, c.removed, c.same, c.unchecked
+                );
+                // On a first crawl that is every page above.
+                let news = c.pages.iter().filter(|_| c.previous.is_some());
+                for page in news.filter(|p| p.change != PageChange::Same) {
+                    let _ = writeln!(err, "{:?}  {}", page.change, line(&page.url));
+                }
             }
             if let Some(e) = &job.error {
                 err.push_str(&error_text(e));
@@ -289,23 +337,22 @@ pub(crate) fn reply_human(reply: &Reply, format: ExtractFormat) -> Rendered {
                 line(&s.url),
                 clean(&s.text)
             );
-            for el in &s.elements {
-                let _ = write!(
-                    body,
-                    "[{}] {} \"{}\"",
-                    line(&el.r#ref),
-                    line(&el.role),
-                    line(&el.name)
-                );
-                if let Some(v) = &el.value {
-                    let _ = write!(body, " = \"{}\"", line(v));
-                }
-                body.push('\n');
+            for t in &s.tabs {
+                let active = if t.active { " (active)" } else { "" };
+                let (title, url) = (line(&t.title), line(&t.url));
+                let _ = writeln!(body, "tab {}{active}: {title}  {url}", line(&t.id));
+            }
+            for d in &s.dialogs {
+                let done = if d.accepted { "accepted" } else { "dismissed" };
+                let _ = writeln!(body, "{done} {}: {}", line(&d.kind), line(&d.message));
             }
             if let Some(result) = &s.eval_result {
                 let _ = writeln!(body, "\neval: {}", json_line(result));
             }
             out = framed(&body);
+            if s.upload_dir.is_some() {
+                err.push_str("note: the page asks for a file\nfix: choose one with `sonde session act <id> upload <ref> <file>`\n");
+            }
         }
         Reply::Handoff(t) => {
             out = format!(

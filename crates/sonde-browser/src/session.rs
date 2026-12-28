@@ -5,15 +5,17 @@ use crate::{
     input,
     lifecycle::{Lease, Lifecycle, Transition},
     lock,
-    page::{self, Tab, str_field},
+    page::{self, Refs, Tab, str_field},
     pool::Inner,
-    resources::OwnedBrowser,
+    resources::{OwnedBrowser, private_dir},
+    uploads,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use sonde_proto::{
-    CreateSessionRequest, ErrorCode, FrameViewer, InputEvent, PageAction, PageActionRequest,
-    PageSnapshot, ScreenFrame, SessionInfo, SessionState, SondeError, SondeResult, Viewport,
+    Bytes, CreateSessionRequest, ErrorCode, FrameViewer, InputEvent, PageAction, PageActionRequest,
+    PageDialog, PageSnapshot, PageTab, ScreenFrame, Sensitive, SessionInfo, SessionState,
+    SondeError, SondeResult, Viewport,
 };
 use std::{
     path::PathBuf,
@@ -32,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 /// Per action, on top of what a `WaitFor` asks for.
 const ACTION_LIMIT: Duration = Duration::from_secs(60);
 const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+/// Dialogs remembered for the next snapshot, and how much of each message.
+const MAX_DIALOGS: usize = 10;
+const MAX_MESSAGE: usize = 1000;
 
 pub(crate) struct Session {
     base: SessionInfo,
@@ -56,8 +61,14 @@ pub(crate) struct Session {
     acting: tokio::sync::Mutex<()>,
 
     browser: Mutex<Option<Live>>,
-    /// Newest last; that one is active.
+    /// The last one is active: the newest, or the one switched to.
     tabs: Mutex<Vec<Arc<Tab>>>,
+    next_tab: AtomicU64,
+    refs: Arc<Refs>,
+    /// Not reported yet.
+    dialogs: Mutex<Vec<PageDialog>>,
+    /// For the next dialog: accept it, and what to enter.
+    answer: Mutex<Option<(bool, Option<Sensitive>)>>,
     stream: Mutex<Option<CancellationToken>>,
     frame_seq: AtomicU64,
 
@@ -97,6 +108,10 @@ impl Session {
             acting: tokio::sync::Mutex::default(),
             browser: Mutex::default(),
             tabs: Mutex::default(),
+            next_tab: AtomicU64::new(1),
+            refs: Arc::default(),
+            dialogs: Mutex::default(),
+            answer: Mutex::default(),
             stream: Mutex::default(),
             frame_seq: AtomicU64::new(0),
             clients: AtomicUsize::new(0),
@@ -283,7 +298,7 @@ impl Session {
                     .iter()
                     .any(|t| Some(&t.cdp) == ev.session.as_ref());
                 if ours && self.clients.load(Ordering::Relaxed) == 0 {
-                    page::dismiss_dialog(&**transport, &ev).await;
+                    self.on_dialog(&**transport, &ev).await;
                 }
             } else if let Err(e) = self.on_target(transport, &ev).await {
                 // Usually a tab that closed again right away.
@@ -292,6 +307,36 @@ impl Session {
         }
         // The connection is lost; `closed` reports it.
         std::future::pending().await
+    }
+
+    async fn on_dialog(&self, transport: &dyn CdpTransport, ev: &crate::CdpEvent) {
+        // What a human is shown stays with them, and the agent's answer was not for them.
+        if self.state() == SessionState::InTakeover {
+            return page::dismiss_dialog(transport, ev).await;
+        }
+        let text = |key: &str| {
+            let t = ev.params[key].as_str().unwrap_or("");
+            t.chars().take(MAX_MESSAGE).collect::<String>()
+        };
+        let kind = text("type");
+        let (accept, input) = if kind == "beforeunload" {
+            // Refusing it would block navigation.
+            (true, None)
+        } else {
+            lock(&self.answer).take().unwrap_or((false, None))
+        };
+        {
+            let mut dialogs = lock(&self.dialogs);
+            if dialogs.len() < MAX_DIALOGS {
+                dialogs.push(PageDialog {
+                    kind,
+                    message: text("message"),
+                    accepted: accept,
+                });
+            }
+        }
+        let input = input.as_ref().map(Sensitive::expose);
+        page::answer_dialog(transport, ev, accept, input).await;
     }
 
     async fn on_target(
@@ -311,9 +356,11 @@ impl Session {
                 return Ok(());
             }
             let open = Tab::open(transport.clone(), id, self.viewport);
-            let tab = timeout(LIMIT, open)
+            let mut tab = timeout(LIMIT, open)
                 .await
                 .map_err(|_| SondeError::timeout("opening a tab", 10_000))??;
+            tab.number = self.next_tab.fetch_add(1, Ordering::Relaxed);
+            tab.refs = self.refs.clone();
             lock(&self.tabs).push(Arc::new(tab));
             self.restart_stream();
             return Ok(());
@@ -396,7 +443,7 @@ impl Session {
 
     // ---- agent ----
 
-    pub async fn act(&self, req: PageActionRequest) -> SondeResult<PageSnapshot> {
+    pub async fn act(self: &Arc<Self>, req: PageActionRequest) -> SondeResult<PageSnapshot> {
         self.touch();
         if let PageAction::Navigate { url } = &req.action
             && !(matches!(url.scheme(), "http" | "https") || url.as_str() == "about:blank")
@@ -432,20 +479,137 @@ impl Session {
         result
     }
 
-    async fn perform(&self, req: &PageActionRequest) -> SondeResult<PageSnapshot> {
+    async fn perform(self: &Arc<Self>, req: &PageActionRequest) -> SondeResult<PageSnapshot> {
         let before = self.usable_tab().await?;
-        let work = before.perform(&req.action);
-        let value = self.unless_closed(&before, work).await?.flatten();
+        let mut value = None;
+        match &req.action {
+            PageAction::AnswerDialog { accept, text } => {
+                *lock(&self.answer) = Some((*accept, text.clone()));
+            }
+            PageAction::SwitchTab { tab } => self.switch_tab(tab).await?,
+            PageAction::CloseTab { tab } => self.close_tab(tab).await?,
+            PageAction::Upload { r#ref, files } => {
+                let folder = uploads::dir(&self.live()?.downloads);
+                let action = PageAction::Upload {
+                    r#ref: r#ref.clone(),
+                    files: uploads::resolve(&folder, files)?,
+                };
+                let work = before.perform(&action);
+                self.unless_closed(&before, work).await?;
+            }
+            action => {
+                let work = before.perform(action);
+                value = self.unless_closed(&before, work).await?.flatten();
+            }
+        }
         let tab = self.usable_tab().await?;
         if tab.target != before.target {
             tab.wait_ready().await;
         }
-        let mut snapshot = tab.snapshot().await?;
+        let mut snapshot = match &req.action {
+            PageAction::Find { text } => tab.find(text).await?,
+            action => {
+                let compare = !matches!(
+                    action,
+                    PageAction::Snapshot
+                        | PageAction::SwitchTab { .. }
+                        | PageAction::CloseTab { .. }
+                );
+                tab.snapshot(compare && tab.target == before.target).await?
+            }
+        };
         snapshot.eval_result = value;
+        snapshot.dialogs = std::mem::take(&mut *lock(&self.dialogs));
+        if tab.wants_file.swap(false, Ordering::Relaxed) {
+            snapshot.upload_dir = Some(self.upload_dir()?);
+        }
+        snapshot.tabs = self.list_tabs(&tab, &req.action).await;
         if req.screenshot {
             snapshot.screenshot_png_base64 = Some(tab.screenshot().await?);
         }
         Ok(snapshot)
+    }
+
+    pub async fn put_file(&self, name: &str, content: Bytes) -> SondeResult<()> {
+        self.touch();
+        self.lease()?;
+        let folder = uploads::dir(&self.live()?.downloads);
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || uploads::store(&folder, &name, &content))
+            .await
+            .map_err(|_| SondeError::internal("storing the file failed"))?
+    }
+
+    /// Creates the folder, so that files can be put there.
+    fn upload_dir(&self) -> SondeResult<String> {
+        let folder = uploads::dir(&self.live()?.downloads);
+        private_dir(&folder)?;
+        Ok(uploads::shown(&folder))
+    }
+
+    fn tab_by_id(&self, id: &str) -> SondeResult<Arc<Tab>> {
+        let tabs = lock(&self.tabs);
+        let found = tabs.iter().find(|t| t.id() == id).cloned();
+        found.ok_or_else(|| {
+            SondeError::not_found("tab", id).with_fix("Use an id from list_tabs, e.g. t2.")
+        })
+    }
+
+    async fn switch_tab(self: &Arc<Self>, id: &str) -> SondeResult<()> {
+        let tab = self.tab_by_id(id)?;
+        tab.call("Page.bringToFront", json!({})).await?;
+        {
+            let mut tabs = lock(&self.tabs);
+            // It may have closed meanwhile.
+            if let Some(i) = tabs.iter().position(|t| t.target == tab.target) {
+                let tab = tabs.remove(i);
+                tabs.push(tab);
+            }
+        }
+        self.restart_stream();
+        Ok(())
+    }
+
+    async fn close_tab(&self, id: &str) -> SondeResult<()> {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let tab = self.tab_by_id(id)?;
+        let target = json!({"targetId": tab.target});
+        tab.transport
+            .call(None, "Target.closeTarget", target)
+            .await?;
+        let gone = async {
+            while lock(&self.tabs).iter().any(|t| t.target == tab.target) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LIMIT, gone)
+            .await
+            .map_err(|_| SondeError::timeout("closing the tab", 5_000))
+    }
+
+    /// Empty unless there are several tabs or the action was about them.
+    async fn list_tabs(&self, active: &Tab, action: &PageAction) -> Vec<PageTab> {
+        let asked = matches!(
+            action,
+            PageAction::ListTabs | PageAction::SwitchTab { .. } | PageAction::CloseTab { .. }
+        );
+        let mut tabs = lock(&self.tabs).clone();
+        if tabs.len() < 2 && !asked {
+            return Vec::new();
+        }
+        tabs.sort_by_key(|t| t.number);
+        let about = futures_util::future::join_all(tabs.iter().map(|t| t.about())).await;
+        let listed = tabs.iter().zip(about).filter_map(|(tab, about)| {
+            // It fails for a tab that has just closed.
+            let (url, title) = about.ok()?;
+            Some(PageTab {
+                id: tab.id(),
+                url,
+                title,
+                active: tab.target == active.target,
+            })
+        });
+        listed.collect()
     }
 
     // ---- human ----
@@ -468,14 +632,17 @@ impl Session {
         self.touch();
         // Agents get access next, so typed secrets must be gone from the forms.
         let tabs = lock(&self.tabs).clone();
-        let scrub = futures_util::future::join_all(tabs.iter().map(|t| t.library("scrub()")));
-        match timeout(Duration::from_secs(3), scrub).await {
-            Ok(results) if results.iter().all(Result::is_ok) => {}
+        let scrub = futures_util::future::join_all(tabs.iter().map(|t| t.scrub()));
+        match timeout(Duration::from_secs(5), scrub).await {
+            Ok(results) if results.iter().all(|r| matches!(r, Ok(true))) => {}
             _ => tracing::warn!(
                 session = self.id(),
                 "could not clear the password fields of every tab"
             ),
         }
+        // The agent knows neither the pages nor the dialogs of the human.
+        tabs.iter().for_each(|t| t.forget_shown());
+        *lock(&self.answer) = None;
         self.apply(Transition::EndTakeover)?;
         self.restart_stream();
         Ok(())

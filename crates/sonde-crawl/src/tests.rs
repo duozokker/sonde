@@ -1,6 +1,6 @@
 use crate::{
     CrawlerBuilder, DATABASE_FILE, DefaultCrawler, Robots, dedup_key, normalize_url,
-    politeness::{HostLimiter, Slots},
+    politeness::{HostLimiter, Pace, Slots},
     scrape::parse_retry_after,
     store::{Change, NewPage, PageRecord, PageState, Store},
 };
@@ -94,6 +94,20 @@ impl Fetcher for Web {
         self.peak.fetch_max(active, Ordering::SeqCst);
         tokio::time::sleep(found.delay).await;
         self.active.fetch_sub(1, Ordering::SeqCst);
+        // Like any server that has given out an ETag.
+        let etag = found.headers.iter().find(|(k, _)| k == "ETag");
+        if etag.is_some_and(|(_, v)| req.headers.get("if-none-match") == Some(v)) {
+            return Ok(FetchResponse {
+                final_url: req.url,
+                status: 304,
+                headers: HeaderList::default(),
+                body: Bytes::new(),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 1,
+            });
+        }
         let final_url = match &found.final_url {
             Some(u) => Url::parse(u).unwrap(),
             None => req.url,
@@ -149,6 +163,8 @@ impl Extractor for Extract {
             url: req.url.to_string(),
             final_url: req.final_url.to_string(),
             title: Some("Title".into()),
+            html: Some(body.clone().into_owned()),
+            text: Some(body.clone().into_owned()),
             markdown: Some(body.into_owned()),
             links,
             ..ExtractedPage::default()
@@ -156,13 +172,13 @@ impl Extractor for Extract {
     }
     fn parse_sitemap(&self, body: &[u8]) -> SondeResult<Vec<SitemapEntry>> {
         let body = String::from_utf8_lossy(body);
-        let loc = Regex::new("<loc>([^<]*)</loc>").unwrap();
+        let loc = Regex::new("<loc>([^<]*)</loc>(?:<lastmod>([^<]*)</lastmod>)?").unwrap();
         let is_index = body.contains("<sitemapindex");
         Ok(loc
             .captures_iter(&body)
             .map(|c| SitemapEntry {
                 loc: c[1].to_owned(),
-                lastmod: None,
+                lastmod: c.get(2).map(|day| day.as_str().to_owned()),
                 priority: None,
                 is_index,
             })
@@ -222,6 +238,9 @@ impl BrowserPool for Chromium {
     }
     fn subscribe(&self) -> broadcast::Receiver<SessionInfo> {
         self.inner.subscribe()
+    }
+    async fn put_file(&self, id: &str, name: &str, content: Bytes) -> SondeResult<()> {
+        self.inner.put_file(id, name, content).await
     }
     async fn act(&self, id: &str, req: PageActionRequest) -> SondeResult<PageSnapshot> {
         self.inner.act(id, req).await
@@ -1029,7 +1048,8 @@ async fn stored_job(store: &Store, id: &str) -> i64 {
         error: None,
     };
     let req = request("https://a.test/");
-    store.create_job(job, &req, "a.test/".into()).await.unwrap();
+    let seed = NewPage::seed("a.test/".into(), &req.url);
+    store.create_job(job, &req, vec![seed]).await.unwrap();
     store.frontier(id).await.unwrap()[0].row.id
 }
 
@@ -1999,4 +2019,550 @@ proptest! {
         let path = format!("{prefix}{rest}");
         prop_assert!(!robots.allows_path(&path));
     }
+}
+
+// --- cache per request ------------------------------------------------------
+
+#[tokio::test]
+async fn max_age_decides_per_request() {
+    let web = Web::new([("https://a.test/", page(&[]))]);
+    let crawler = crawler(&web);
+    let scrape = async |max_age: Option<u64>, change: fn(&mut ScrapeRequest)| {
+        let mut req = ScrapeRequest::new(url("https://a.test/"));
+        req.options.max_age_ms = max_age;
+        change(&mut req);
+        crawler.scrape(req).await.unwrap();
+        web.fetched().len()
+    };
+    assert_eq!(scrape(None, |_| ()).await, 1);
+    assert_eq!(
+        scrape(Some(60_000), |_| ()).await,
+        2,
+        "nothing was stored unasked"
+    );
+    assert_eq!(
+        scrape(Some(60_000), |r| r.options.timeout_ms = 9_000).await,
+        2
+    );
+    assert_eq!(scrape(None, |_| ()).await, 3, "no wish for a copy");
+    assert_eq!(scrape(Some(0), |_| ()).await, 4, "0 is always fresh");
+    assert_eq!(scrape(Some(60_000), |_| ()).await, 4);
+    let other = |r: &mut ScrapeRequest| r.options.extract.only_main_content = false;
+    assert_eq!(
+        scrape(Some(60_000), other).await,
+        5,
+        "other options, other page"
+    );
+
+    let private: [fn(&mut ScrapeRequest); 3] = [
+        |r| r.options.headers.push("Cookie", "id=1"),
+        |r| r.options.headers.push("Authorization", "Bearer x"),
+        |r| r.options.proxy = Some(ProxyConfig::parse("http://p.test:1").unwrap()),
+    ];
+    let mut fetches = 5;
+    for change in private.into_iter().flat_map(|c| [c, c]) {
+        fetches += 1;
+        assert_eq!(scrape(Some(60_000), change).await, fetches);
+    }
+}
+
+#[tokio::test]
+async fn pages_can_stay_out_of_the_cache_and_it_is_bounded() {
+    let big = "x".repeat(700_000);
+    let web = Web::new([
+        ("https://a.test/1", reply(big.clone())),
+        ("https://a.test/2", reply(big)),
+        ("https://a.test/3", page(&[])),
+    ]);
+    // A copy holds the text four times: as Markdown, HTML, text and once more as JSON.
+    let crawler = builder(&web).cache_max_mb(3).build().unwrap();
+    let scrape = async |path: &str, keep: bool| {
+        let mut req = ScrapeRequest::new(url(&format!("https://a.test/{path}")));
+        req.options.max_age_ms = Some(60_000);
+        req.options.store_in_cache = keep;
+        crawler.scrape(req).await.unwrap();
+        web.count(&format!("https://a.test/{path}"))
+    };
+    assert_eq!(scrape("3", false).await, 1);
+    assert_eq!(
+        scrape("3", true).await,
+        2,
+        "the first one left nothing behind"
+    );
+    assert_eq!(scrape("3", false).await, 2, "reading is fine");
+    assert_eq!(scrape("1", true).await, 1);
+    assert_eq!(scrape("2", true).await, 1);
+    assert_eq!(scrape("2", true).await, 1, "the newest is kept");
+    assert_eq!(scrape("1", true).await, 2, "the oldest had to go");
+}
+
+// --- batches ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_batch_scrapes_exactly_the_listed_pages() {
+    let web = Web::new([
+        ("https://a.test/1", page(&["/never"])),
+        (
+            "https://a.test/old",
+            Reply {
+                final_url: Some("https://a.test/1".into()),
+                ..page(&[])
+            },
+        ),
+        ("https://b.test/?utm_source=x", page(&[])),
+    ]);
+    let crawler = crawler(&web);
+    let mut req = CrawlRequest::new(url("https://a.test/old"));
+    req.urls = [
+        "https://a.test/old",
+        "https://a.test/1",
+        "https://b.test/?utm_source=x",
+        "https://a.test/1",
+        "https://a.test/gone",
+    ]
+    .map(url)
+    .to_vec();
+    req.scrape.headers.push("Cookie", "id=1");
+    let (job, items) = crawl(&crawler, req.clone()).await;
+    assert!(job.id.starts_with("batch_"));
+    assert_eq!((job.status, job.total), (CrawlJobStatus::Completed, 4));
+    assert_eq!(
+        keys(&items),
+        [
+            "https://a.test/1",
+            "https://a.test/gone",
+            "https://a.test/old",
+            "https://b.test/?utm_source=x",
+        ],
+        "a redirect to a listed page drops neither"
+    );
+    let log = web.log.lock().unwrap().clone();
+    let pages = log.iter().filter(|(r, _)| r.url.path() != "/robots.txt");
+    assert!(
+        pages
+            .clone()
+            .all(|(r, _)| r.headers.get("cookie").is_some())
+    );
+    assert_eq!(pages.count(), 4);
+
+    req.incremental = true;
+    assert!(crawler.start(req.clone()).await.is_err());
+    req.incremental = false;
+    req.urls.push(url("ftp://a.test/"));
+    assert!(crawler.start(req).await.is_err());
+}
+
+// --- pace -------------------------------------------------------------------
+
+#[test]
+fn a_refused_host_gets_its_pace_back() {
+    let mut pace = Pace::default();
+    assert_eq!((pace.slots(4), pace.gap()), (4, Duration::ZERO));
+    pace.refused();
+    pace.refused();
+    let first = pace.gap();
+    assert_eq!(pace.slots(4), 1);
+    assert_eq!(
+        first,
+        Duration::from_millis(500),
+        "parallel refusals are one"
+    );
+    (0..8).for_each(|_| pace.answered(4));
+    assert_eq!(pace.slots(4), 2);
+    assert!(pace.gap() < first);
+    (0..16).for_each(|_| pace.answered(4));
+    assert_eq!((pace.slots(4), pace.gap()), (4, Duration::from_millis(0)));
+
+    pace.refused();
+    (0..8).for_each(|_| pace.answered(4));
+    assert_eq!(pace.slots(4), 1, "it takes longer the second time");
+    let mut slow = Pace::default();
+    for _ in 0..40 {
+        slow.refused();
+        slow.answered(4);
+    }
+    assert_eq!(slow.gap(), Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_429_does_not_slow_down_the_whole_crawl() {
+    let paths: Vec<String> = (0..60).map(|i| format!("/p{i}")).collect();
+    let links: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let web = Web::new([("https://a.test/", page(&links))]);
+    for path in &paths {
+        let page = delayed(1, page(&[]));
+        web.pages
+            .lock()
+            .unwrap()
+            .insert(format!("https://a.test{path}"), page);
+    }
+    let limited = "https://a.test/p0";
+    web.pages
+        .lock()
+        .unwrap()
+        .insert(limited.into(), status(429));
+    let crawler = crawler(&web);
+    let job = crawler.start(request("https://a.test/")).await.unwrap();
+    until("the refusal", || web.count(limited) > 0).await;
+    web.pages.lock().unwrap().insert(limited.into(), page(&[]));
+    until("a slow start", || web.fetched().len() > 12).await;
+    web.peak.store(0, Ordering::SeqCst);
+    while !crawler.job(&job.id).await.unwrap().status.is_terminal() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(crawler.job(&job.id).await.unwrap().completed, 61);
+    assert_eq!(web.peak.load(Ordering::SeqCst), 4, "back at full speed");
+}
+
+// --- sitemaps ---------------------------------------------------------------
+
+fn index(files: &[String]) -> Reply {
+    let locs: String = files.iter().map(|f| format!("<loc>{f}</loc>")).collect();
+    reply(format!("<sitemapindex>{locs}"))
+}
+
+async fn mapped(web: &Arc<Web>) -> MapResponse {
+    crawler(web)
+        .map(MapRequest::new(url("https://a.test/")))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sitemaps_beyond_fifty_are_read_and_missing_ones_reported() {
+    let site = |files: usize| {
+        let web = Web::new([("https://a.test/", page(&[]))]);
+        let names: Vec<_> = (0..files)
+            .map(|i| format!("https://a.test/s{i}.xml"))
+            .collect();
+        let mut pages = web.pages.lock().unwrap();
+        pages.insert("https://a.test/sitemap.xml".into(), index(&names));
+        for (i, name) in names.iter().enumerate() {
+            pages.insert(name.clone(), urlset(&[&format!("https://a.test/p{i}")]));
+        }
+        drop(pages);
+        web
+    };
+    let all = mapped(&site(60)).await;
+    assert_eq!((all.links.len(), all.truncated), (61, false));
+    let some = mapped(&site(520)).await;
+    assert_eq!(
+        some.links.len(),
+        500,
+        "499 files after the index, and the page"
+    );
+    assert!(some.truncated);
+
+    let broken = site(3);
+    let name = "https://a.test/s1.xml".to_owned();
+    broken
+        .pages
+        .lock()
+        .unwrap()
+        .insert(name.clone(), status(503));
+    assert!(mapped(&broken).await.truncated);
+    broken.pages.lock().unwrap().insert(name, status(404));
+    assert!(
+        !mapped(&broken).await.truncated,
+        "404: there is nothing to miss"
+    );
+}
+
+#[tokio::test]
+async fn other_usual_sitemaps_are_tried_when_the_first_is_missing() {
+    let web = Web::new([
+        ("https://a.test/", page(&[])),
+        (
+            "https://a.test/wp-sitemap.xml",
+            urlset(&["https://a.test/x"]),
+        ),
+    ]);
+    let found = mapped(&web).await;
+    assert_eq!((found.links.len(), found.truncated), (2, false));
+    let web = Web::new([
+        ("https://a.test/", page(&[])),
+        ("https://a.test/sitemap.xml", urlset(&["https://a.test/x"])),
+    ]);
+    mapped(&web).await;
+    assert_eq!(web.count("https://a.test/wp-sitemap.xml"), 0);
+}
+
+#[tokio::test]
+async fn map_can_leave_out_queries() {
+    let web = Web::new([("https://a.test/", page(&["/a?x=1", "/b"]))]);
+    let mut req = MapRequest::new(url("https://a.test/"));
+    req.ignore_query = true;
+    let found = crawler(&web).map(req).await.unwrap();
+    let urls: Vec<_> = found.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(urls, ["https://a.test/", "https://a.test/b"]);
+}
+
+// --- incremental crawls -----------------------------------------------------
+
+fn tagged(etag: &str, reply: Reply) -> Reply {
+    Reply {
+        headers: vec![("ETag".into(), etag.into())],
+        ..reply
+    }
+}
+
+fn set(web: &Web, url: &str, reply: Reply) {
+    web.pages.lock().unwrap().insert(url.into(), reply);
+}
+
+/// Crawl incrementally and return the changes as `(path, change)`.
+async fn recrawl(
+    crawler: &DefaultCrawler,
+    change: impl FnOnce(&mut CrawlRequest),
+) -> (CrawlChanges, Vec<(String, PageChange)>) {
+    let mut req = request("https://a.test/");
+    req.incremental = true;
+    change(&mut req);
+    let (job, _) = crawl(crawler, req).await;
+    let mut all = crawler.changes(&job.id, None, 2).await.unwrap();
+    while let Some(cursor) = all.next_cursor.take() {
+        let more = crawler.changes(&job.id, Some(&cursor), 2).await.unwrap();
+        all.pages.extend(more.pages);
+        all.next_cursor = more.next_cursor;
+    }
+    let path = |p: &ChangedPage| (url(&p.url).path().to_owned(), p.change);
+    let pages = all.pages.iter().map(path).collect();
+    (all, pages)
+}
+
+fn news() -> Arc<Web> {
+    Web::new([
+        (
+            "https://a.test/",
+            tagged("home", page(&["/same", "/new-text", "/gone", "/moved"])),
+        ),
+        ("https://a.test/same", tagged("same", page(&["/deep"]))),
+        ("https://a.test/deep", page(&[])),
+        ("https://a.test/new-text", tagged("1", reply("before"))),
+        ("https://a.test/gone", page(&[])),
+        ("https://a.test/moved", page(&[])),
+    ])
+}
+
+#[tokio::test]
+async fn an_incremental_crawl_reports_what_changed() {
+    use PageChange::{Changed, New, Removed, Same};
+    let web = news();
+    let crawler = crawler(&web);
+    let (first, pages) = recrawl(&crawler, |_| ()).await;
+    assert_eq!((first.previous, first.new), (None, 6));
+    assert!(pages.iter().all(|(_, change)| *change == New));
+
+    // The front page keeps its links, so `/gone` and `/moved` are asked for again.
+    set(&web, "https://a.test/new-text", tagged("2", reply("after")));
+    web.pages.lock().unwrap().remove("https://a.test/gone");
+    let moved = Reply {
+        final_url: Some("https://a.test/deep".into()),
+        ..page(&[])
+    };
+    set(&web, "https://a.test/moved", moved);
+    set(&web, "https://a.test/deep", page(&["/added"]));
+    set(&web, "https://a.test/added", page(&[]));
+    web.log.lock().unwrap().clear();
+    let (second, pages) = recrawl(&crawler, |_| ()).await;
+    assert_eq!(
+        pages,
+        [
+            ("/", Same),
+            ("/added", New),
+            ("/deep", Changed),
+            ("/gone", Removed),
+            ("/moved", Removed),
+            ("/new-text", Changed),
+            ("/same", Same),
+        ]
+        .map(|(path, change)| (path.to_owned(), change))
+    );
+    assert_eq!(
+        (
+            second.new,
+            second.same,
+            second.changed,
+            second.removed,
+            second.unchecked
+        ),
+        (1, 2, 2, 2, 0)
+    );
+    assert!(second.previous.is_some());
+    let conditional = |path: &str| {
+        let log = web.log.lock().unwrap();
+        let asked = log.iter().find(|(r, _)| r.url.path() == path).unwrap();
+        asked.0.headers.get("if-none-match").map(str::to_owned)
+    };
+    assert_eq!(conditional("/same").as_deref(), Some("same"));
+    assert_eq!(conditional("/new-text").as_deref(), Some("1"));
+    assert_eq!(conditional("/deep"), None, "its server gave no ETag");
+
+    let (third, _) = recrawl(&crawler, |_| ()).await;
+    assert_eq!(
+        (third.same, third.new + third.changed + third.removed),
+        (5, 0)
+    );
+}
+
+#[tokio::test]
+async fn unlinked_pages_are_visited_and_the_limit_leaves_pages_unchecked() {
+    let web = news();
+    let crawler = crawler(&web);
+    recrawl(&crawler, |_| ()).await;
+    set(&web, "https://a.test/", tagged("home2", page(&["/same"])));
+    web.pages.lock().unwrap().remove("https://a.test/gone");
+    let (all, pages) = recrawl(&crawler, |_| ()).await;
+    assert_eq!(
+        (all.same, all.changed, all.removed, all.unchecked),
+        (4, 1, 1, 0)
+    );
+    assert!(pages.contains(&("/gone".into(), PageChange::Removed)));
+
+    let (cut, _) = recrawl(&crawler, |r| r.limit = 2).await;
+    assert_eq!((cut.same, cut.removed, cut.unchecked), (2, 0, 3));
+}
+
+#[tokio::test]
+async fn an_unmodified_page_keeps_its_content_and_failures_are_no_removals() {
+    let web = news();
+    let crawler = crawler(&web);
+    recrawl(&crawler, |_| ()).await;
+    set(&web, "https://a.test/gone", status(500));
+    let mut req = request("https://a.test/");
+    req.incremental = true;
+    let (job, items) = crawl(&crawler, req).await;
+    let page = items["https://a.test/new-text"].result.as_ref().unwrap();
+    assert_eq!(
+        (page.status, page.page.markdown.as_deref()),
+        (200, Some("before"))
+    );
+    let changes = crawler.changes(&job.id, None, 100).await.unwrap();
+    assert_eq!((changes.removed, changes.unchecked), (0, 1));
+}
+
+#[tokio::test]
+async fn only_comparable_crawls_are_compared() {
+    let web = news();
+    let crawler = crawler(&web);
+    recrawl(&crawler, |_| ()).await;
+    let (other, _) = recrawl(&crawler, |r| r.scrape.extract.only_main_content = false).await;
+    assert_eq!(other.previous, None);
+
+    // With an account of its own, nothing of the public crawl may come back.
+    let cookie = |r: &mut CrawlRequest| r.scrape.headers.push("Cookie", "id=1");
+    recrawl(&crawler, cookie).await;
+    web.log.lock().unwrap().clear();
+    let (own, _) = recrawl(&crawler, cookie).await;
+    assert!(own.previous.is_some() && own.same == 6);
+    let log = web.log.lock().unwrap().clone();
+    assert!(
+        log.iter()
+            .all(|(r, _)| r.headers.get("if-none-match").is_none())
+    );
+
+    let (job, _) = crawl(&crawler, request("https://a.test/")).await;
+    let error = crawler.changes(&job.id, None, 10).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    let missing = crawler.changes("crawl_none", None, 10).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn sitemap_dates_only_set_the_order() {
+    let entry = |path: &str, day: &str| format!("<loc>https://a.test{path}</loc>{day}");
+    let web = Web::new([
+        ("https://a.test/", page(&[])),
+        ("https://a.test/a", page(&[])),
+        ("https://a.test/b", page(&[])),
+    ]);
+    let map = [
+        entry("/a", ""),
+        entry("/b", "<lastmod>2999-01-01</lastmod>"),
+    ]
+    .concat();
+    set(&web, "https://a.test/sitemap.xml", reply(map));
+    let crawler = crawler(&web);
+    let listed = |r: &mut CrawlRequest| r.ignore_sitemap = false;
+    recrawl(&crawler, listed).await;
+    let (cut, pages) = recrawl(&crawler, |r| {
+        listed(r);
+        r.limit = 2;
+    })
+    .await;
+    assert_eq!(pages[1].0, "/b", "said to be newer, so it goes first");
+    assert_eq!(cut.unchecked, 1);
+    let (all, _) = recrawl(&crawler, listed).await;
+    assert_eq!(all.same, 2, "the crawl before had two pages");
+    assert_eq!(all.new, 1);
+}
+
+#[tokio::test]
+async fn the_crawl_compared_with_is_not_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = news();
+    let crawler = builder(&web)
+        .data_dir(dir.path())
+        .resume(false)
+        .build()
+        .unwrap();
+    let mut req = request("https://a.test/");
+    req.incremental = true;
+    let (first, _) = crawl(&crawler, req.clone()).await;
+    set(&web, "https://a.test/deep", delayed(1, page(&[])));
+    let second = crawler.start(req).await.unwrap();
+    let store = open_store(&dir);
+    store.evict(Some(Duration::ZERO), None).await.unwrap();
+    assert!(store.job(&first.id).await.is_ok(), "still needed");
+    assert_eq!(
+        finished(&crawler, &second.id).await.status,
+        CrawlJobStatus::Completed
+    );
+    assert_eq!(crawler.changes(&second.id, None, 9).await.unwrap().same, 6);
+    store.evict(Some(Duration::ZERO), None).await.unwrap();
+    assert!(store.job(&first.id).await.is_err());
+    let left: i64 = open_db(&dir)
+        .query_row("SELECT COUNT(*) FROM crawl_stamps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+// --- elements and contacts --------------------------------------------------
+
+#[tokio::test]
+async fn images_attributes_and_contacts_come_from_the_whole_page() {
+    let body = r##"<main><h1 data-id="7">Hi</h1><img src="/a.png"><img src="/a.png">
+        <img src="data:image/png;base64,x"></main>
+        <footer><a href="mailto:Info@a.test">Mail</a> <a href="tel:+49301234567">Tel</a>
+        info2 (at) a.test <a href="/impressum">Impressum</a>
+        <a href="https://www.linkedin.com/company/acme">in</a></footer>"##;
+    let web = Web::new([("https://a.test/", reply(body))]);
+    let crawler = crawler(&web);
+    let mut req = ScrapeRequest::new(url("https://a.test/"));
+    let plain = crawler.scrape(req.clone()).await.unwrap().page;
+    assert!(plain.contacts.is_none() && plain.images.is_empty());
+
+    req.options.images = true;
+    req.options.contacts = true;
+    req.options.attributes = vec![AttributeQuery {
+        selector: "h1".into(),
+        attribute: "Data-Id".into(),
+    }];
+    let page = crawler.scrape(req.clone()).await.unwrap().page;
+    assert_eq!(page.images, ["https://a.test/a.png"]);
+    assert_eq!(page.attributes[0].values, ["7"]);
+    let contacts = page.contacts.unwrap();
+    assert_eq!(contacts.emails, ["info@a.test", "info2@a.test"]);
+    assert_eq!(contacts.phones, ["+49301234567"]);
+    assert_eq!(
+        contacts.imprint_url.as_deref(),
+        Some("https://a.test/impressum")
+    );
+    assert_eq!(contacts.socials[0].network, "linkedin");
+
+    req.options.attributes[0].selector = "h1[".into();
+    let before = web.fetched().len();
+    let error = crawler.scrape(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(web.fetched().len(), before, "refused before any request");
 }

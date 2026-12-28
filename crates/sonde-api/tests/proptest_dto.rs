@@ -3,7 +3,7 @@
 use proptest::{collection::vec, option, prelude::*};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use sonde_api::{browserbase::*, firecrawl::*, tavily::*};
+use sonde_api::{Unknown, browserbase::*, firecrawl::*, tavily::*};
 use sonde_proto::{HeaderList, RenderMode, SondeConfig, Viewport};
 use std::fmt::Debug;
 
@@ -25,7 +25,10 @@ fn formats() -> impl Strategy<Value = Option<Vec<FormatSpec>>> {
     ];
     let spec = (name, any::<bool>()).prop_map(|(n, object)| {
         if object {
-            FormatSpec::Object { kind: n.into() }
+            FormatSpec::Object {
+                kind: n.into(),
+                options: Unknown::default(),
+            }
         } else {
             FormatSpec::Name(n.into())
         }
@@ -46,7 +49,7 @@ prop_compose! {
     ) -> FirecrawlScrapeOptions {
         FirecrawlScrapeOptions {
             formats, only_main_content, include_tags, exclude_tags,
-            headers: headers.map(HeaderList), wait_for, timeout, solve_challenges,
+            headers: headers.map(HeaderList), wait_for: wait_for.map(WaitFor::Ms), timeout, solve_challenges,
             ..FirecrawlScrapeOptions::default()
         }
     }
@@ -135,6 +138,50 @@ proptest! {
     }
 
     #[test]
+    fn firecrawl_batch(hosts in vec(word(), 1..5), junk in vec("[a-z]{2,5}://", 0..3), options in scrape_options()) {
+        let mut urls: Vec<_> = hosts.iter().map(|h| format!("https://{h}.example/")).collect();
+        let good = urls.clone();
+        urls.extend(junk.iter().cloned());
+        let dto = FirecrawlBatchRequest {
+            urls, ignore_invalid_urls: Some(true), options,
+            ..FirecrawlBatchRequest::default()
+        };
+        // `ignoreInvalidURLs` is the one name with capitals in a row.
+        roundtrip(&dto)?;
+        let (out, invalid) = dto.to_crawl_request().expect("translate");
+        prop_assert_eq!(out.urls.iter().map(ToString::to_string).collect::<Vec<_>>(), good);
+        prop_assert_eq!(invalid, junk);
+    }
+
+    #[test]
+    fn any_option_is_known_or_refused(name in "[a-z]{3,10}", loud in any::<bool>()) {
+        let value = if loud { Value::from(1) } else { Value::Null };
+        let extra = |base: Value| {
+            let mut body = base;
+            body.as_object_mut().expect("object").entry(name.as_str()).or_insert(value.clone());
+            body
+        };
+        let known = ["url", "urls", "origin", "query", "limit", "tbs", "timeout", "integration",
+            "proxy", "profile", "render", "headers", "actions", "formats", "sources", "sitemap",
+            "delay", "prompt", "webhook", "search", "incremental", "viewport", "stealth", "proxies",
+            "location", "parsers"];
+        prop_assume!(!known.contains(&name.as_str()));
+        let site = serde_json::json!({ "url": "https://a.example/" });
+        let scrape: FirecrawlScrapeRequest = serde_json::from_value(extra(site.clone())).expect("dto");
+        prop_assert_eq!(scrape.to_scrape_request().is_err(), loud);
+        let crawl: FirecrawlCrawlRequest = serde_json::from_value(extra(site.clone())).expect("dto");
+        prop_assert_eq!(crawl.to_crawl_request().is_err(), loud);
+        let map: FirecrawlMapRequest = serde_json::from_value(extra(site)).expect("dto");
+        prop_assert_eq!(map.to_map_request().is_err(), loud);
+        let query = serde_json::json!({ "query": "q" });
+        let search: FirecrawlSearchRequest = serde_json::from_value(extra(query)).expect("dto");
+        prop_assert_eq!(search.to_search_requests().is_err(), loud);
+        let session: BrowserbaseCreateSession =
+            serde_json::from_value(extra(serde_json::json!({}))).expect("dto");
+        prop_assert_eq!(session.to_create_request(&SondeConfig::default()).is_err(), loud);
+    }
+
+    #[test]
     fn firecrawl_map(
         host in word(), search in option::of(word()), limit in any::<Option<usize>>(),
         include_subdomains in any::<Option<bool>>(), timeout in any::<Option<u64>>(),
@@ -171,9 +218,12 @@ proptest! {
         let dto = BrowserbaseCreateSession {
             project_id, timeout, keep_alive,
             browser_settings: Some(BrowserSettings {
-                context: context.map(|id| BrowserContext { id, persist: Some(true) }),
+                context: context.map(|id| BrowserContext {
+                    id, persist: Some(true), unknown: Unknown::default(),
+                }),
                 viewport,
                 advanced_stealth: None,
+                unknown: Unknown::default(),
             }),
             proxies: Some(Proxies::List(vec![ProxySpec::Parts(ProxyParts {
                 kind: Some("external".into()),

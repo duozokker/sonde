@@ -28,7 +28,12 @@ If it is not available, your host already has a code mode. Call the typed `sonde
 
 ## Browser sessions
 
-- Create a session, then act. Each action returns the new page state; use the `ref` values from the latest one.
+- Create a session, then act. A new page comes as text with refs, e.g. `[e12 button "Save" disabled]`. After that, each action returns only what changed. `snapshot` shows the whole page again.
+- A `ref` belongs to one element for good. "Not found" means the element is gone: take a snapshot.
+- On a long page, `find` returns the lines that contain a text, with their refs.
+- Dialogs are dismissed and reported. To accept one, call `answer_dialog` with `accept: true`, then repeat the action.
+- `upload` takes files from the session's upload folder only. Click the file button once to learn the folder.
+- A new tab becomes the active one. Use `list_tabs`, `switch_tab` and `close_tab` to move between them.
 - Close the session when you are done.
 - A `profile_id` keeps cookies and logins for next time.
 

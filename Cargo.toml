@@ -37,7 +37,7 @@ hex = "0.4"
 percent-encoding = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
@@ -60,8 +60,11 @@ dom_smoothie = "0.20"
 encoding_rs = "0.8"
 flate2 = "1"
 htmd = "0.8"
+# Pinned: they parse hostile files, so an update deserves a look.
+pdf-inspector = "=1.27.2"
 quick-xml = "0.43"
 scraper = "0.29"
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 # Storage
 rusqlite = { version = "0.44", features = ["bundled"] }

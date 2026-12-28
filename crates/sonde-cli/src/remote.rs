@@ -1,13 +1,17 @@
 //! `--remote` and `SONDE_URL`: the data commands over a daemon's `/api/*` routes.
 
-use crate::{Operation, RemoteRunner, Reply, ops::trim};
+use crate::{
+    Operation, RemoteRunner, Reply,
+    ops::{add_changes, cursor_of, trim},
+};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sonde_egress::DefaultEgressGuard;
 use sonde_fetch::WreqFetcher;
 use sonde_proto::{
-    BrowserProfile, CrawlJob, CrawlPage, EgressTrust, ErrorCode, FetchRequest, Fetcher, HttpMethod,
-    ProxyConfig, SondeError, SondeResult, Url, async_trait,
+    BrowserProfile, CrawlJob, CrawlJobStatus, CrawlPage, EgressTrust, ErrorCode, FetchRequest,
+    Fetcher, HttpMethod, ProxyConfig, SondeError, SondeResult, Url, async_trait,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -153,6 +157,7 @@ impl RemoteRunner for RestClient {
                 put_proxy(&mut body["scrape"], request.scrape.proxy.as_ref());
                 let mut job: CrawlJob = call.post(&["crawl"], body, DEFAULT_MS).await?;
                 let mut items = Vec::new();
+                let mut changes = None;
                 if wait {
                     while !job.status.is_terminal() {
                         tokio::time::sleep(POLL).await;
@@ -170,8 +175,22 @@ impl RemoteRunner for RestClient {
                         }
                         cursor = page.next_cursor;
                     }
+                    if request.incremental && job.status == CrawlJobStatus::Completed {
+                        loop {
+                            let next = cursor_of(changes.as_ref());
+                            let query: Vec<_> = next.iter().map(|c| ("cursor", &**c)).collect();
+                            let more = call.get(&["crawl", &job.id, "changes"], &query).await?;
+                            if !add_changes(&mut changes, more) {
+                                break;
+                            }
+                        }
+                    }
                 }
-                Reply::Crawl { job, items }
+                Reply::Crawl {
+                    job,
+                    items,
+                    changes,
+                }
             }
             Operation::SessionCreate(req) => {
                 let mut body = body_of(&req)?;
@@ -179,7 +198,13 @@ impl RemoteRunner for RestClient {
                 Reply::Session(call.post(&["sessions"], body, DEFAULT_MS).await?)
             }
             Operation::SessionList => Reply::Sessions(call.get(&["sessions"], &[]).await?),
-            Operation::SessionAct { id, request } => {
+            Operation::SessionAct { id, request, files } => {
+                for (name, content) in files {
+                    let content = BASE64_STANDARD.encode(content);
+                    let body = json!({ "name": name, "content_base64": content });
+                    let path = ["sessions", &id, "files"];
+                    let _: Value = call.post(&path, body, DEFAULT_MS).await?;
+                }
                 let path = ["sessions", &id, "act"];
                 Reply::Snapshot(call.post(&path, body_of(&request)?, DEFAULT_MS).await?)
             }

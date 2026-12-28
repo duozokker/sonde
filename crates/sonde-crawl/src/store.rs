@@ -4,13 +4,14 @@
 //! lease: only that one writes its pages, and another may [`Store::claim`] it once the
 //! lease has expired.
 
-use crate::scrape::is_credential_header;
+use crate::scrape::{Known, Scraped, Validators, is_credential_header};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use sonde_proto::{
-    CrawlItem, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest, ErrorCode, ProxyConfig,
-    ScrapeResponse, SondeError, SondeResult, new_id,
+    ChangedPage, CrawlChanges, CrawlItem, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest,
+    ErrorCode, PageChange, ProxyConfig, ScrapeResponse, SondeError, SondeResult, Url, new_id,
 };
 use std::{
     path::Path,
@@ -49,16 +50,33 @@ CREATE TABLE IF NOT EXISTS crawl_pages (
     UNIQUE (job_id, key)
 );
 CREATE INDEX IF NOT EXISTS crawl_pages_done ON crawl_pages (job_id, done_seq);
-CREATE TABLE IF NOT EXISTS scrape_cache (
+-- What incremental crawls know about a page, apart from its large result.
+CREATE TABLE IF NOT EXISTS crawl_stamps (
+    job_id        TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    depth         INTEGER NOT NULL,
+    landed_key    TEXT,          -- after redirects; NULL for a page that is gone
+    hash          TEXT,          -- of the Markdown; NULL for a page that is gone
+    etag          TEXT,
+    last_modified TEXT,
+    change        TEXT,          -- set once the crawl has completed
+    PRIMARY KEY (job_id, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS crawl_stamps_landed ON crawl_stamps (job_id, landed_key);
+-- Never used by a release: it had no bound in bytes.
+DROP TABLE IF EXISTS scrape_cache;
+CREATE TABLE IF NOT EXISTS page_cache (
     key       TEXT PRIMARY KEY,
     stored_ms INTEGER NOT NULL,
+    bytes     INTEGER NOT NULL,
     response  TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS scrape_cache_age ON scrape_cache (stored_ms);
+CREATE INDEX IF NOT EXISTS page_cache_age ON page_cache (stored_ms, bytes);
 ";
 
 /// Columns added after the first schema: table, name, definition, backfill.
-const ADDED_COLUMNS: [(&str, &str, &str, &str); 4] = [
+const ADDED_COLUMNS: [(&str, &str, &str, &str); 7] = [
     // Which store runs the job, and until when it may be presumed alive.
     ("crawl_jobs", "owner", "TEXT", ""),
     ("crawl_jobs", "lease_ms", "INTEGER NOT NULL DEFAULT 0", ""),
@@ -74,6 +92,11 @@ const ADDED_COLUMNS: [(&str, &str, &str, &str); 4] = [
     ),
     // What a finished page links to, while a shorter path to it may still turn up.
     ("crawl_pages", "links", "TEXT", ""),
+    // Of incremental crawls: what makes two of them comparable, the one before, and how
+    // many of its pages stayed unchecked.
+    ("crawl_jobs", "fingerprint", "TEXT", ""),
+    ("crawl_jobs", "previous", "TEXT", ""),
+    ("crawl_jobs", "unchecked", "INTEGER NOT NULL DEFAULT 0", ""),
 ];
 
 const JOB_COLUMNS: &str =
@@ -85,6 +108,10 @@ const SKIPPED: i64 = 2;
 
 /// Status of a job whose rows are being deleted. Never leaves this module.
 const DELETED: &str = "deleted";
+
+/// Holds for jobs that no unfinished crawl is being compared with.
+const NOT_NEEDED: &str = "id NOT IN (SELECT previous FROM crawl_jobs
+    WHERE status IN ('queued', 'running') AND previous IS NOT NULL)";
 
 /// How long a job stays with an owner that shows no sign of life.
 const LEASE: Duration = Duration::from_secs(60);
@@ -168,6 +195,29 @@ fn job_from(row: &Row<'_>) -> rusqlite::Result<CrawlJob> {
     })
 }
 
+fn parse_change(name: &str) -> PageChange {
+    match name {
+        "same" => PageChange::Same,
+        "changed" => PageChange::Changed,
+        "removed" => PageChange::Removed,
+        _ => PageChange::New,
+    }
+}
+
+/// Equal for crawls that would visit and extract the same pages of an unchanged site.
+fn fingerprint(request: &CrawlRequest, lost_secret: bool) -> SondeResult<String> {
+    let mut same = request.clone();
+    let plain = CrawlRequest::new(same.url.clone());
+    same.limit = plain.limit;
+    same.concurrency = plain.concurrency;
+    same.delay_ms = plain.delay_ms;
+    same.scrape.timeout_ms = plain.scrape.timeout_ms;
+    same.scrape.max_age_ms = plain.scrape.max_age_ms;
+    same.scrape.store_in_cache = plain.scrape.store_in_cache;
+    let text = encode(&(same, lost_secret))?;
+    Ok(hex::encode(Sha256::digest(text)))
+}
+
 /// A page that waits to be fetched.
 #[derive(Debug, Clone)]
 pub(crate) struct PageRow {
@@ -205,6 +255,63 @@ pub(crate) struct NewPage {
     pub depth: u32,
 }
 
+impl NewPage {
+    pub fn seed(key: String, url: &Url) -> Self {
+        Self {
+            key,
+            url: url.to_string(),
+            depth: 0,
+        }
+    }
+}
+
+/// What the next incremental crawl has to know about a page.
+#[derive(Debug, Clone)]
+pub(crate) enum Stamp {
+    Content {
+        landed_key: String,
+        hash: String,
+        validators: Validators,
+    },
+    /// Not there, or a redirect to another page.
+    Gone,
+}
+
+impl Stamp {
+    /// `None` when the answer says nothing about the page, such as a server error.
+    pub fn of(scraped: &Scraped, landed_key: String) -> Option<Self> {
+        match scraped.response.status {
+            200..=299 => {
+                let markdown = scraped.response.page.markdown.as_deref()?;
+                Some(Self::Content {
+                    landed_key,
+                    hash: hex::encode(Sha256::digest(markdown.trim())),
+                    validators: scraped.validators.clone(),
+                })
+            }
+            404 | 410 => Some(Self::Gone),
+            _ => None,
+        }
+    }
+
+    pub fn can_ask_again(&self) -> bool {
+        matches!(self, Self::Content { validators, .. } if !validators.is_empty())
+    }
+}
+
+/// The crawl an incremental one is compared with.
+pub(crate) struct Previous {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A page with content of an earlier incremental crawl.
+pub(crate) struct StampedPage {
+    pub url: String,
+    pub depth: u32,
+    pub landed_key: String,
+}
+
 /// Frontier changes that belong together: after a crash either all of them are there
 /// or none.
 #[derive(Default)]
@@ -212,6 +319,8 @@ pub(crate) struct Change {
     pub finished: Vec<(i64, PageRecord)>,
     /// Links to keep for a finished page, see [`PageState::Done`].
     pub links: Vec<(i64, Vec<String>)>,
+    /// Only of incremental crawls.
+    pub stamps: Vec<(i64, Stamp)>,
     /// Pages found on a shorter path, with their new depth.
     pub moved: Vec<(i64, u32)>,
     pub added: Vec<NewPage>,
@@ -221,6 +330,7 @@ impl Change {
     pub fn is_empty(&self) -> bool {
         self.finished.is_empty()
             && self.links.is_empty()
+            && self.stamps.is_empty()
             && self.moved.is_empty()
             && self.added.is_empty()
     }
@@ -231,6 +341,7 @@ pub(crate) struct StoredRequest {
     pub request: CrawlRequest,
     /// Credentials were only held in memory and are gone.
     pub lost_secret: bool,
+    pub previous: Option<Previous>,
 }
 
 #[derive(Clone)]
@@ -341,13 +452,13 @@ impl Store {
         }
     }
 
-    /// Insert a queued job with its seed page, leased to this store. Credentials are
+    /// Insert a queued job with its seed pages, leased to this store. Credentials are
     /// never written.
     pub async fn create_job(
         &self,
         job: CrawlJob,
         request: &CrawlRequest,
-        seed_key: String,
+        seeds: Vec<NewPage>,
     ) -> SondeResult<()> {
         let mut stored = request.clone();
         let headers_before = stored.scrape.headers.0.len();
@@ -365,13 +476,20 @@ impl Store {
                 proxy = Some(p.server());
             }
         }
+        let fingerprint = stored
+            .incremental
+            .then(|| fingerprint(&stored, lost_secret))
+            .transpose()?;
         let request = encode(&stored)?;
         let owner = self.owner.clone();
         self.write(move |tx| {
             tx.execute(
                 "INSERT INTO crawl_jobs
-                 (id, status, url, request, proxy, lost_secret, total, created_at, owner, lease_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
+                 (id, status, url, request, proxy, lost_secret, total, created_at, owner, lease_ms,
+                  fingerprint, previous)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                         (SELECT id FROM crawl_jobs WHERE fingerprint = ?11
+                          AND status = 'completed' ORDER BY seq DESC LIMIT 1))",
                 params![
                     job.id,
                     status_name(job.status),
@@ -379,16 +497,20 @@ impl Store {
                     request,
                     proxy,
                     lost_secret,
+                    seeds.len() as i64,
                     timestamp(job.created_at),
                     owner,
                     lease_end(),
+                    fingerprint,
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO crawl_pages (job_id, key, url, depth) VALUES (?1, ?2, ?3, 0)",
-                params![job.id, seed_key, job.url],
-            )
-            .map(drop)
+            let mut insert = tx.prepare(
+                "INSERT INTO crawl_pages (job_id, key, url, depth) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for page in &seeds {
+                insert.execute(params![job.id, page.key, page.url, page.depth])?;
+            }
+            Ok(())
         })
         .await
     }
@@ -467,17 +589,29 @@ impl Store {
         self.read(
             move |conn| {
                 conn.query_row(
-                    "SELECT request, proxy, lost_secret FROM crawl_jobs WHERE id = ?1",
+                    "SELECT request, proxy, lost_secret, previous,
+                            (SELECT created_at FROM crawl_jobs p WHERE p.id = j.previous)
+                     FROM crawl_jobs j WHERE id = ?1",
                     [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
             },
-            |(request, proxy, lost_secret): (String, Option<String>, bool)| {
+            |(request, proxy, lost_secret, previous, at): (
+                String,
+                Option<String>,
+                bool,
+                Option<String>,
+                Option<String>,
+            )| {
                 let mut request: CrawlRequest = decode(&request)?;
                 request.scrape.proxy = proxy.as_deref().map(ProxyConfig::parse).transpose()?;
                 Ok(StoredRequest {
                     request,
                     lost_secret,
+                    previous: previous.zip(at).map(|(id, at)| Previous {
+                        id,
+                        created_at: parse_time(&at),
+                    }),
                 })
             },
         )
@@ -598,12 +732,15 @@ impl Store {
         let (id, owner) = (id.to_owned(), self.owner.clone());
         let error = error.map(encode).transpose()?;
         self.write(move |tx| {
-            tx.execute(
+            let ended = tx.execute(
                 "UPDATE crawl_jobs SET status = ?3, finished_at = ?4, error = ?5
                  WHERE id = ?1 AND owner = ?2 AND status IN ('queued', 'running')",
                 params![id, owner, status_name(status), timestamp(Utc::now()), error],
-            )
-            .map(drop)
+            )?;
+            if ended == 1 && status == CrawlJobStatus::Completed {
+                compare(tx, &id)?;
+            }
+            Ok(())
         })
         .await
     }
@@ -619,6 +756,141 @@ impl Store {
             )
             .map(|changed| changed == 1)
         })
+        .await
+    }
+
+    /// The page `key` of the job `id`, if its server can be asked whether it changed.
+    pub async fn known_page(&self, id: &str, key: &str) -> SondeResult<Option<Known>> {
+        let (id, key) = (id.to_owned(), key.to_owned());
+        type Raw = (Option<String>, Option<String>, String, String);
+        self.read(
+            move |conn| {
+                // The validators of a redirected page belong to another URL.
+                conn.query_row(
+                    "SELECT s.etag, s.last_modified, p.result, p.links
+                     FROM crawl_stamps s JOIN crawl_pages p USING (job_id, key)
+                     WHERE s.job_id = ?1 AND s.key = ?2 AND s.landed_key = s.key
+                       AND (s.etag IS NOT NULL OR s.last_modified IS NOT NULL)
+                       AND p.result IS NOT NULL AND p.links IS NOT NULL",
+                    [&id, &key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+            },
+            |found: Option<Raw>| {
+                found
+                    .map(|(etag, last_modified, response, links)| {
+                        Ok(Known {
+                            validators: Validators {
+                                etag,
+                                last_modified,
+                            },
+                            response: decode(&response)?,
+                            links: decode(&links)?,
+                        })
+                    })
+                    .transpose()
+            },
+        )
+        .await
+    }
+
+    /// The pages with content of an incremental crawl.
+    pub async fn stamped_pages(&self, id: &str) -> SondeResult<Vec<StampedPage>> {
+        let id = id.to_owned();
+        self.read(
+            move |conn| {
+                conn.prepare(
+                    "SELECT url, depth, landed_key FROM crawl_stamps
+                     WHERE job_id = ?1 AND landed_key IS NOT NULL ORDER BY depth, key",
+                )?
+                .query_map([&id], |r| {
+                    Ok(StampedPage {
+                        url: r.get(0)?,
+                        depth: r.get(1)?,
+                        landed_key: r.get(2)?,
+                    })
+                })?
+                .collect()
+            },
+            Ok,
+        )
+        .await
+    }
+
+    /// The outcome of a completed incremental crawl, its pages after `cursor`.
+    pub async fn changes(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> SondeResult<CrawlChanges> {
+        let (id, after) = (id.to_owned(), cursor.unwrap_or_default().to_owned());
+        let limit = limit.clamp(1, 1000);
+        self.read(
+            move |conn| {
+                let Some(job) = read_job(conn, &id)? else {
+                    return Ok(Err(SondeError::not_found("crawl", &id)));
+                };
+                let (fingerprint, previous, unchecked): (Option<String>, Option<String>, i64) =
+                    conn.query_row(
+                        "SELECT fingerprint, previous, unchecked FROM crawl_jobs WHERE id = ?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                if fingerprint.is_none() {
+                    return Ok(Err(SondeError::invalid("the crawl was not incremental")
+                        .with_fix("Start it with `incremental: true`.")));
+                }
+                if job.status != CrawlJobStatus::Completed {
+                    return Ok(Err(SondeError::new(
+                        ErrorCode::Conflict,
+                        "only a completed crawl can be compared",
+                    )
+                    .with_fix("Wait until its status is `completed`.")));
+                }
+                let mut out = CrawlChanges {
+                    previous,
+                    unchecked: unchecked as usize,
+                    ..CrawlChanges::default()
+                };
+                let mut counts = conn.prepare(
+                    "SELECT change, COUNT(*) FROM crawl_stamps
+                     WHERE job_id = ?1 AND change IS NOT NULL GROUP BY change",
+                )?;
+                let mut rows = counts.query([&id])?;
+                while let Some(r) = rows.next()? {
+                    let count = r.get::<_, i64>(1)? as usize;
+                    *match parse_change(&r.get::<_, String>(0)?) {
+                        PageChange::New => &mut out.new,
+                        PageChange::Same => &mut out.same,
+                        PageChange::Changed => &mut out.changed,
+                        PageChange::Removed => &mut out.removed,
+                    } = count;
+                }
+                let mut pages: Vec<(String, ChangedPage)> = conn
+                    .prepare(
+                        "SELECT key, url, change FROM crawl_stamps
+                         WHERE job_id = ?1 AND change IS NOT NULL AND key > ?2
+                         ORDER BY key LIMIT ?3",
+                    )?
+                    .query_map(params![id, after, limit as i64 + 1], |r| {
+                        let page = ChangedPage {
+                            url: r.get(1)?,
+                            change: parse_change(&r.get::<_, String>(2)?),
+                        };
+                        Ok((r.get(0)?, page))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                if pages.len() > limit {
+                    pages.truncate(limit);
+                    out.next_cursor = pages.last().map(|(key, _)| key.clone());
+                }
+                out.pages = pages.into_iter().map(|(_, page)| page).collect();
+                Ok(Ok(out))
+            },
+            |found| found,
+        )
         .await
     }
 
@@ -697,7 +969,7 @@ impl Store {
             error: Option<String>,
         }
         // Results can be large: encode them neither here nor under the lock.
-        let (finished, links, moved, added) = blocking(move || {
+        let (finished, links, stamps, moved, added) = blocking(move || {
             let finished = change
                 .finished
                 .iter()
@@ -720,7 +992,7 @@ impl Store {
                 .iter()
                 .map(|(id, links)| Ok((*id, encode(links)?)))
                 .collect::<SondeResult<Vec<_>>>()?;
-            Ok((finished, links, change.moved, change.added))
+            Ok((finished, links, change.stamps, change.moved, change.added))
         })
         .await?;
 
@@ -761,6 +1033,28 @@ impl Store {
                 tx.execute(
                     "UPDATE crawl_pages SET links = ?2 WHERE id = ?1",
                     params![id, links],
+                )?;
+            }
+            for (id, stamp) in &stamps {
+                let (landed_key, hash, validators) = match stamp {
+                    Stamp::Content {
+                        landed_key,
+                        hash,
+                        validators,
+                    } => (Some(landed_key), Some(hash), Some(validators)),
+                    Stamp::Gone => (None, None, None),
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO crawl_stamps
+                     (job_id, key, url, depth, landed_key, hash, etag, last_modified)
+                     SELECT job_id, key, url, depth, ?2, ?3, ?4, ?5 FROM crawl_pages WHERE id = ?1",
+                    params![
+                        id,
+                        landed_key,
+                        hash,
+                        validators.and_then(|v| v.etag.as_ref()),
+                        validators.and_then(|v| v.last_modified.as_ref()),
+                    ],
                 )?;
             }
             for (id, depth) in &moved {
@@ -809,8 +1103,11 @@ impl Store {
                 && let Some(cutoff) = Utc::now().checked_sub_signed(age)
             {
                 tx.execute(
-                    "UPDATE crawl_jobs SET status = ?1
-                     WHERE status IN ('completed', 'failed', 'cancelled') AND finished_at < ?2",
+                    &format!(
+                        "UPDATE crawl_jobs SET status = ?1
+                         WHERE status IN ('completed', 'failed', 'cancelled')
+                           AND finished_at < ?2 AND {NOT_NEEDED}"
+                    ),
                     [DELETED, &timestamp(cutoff)],
                 )?;
             }
@@ -827,11 +1124,11 @@ impl Store {
                 return Ok(());
             }
             let finished: Vec<(i64, i64)> = tx
-                .prepare(
+                .prepare(&format!(
                     "SELECT seq, bytes FROM crawl_jobs
-                     WHERE status IN ('completed', 'failed', 'cancelled')
-                     ORDER BY finished_at, seq",
-                )?
+                     WHERE status IN ('completed', 'failed', 'cancelled') AND {NOT_NEEDED}
+                     ORDER BY finished_at, seq"
+                ))?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             for (seq, bytes) in finished {
@@ -876,7 +1173,7 @@ impl Store {
         self.read(
             move |conn| {
                 conn.query_row(
-                    "SELECT response FROM scrape_cache WHERE key = ?1 AND stored_ms > ?2",
+                    "SELECT response FROM page_cache WHERE key = ?1 AND stored_ms > ?2",
                     params![key, cutoff],
                     |r| r.get(0),
                 )
@@ -887,27 +1184,39 @@ impl Store {
         .await
     }
 
+    /// Also deletes the oldest copies while all together exceed `max_bytes`.
     pub async fn cache_put(
         &self,
         key: String,
         response: ScrapeResponse,
-        ttl: Duration,
-        max_entries: usize,
+        max_bytes: u64,
     ) -> SondeResult<()> {
         let text = blocking(move || encode(&response)).await?;
-        let cutoff = cutoff_ms(ttl);
+        let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
         self.write(move |tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO scrape_cache (key, stored_ms, response) VALUES (?1, ?2, ?3)",
-                params![key, now_ms(), text],
+                "INSERT OR REPLACE INTO page_cache (key, stored_ms, bytes, response)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![key, now_ms(), text.len() as i64, text],
             )?;
-            tx.execute("DELETE FROM scrape_cache WHERE stored_ms <= ?1", [cutoff])?;
             tx.execute(
-                "DELETE FROM scrape_cache WHERE key IN
-                 (SELECT key FROM scrape_cache ORDER BY stored_ms DESC LIMIT -1 OFFSET ?1)",
-                [max_entries as i64],
+                "DELETE FROM page_cache WHERE rowid IN (
+                     SELECT rowid FROM (
+                         SELECT rowid, SUM(bytes) OVER (ORDER BY stored_ms DESC, rowid DESC) AS used
+                         FROM page_cache)
+                     WHERE used > ?1)",
+                [max_bytes],
             )
             .map(drop)
+        })
+        .await
+    }
+
+    pub async fn cache_expire(&self, max_age: Duration) -> SondeResult<()> {
+        let cutoff = cutoff_ms(max_age);
+        self.write(move |tx| {
+            tx.execute("DELETE FROM page_cache WHERE stored_ms <= ?1", [cutoff])
+                .map(drop)
         })
         .await
     }
@@ -924,6 +1233,47 @@ async fn blocking<T: Send + 'static>(
 fn read_job(conn: &Connection, id: &str) -> rusqlite::Result<Option<CrawlJob>> {
     let sql = format!("SELECT {JOB_COLUMNS} FROM crawl_jobs WHERE id = ?1 AND status <> ?2");
     conn.query_row(&sql, [id, DELETED], job_from).optional()
+}
+
+/// Set how each page of the completed job `id` differs from the crawl before it.
+fn compare(tx: &Connection, id: &str) -> rusqlite::Result<()> {
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT previous FROM crawl_jobs WHERE id = ?1 AND fingerprint IS NOT NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    tx.execute(
+        "UPDATE crawl_stamps AS now SET change = COALESCE(
+             (SELECT CASE WHEN was.hash = now.hash THEN 'same' ELSE 'changed' END
+              FROM crawl_stamps was
+              WHERE was.job_id = ?2 AND was.landed_key = now.landed_key LIMIT 1),
+             'new')
+         WHERE job_id = ?1 AND landed_key IS NOT NULL",
+        params![id, previous],
+    )?;
+    // Gone, unless the page is still there under another URL.
+    tx.execute(
+        "UPDATE crawl_stamps AS now SET change = 'removed'
+         WHERE job_id = ?1 AND landed_key IS NULL AND EXISTS (
+             SELECT 1 FROM crawl_stamps was
+             WHERE was.job_id = ?2 AND was.landed_key IS NOT NULL
+               AND (was.landed_key = now.key OR was.key = now.key)
+               AND NOT EXISTS (SELECT 1 FROM crawl_stamps
+                               WHERE job_id = ?1 AND landed_key = was.landed_key))",
+        params![id, previous],
+    )?;
+    tx.execute(
+        "UPDATE crawl_jobs SET unchecked = MAX(0,
+             (SELECT COUNT(*) FROM crawl_stamps WHERE job_id = ?2 AND landed_key IS NOT NULL)
+             - (SELECT COUNT(*) FROM crawl_stamps
+                WHERE job_id = ?1 AND change IN ('same', 'changed', 'removed')))
+         WHERE id = ?1",
+        params![id, previous],
+    )
+    .map(drop)
 }
 
 /// Delete some pages of a deleted job, or the job once it has none. `false` when no such
@@ -956,6 +1306,7 @@ fn delete_step(tx: &Connection) -> rusqlite::Result<bool> {
         delete.execute([id])?;
     }
     if ids.is_empty() {
+        tx.execute("DELETE FROM crawl_stamps WHERE job_id = ?1", [&job])?;
         tx.execute("DELETE FROM crawl_jobs WHERE id = ?1", [&job])?;
     }
     Ok(true)

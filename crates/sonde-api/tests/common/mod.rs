@@ -36,6 +36,8 @@ pub struct Script {
     pub inner: Arc<dyn Crawler>,
     pub urls: Vec<(&'static str, Option<&'static str>)>,
     pub items: Vec<CrawlItem>,
+    /// What `list` returns.
+    pub jobs: Vec<CrawlJob>,
     /// Items per page, whatever the caller asks for.
     pub page_size: usize,
     /// How long a scrape of a path that starts with `/slow` takes.
@@ -87,7 +89,15 @@ impl Crawler for Script {
         })
     }
     async fn list(&self, limit: usize) -> SondeResult<Vec<CrawlJob>> {
-        self.inner.list(limit).await
+        Ok(self.jobs.iter().take(limit).cloned().collect())
+    }
+    async fn changes(&self, _: &str, cursor: Option<&str>, _: usize) -> SondeResult<CrawlChanges> {
+        Ok(CrawlChanges {
+            previous: Some("crawl_before".into()),
+            changed: 1,
+            next_cursor: cursor.map(Into::into),
+            ..CrawlChanges::default()
+        })
     }
     async fn pages(&self, _: &str, cursor: Option<&str>, limit: usize) -> SondeResult<CrawlPage> {
         let from: usize = cursor.map_or(0, |c| c.parse().expect("cursor"));
@@ -169,6 +179,9 @@ impl BrowserPool for Pool {
     fn subscribe(&self) -> broadcast::Receiver<SessionInfo> {
         self.inner.subscribe()
     }
+    async fn put_file(&self, id: &str, name: &str, content: Bytes) -> SondeResult<()> {
+        self.inner.put_file(id, name, content).await
+    }
     async fn act(&self, id: &str, req: PageActionRequest) -> SondeResult<PageSnapshot> {
         self.inner.act(id, req).await
     }
@@ -222,6 +235,7 @@ pub fn scripted(edit: impl FnOnce(&mut Script)) -> Router {
         inner: mock.crawler(),
         urls: Vec::new(),
         items: Vec::new(),
+        jobs: Vec::new(),
         page_size: usize::MAX,
         delay: Duration::ZERO,
     };

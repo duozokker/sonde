@@ -2,10 +2,10 @@
 //! daemon client are interchangeable.
 
 use sonde_proto::{
-    CrawlItem, CrawlJob, CrawlRequest, CreateSessionRequest, ExtractedPage, MapRequest,
-    MapResponse, PageActionRequest, PageSnapshot, ScrapeRequest, ScrapeResponse, SearchRequest,
-    SearchResponse, SessionInfo, SondeResult, SondeRuntime, TakeoverRequest, TakeoverTicket, Url,
-    async_trait,
+    Bytes, CrawlChanges, CrawlItem, CrawlJob, CrawlJobStatus, CrawlRequest, CreateSessionRequest,
+    ExtractedPage, MapRequest, MapResponse, PageActionRequest, PageSnapshot, ScrapeRequest,
+    ScrapeResponse, SearchRequest, SearchResponse, SessionInfo, SondeResult, SondeRuntime,
+    TakeoverRequest, TakeoverTicket, Url, async_trait,
 };
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ pub enum Operation {
     SessionAct {
         id: String,
         request: PageActionRequest,
+        /// Name and content, stored in the session first.
+        files: Vec<(String, Bytes)>,
     },
     SessionHandoff(TakeoverRequest),
     SessionClose {
@@ -45,6 +47,8 @@ pub enum Reply {
     Crawl {
         job: CrawlJob,
         items: Vec<CrawlItem>,
+        /// Of an incremental crawl that finished.
+        changes: Option<CrawlChanges>,
     },
     Map(MapResponse),
     Session(SessionInfo),
@@ -69,6 +73,21 @@ pub(crate) fn trim(mut item: CrawlItem, brief: bool) -> CrawlItem {
     item
 }
 
+pub(crate) fn cursor_of(changes: Option<&CrawlChanges>) -> Option<String> {
+    changes.and_then(|c| c.next_cursor.clone())
+}
+
+/// Append a page of changes. `false` after the last one.
+pub(crate) fn add_changes(all: &mut Option<CrawlChanges>, mut more: CrawlChanges) -> bool {
+    if let Some(known) = all.take() {
+        let new = std::mem::replace(&mut more.pages, known.pages);
+        more.pages.extend(new);
+    }
+    let left = more.next_cursor.is_some();
+    *all = Some(more);
+    left
+}
+
 pub(crate) async fn run_local(rt: &dyn SondeRuntime, op: Operation) -> SondeResult<Reply> {
     Ok(match op {
         Operation::Search(req) => Reply::Search(rt.search().search(&req).await?),
@@ -79,8 +98,10 @@ pub(crate) async fn run_local(rt: &dyn SondeRuntime, op: Operation) -> SondeResu
             brief,
         } => {
             let crawler = rt.crawler();
+            let incremental = request.incremental;
             let mut job = crawler.start(request).await?;
             let mut items = Vec::new();
+            let mut changes = None;
             if wait {
                 while !job.status.is_terminal() {
                     tokio::time::sleep(POLL).await;
@@ -98,13 +119,29 @@ pub(crate) async fn run_local(rt: &dyn SondeRuntime, op: Operation) -> SondeResu
                     }
                     cursor = page.next_cursor;
                 }
+                if incremental && job.status == CrawlJobStatus::Completed {
+                    loop {
+                        let next = cursor_of(changes.as_ref());
+                        let more = crawler.changes(&job.id, next.as_deref(), PAGE_BATCH);
+                        if !add_changes(&mut changes, more.await?) {
+                            break;
+                        }
+                    }
+                }
             }
-            Reply::Crawl { job, items }
+            Reply::Crawl {
+                job,
+                items,
+                changes,
+            }
         }
         Operation::Map(req) => Reply::Map(rt.crawler().map(req).await?),
         Operation::SessionCreate(req) => Reply::Session(rt.browser().create(req).await?),
         Operation::SessionList => Reply::Sessions(rt.browser().list().await?),
-        Operation::SessionAct { id, request } => {
+        Operation::SessionAct { id, request, files } => {
+            for (name, content) in files {
+                rt.browser().put_file(&id, &name, content).await?;
+            }
             Reply::Snapshot(rt.browser().act(&id, request).await?)
         }
         Operation::SessionHandoff(req) => Reply::Handoff(rt.takeover().request(req).await?),

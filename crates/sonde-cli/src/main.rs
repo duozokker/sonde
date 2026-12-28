@@ -16,6 +16,19 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == sonde_extract::WORKER_ARGUMENT)
+    {
+        return sonde_extract::run_worker();
+    }
+    // Still this very program after an update replaced the file.
+    let program = std::path::PathBuf::from("/proc/self/exe");
+    if program.exists() {
+        sonde_extract::use_worker(program);
+    } else if let Ok(program) = std::env::current_exe() {
+        sonde_extract::use_worker(program);
+    }
     // Logs go to stderr only: stdout carries results, JSON and MCP frames.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
