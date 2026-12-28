@@ -11,8 +11,8 @@ refused the direct request, or where the last column says so.
 |---|---|---|---|---|---|---|
 | YouTube | video, short | Description, chapters, views, likes, transcript | 2 of 3 | 3 of 3 | 0.9 s | Page data. The transcript needs the proxy |
 | YouTube | channel | Description, subscribers, last 30 videos | 3 of 3 | 3 of 3 | 0.8 s | Page data |
-| X | post | Text, author, date. No counts, no replies | 3 of 3 | 3 of 3 | 0.2 s | Official embed endpoint |
-| X | profile | A few posts, no follower count | 3 of 3 | 3 of 3 | 7.4 s | Chromium |
+| X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | 18 of 18 | 0.4 s | Public API of its web app, with a guest token |
+| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others | 15 of 15 | 15 of 15 | 1.3 s | The same |
 | LinkedIn | company | Address, size, industry, website, followers, up to 10 posts | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | person | Role, employers, education, followers | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
 | LinkedIn | post | Text, author, date, likes, number of comments | 3 of 3 | 3 of 3 | 0.7 s | Page data |
@@ -32,10 +32,10 @@ refused the direct request, or where the last column says so.
 | Trustpilot | company | Rating, 20 reviews without the names of their authors | 3 of 3 | 3 of 3 | 7.1 s | Chromium |
 | Kununu | company | Score, number of reviews, the page as Markdown | 0 of 3 | 3 of 3 | 11.2 s | Chromium, mostly needs the proxy |
 | XING | company | The page as Markdown | 3 of 3 | 3 of 3 | 0.6 s | Normal |
-| Reddit | post | **Title and author only** | 3 of 3 | 3 of 3 | 0.1 s | Official embed endpoint |
-| Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
+| Reddit | post | **Title and author.** Text, date, counts and comments when the archive Arctic Shift answers; it was down that day | 11 of 11 | 11 of 11 | 0.3 s | Official embed endpoint, archive |
+| Reddit | subreddit | Posts with counts and sometimes members, from an archive: each record names it and says how old its counts are. While Arctic Shift is down, 3 to 25 posts of the last front page the Internet Archive copied, hours to months old. About three communities a minute | 10 of 11 | 10 of 11 | 2.9 s | Archives. Reddit itself refuses servers and the proxy |
 
-Three pages per row are few, and platforms change without notice. Measure again with
+Three pages in most rows are few, and platforms change without notice. Measure again with
 `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`; the pages are in
 [bench/platforms/pages.txt](../bench/platforms/pages.txt).
 
@@ -61,8 +61,8 @@ Sonde says so instead of returning the login form: the scrape has the challenge
 signed in, or hand a session to a person who signs in. `refused` means that the site turns
 away the address of the server.
 
-Needs a login: X replies and search, LinkedIn search for people, private profiles
-everywhere, Instagram comments, Facebook groups and older posts.
+Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
+private profiles everywhere, Instagram comments, Facebook groups and older posts.
 
 ## Terms and personal data
 
