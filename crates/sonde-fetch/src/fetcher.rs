@@ -168,12 +168,14 @@ pub struct WreqFetcher {
 }
 
 /// What is known about the way to a host.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Wall {
     /// When it turned a direct request away.
     since: Option<Instant>,
     /// The fallback proxy to ask it through.
     proxy: usize,
+    /// Those it did not let in, the latest last.
+    refused: Vec<(usize, Instant)>,
 }
 
 struct CheckedRoute {
@@ -277,8 +279,7 @@ impl WreqFetcher {
             if got.is_ok() || answer.is_err() {
                 answer = got;
             }
-            proxy = (proxy + 1) % all.len();
-            self.update(host, |wall| wall.proxy = proxy);
+            proxy = self.after(host, proxy);
         }
         answer
     }
@@ -290,14 +291,30 @@ impl WreqFetcher {
         Wall {
             since: None,
             proxy: self.spread.hash_one(host) as usize % all,
+            refused: Vec::new(),
         }
+    }
+
+    /// The next proxy for a host that did not let this one in. Those it refused lately come
+    /// last.
+    fn after(&self, host: &str, refused: usize) -> usize {
+        let all = self.fallback_proxies.len();
+        self.update(host, |wall| {
+            let old = |(p, t): &(usize, Instant)| *p != refused && t.elapsed() < WALL_MEMORY;
+            wall.refused.retain(old);
+            wall.refused.push((refused, Instant::now()));
+            let mut others = (1..all).map(|step| (refused + step) % all);
+            let free = others.find(|p| wall.refused.iter().all(|(r, _)| r != p));
+            wall.proxy = free.unwrap_or(wall.refused[0].0);
+        });
+        self.wall(host).proxy
     }
 
     fn wall(&self, host: &str) -> Wall {
         let walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
         walled
             .get(host)
-            .copied()
+            .cloned()
             .unwrap_or_else(|| self.unknown(host))
     }
 
@@ -490,8 +507,7 @@ impl Fetcher for WreqFetcher {
                 // request into it.
                 if proxied {
                     self.guarded.renew(profile, age);
-                    let all = self.fallback_proxies.len().max(1);
-                    self.update(&host, |wall| wall.proxy = (wall.proxy + 1) % all);
+                    self.after(&host, self.wall(&host).proxy);
                 }
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
             })

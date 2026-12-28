@@ -344,7 +344,12 @@ impl MetaSearchEngine {
     pub fn with_engines(config: &SondeConfig, fetcher: Arc<dyn Fetcher>) -> MetaSearchBuilder {
         use EngineRole::{Fallback, Reference, Specialist, Web};
         let f = || Arc::clone(&fetcher);
+        // With more addresses the next try more likely comes from one that is let in.
+        let addresses = u32::try_from(config.fallback_proxies.len()).unwrap_or(u32::MAX);
+        let mut breaker = BreakerConfig::default();
+        breaker.block_backoff /= addresses.max(1);
         let mut b = Self::builder()
+            .breaker(breaker)
             .engine(
                 Arc::new(TonlineEngine::new(f())),
                 EngineProfile {

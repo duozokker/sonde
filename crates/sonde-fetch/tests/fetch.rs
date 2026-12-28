@@ -614,7 +614,7 @@ async fn a_blocked_fallback_proxy_gives_way_to_the_next() {
     let wall = Server::start(|_| Reply::new(403, "no")).await;
     let blocked = Server::start(tunnel_to(|_| Reply::new(403, "no"))).await;
     let open = Server::start(tunnel_to(|_| Reply::html("in"))).await;
-    let proxies = [&blocked, &open]
+    let proxies = [&blocked, &open, &blocked]
         .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
     let guard = TestGuard::with(&[("wall.test", wall.addr), ("form.test", wall.addr)]);
     let fetcher = WreqFetcher::new(guard, None)
