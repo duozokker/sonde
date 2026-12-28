@@ -125,7 +125,7 @@ fn keys(record: &Record) -> Vec<String> {
         .rev()
         .filter(char::is_ascii_digit)
         .collect();
-    let phone = digits.get(..7).map(String::from_iter);
+    let phone = digits.get(..9).map(String::from_iter);
     std::iter::once(record.url.clone()).chain(phone).collect()
 }
 
