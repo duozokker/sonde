@@ -208,6 +208,11 @@ impl Page<'_> {
             &[
                 (self.has("bm-verify"), 0.95, "body:bm-verify"),
                 (self.has("/_sec/cp_challenge"), 0.95, "body:cp_challenge"),
+                (
+                    AKAMAI_REFERENCE.is_match(self.raw),
+                    0.9,
+                    "body:akamai-reference",
+                ),
                 (denied && self.sets_cookie("_abck="), 0.9, "cookie:_abck"),
                 (denied && self.has("_abck"), 0.8, "body:_abck"),
                 (denied && self.has_word("akam/"), 0.8, "body:akam/"),
@@ -381,6 +386,11 @@ pattern!(
     r#"(?i-u)sitekey(?:["']?\s*[:=]\s*(?:"([0-9a-z_-]{8,100})"|'([0-9a-z_-]{8,100})')|=([0-9a-z_-]{8,100}))"#
 );
 // `render=explicit` is a mode, not a key, and is too short to match.
+// `0.668c655f.1798457696.98e6c0c`: edge server, seconds since 1970, request.
+pattern!(
+    AKAMAI_REFERENCE,
+    r"(?-u)\b[0-9]{1,2}\.[0-9a-f]{7,8}\.[0-9]{10}\.[0-9a-f]{5,8}\b"
+);
 pattern!(
     V3_KEY,
     r#"(?i-u)recaptcha/(?:api|enterprise)\.js\?[^"'>\s]{0,200}?render=([0-9a-z_-]{20,100})"#
@@ -709,6 +719,16 @@ mod tests {
         // Akamai sets the cookie on every normal response too.
         assert_eq!(with_headers(200, &cookie, &article("")).kind, None);
         assert_eq!(with_headers(503, &cookie, "down").kind, None);
+    }
+
+    #[test]
+    fn akamai_error_page_with_status_200() {
+        let page =
+            "<h1>Oops! Something went wrong</h1><p>error code: 0.668c655f.1798457696.98e6c0c</p>";
+        let got = html(200, page);
+        assert_eq!(got.kind, Akamai);
+        assert!(got.is_wall() && got.is_for_scripts());
+        assert_eq!(html(200, "<p>version 10.20.1798457696.1</p>").kind, None);
     }
 
     #[test]

@@ -107,6 +107,9 @@ fn default_fix(code: ErrorCode) -> &'static str {
         ChallengeBlocked | CaptchaFailed => {
             "Open the page in a browser session and hand it to the user, or use another source."
         }
+        LoginRequired => {
+            "Open a session with a saved profile that is signed in, or use another source."
+        }
         DnsFailed => "Check the host name for typos.",
         ConnectFailed | UpstreamFailed => "Retry once, then use another source.",
         ProxyFailed => "Retry once. If it fails again, ask the user to check the configured proxy.",

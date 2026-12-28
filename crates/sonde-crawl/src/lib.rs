@@ -39,6 +39,7 @@ pub use urls::{dedup_key, normalize_url};
 use dashmap::DashMap;
 use politeness::{HostLimiter, Slots};
 use scrape::{Pipeline, millis};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sonde_proto::{
     BrowserPool, ChallengeVerdict, CrawlChanges, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest,
@@ -443,9 +444,41 @@ fn reads_site(req: &ScrapeRequest) -> bool {
         && !o.contacts
 }
 
-fn from_records(req: &ScrapeRequest, records: Vec<Record>, started: Instant) -> ScrapeResponse {
-    let section = |r: &Record| format!("# {}\n\n{}", r.title, r.text);
-    let markdown = records.iter().map(section).collect::<Vec<_>>().join("\n\n");
+/// Heading, a line with what is known, then the text.
+fn section(record: &Record, level: &str) -> String {
+    fn plain(value: &Value) -> String {
+        match value {
+            Value::String(s) => s.clone(),
+            Value::Array(all) => all.iter().map(plain).collect::<Vec<_>>().join("; "),
+            other => other.to_string(),
+        }
+    }
+    let known = record
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", plain(v)));
+    let known: Vec<_> = [record.url.clone()]
+        .into_iter()
+        .chain(record.published_date.clone())
+        .chain(known)
+        .collect();
+    let (title, known) = (&record.title, known.join(" · "));
+    format!("{level} {title}\n\n{known}\n\n{}", record.text)
+        .trim_end()
+        .to_owned()
+}
+
+fn from_records(
+    req: &ScrapeRequest,
+    (source, records): (&str, Vec<Record>),
+    started: Instant,
+) -> ScrapeResponse {
+    let level = ["#"].into_iter().chain(std::iter::repeat("##"));
+    let sections = records
+        .iter()
+        .zip(level)
+        .map(|(r, level)| section(r, level));
+    let markdown = sections.collect::<Vec<_>>().join("\n\n");
     ScrapeResponse {
         page: ExtractedPage {
             url: req.url.to_string(),
@@ -455,6 +488,7 @@ fn from_records(req: &ScrapeRequest, records: Vec<Record>, started: Instant) -> 
             markdown: Some(markdown),
             charset: "utf-8".into(),
             records,
+            metadata: [("source".to_owned(), source.to_owned())].into(),
             ..ExtractedPage::default()
         },
         status: 200,
@@ -495,15 +529,22 @@ impl Crawler for DefaultCrawler {
             _ => None,
         };
         let response = match known {
-            Some(records) => from_records(&req, records, started),
+            Some(found) => from_records(&req, found, started),
             None => {
                 let spent = millis(queued.elapsed());
                 req.options.timeout_ms = millis(budget).saturating_sub(spent).max(1);
-                inner
+                let page = inner
                     .pipeline
-                    .scrape(req, false, None, slot)
-                    .await?
-                    .response
+                    .scrape(req.clone(), false, None, slot)
+                    .await?;
+                let sources = inner.sources.as_ref().filter(|_| reads_site(&req));
+                match sources.and_then(|s| s.parse(&req.url, &page.body)) {
+                    Some(found) => ScrapeResponse {
+                        rendered: page.response.rendered,
+                        ..from_records(&req, found, started)
+                    },
+                    None => page.response,
+                }
             }
         };
         if let Some((_, key)) = cached.filter(|_| store)

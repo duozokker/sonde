@@ -154,6 +154,11 @@ pub struct FetchRequest {
     /// through `fallback_proxy`; a form never is.
     #[serde(skip)]
     pub only_asks: bool,
+    /// Go through `SondeConfig::fallback_proxy` at once, for sites that refuse in a way
+    /// nobody can recognise in general. Without one, or with a proxy of its own, the
+    /// request goes its normal way.
+    #[serde(skip)]
+    pub via_fallback: bool,
     /// Not settable through JSON.
     #[serde(skip)]
     pub trust: EgressTrust,
@@ -182,6 +187,7 @@ impl FetchRequest {
             max_bytes: default_max_bytes(),
             max_redirects: default_max_redirects(),
             only_asks: false,
+            via_fallback: false,
             trust: EgressTrust::Untrusted,
         }
     }
@@ -258,6 +264,11 @@ impl ChallengeVerdict {
             self.kind,
             ChallengeKind::None | ChallengeKind::EmptySpaShell | ChallengeKind::LoginRequired
         )
+    }
+    /// A wall against clients without scripts, more than against addresses.
+    pub fn is_for_scripts(&self) -> bool {
+        matches!(self.kind, ChallengeKind::Anubis | ChallengeKind::AwsWaf)
+            || self.evidence.iter().any(|e| e == "body:akamai-reference")
     }
     /// Rendering in a real browser is the sensible next step.
     pub fn needs_browser(&self) -> bool {

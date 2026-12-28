@@ -15,7 +15,9 @@ use serde_json::{Map, Value};
 /// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
 ///   `website`, `lat`, `lon`, `rating`, `reviews`, `category`, `specialty` (of a
 ///   practice), `hours`
-/// - post: `author`, `author_url`, `likes`, `comments`, `views`
+/// - post: `author`, `author_url`, `likes`, `comments`, `shares`, `views`, `age` for a time
+///   only given as `2 days ago`, `transcript` with the language of the one in `text`
+/// - profile on a platform, with the topic `general`: `handle`, `followers`, `posts`, `website`
 /// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`,
 ///   `offers` (how many shops)
 /// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
@@ -56,5 +58,10 @@ pub trait Source: Send + Sync {
     /// sends the scrape down the normal path.
     async fn read(&self, _url: &Url, _http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         Err(SondeError::internal("this source does not read pages"))
+    }
+    /// The same from the page's own HTML, asked when `read` failed and the page was loaded,
+    /// perhaps by a browser. Empty when it holds nothing. Must not panic.
+    fn parse(&self, _url: &Url, _html: &str) -> Vec<Record> {
+        Vec::new()
     }
 }

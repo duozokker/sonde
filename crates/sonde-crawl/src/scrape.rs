@@ -8,7 +8,7 @@ use crate::{
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sonde_proto::{
-    BrowserPool, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
+    BrowserPool, Bytes, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
     ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
     ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
     SondeError, SondeResult,
@@ -37,6 +37,8 @@ pub(crate) struct Scraped {
     /// Every link on the page; only filled when discovery was asked for.
     pub links: Vec<PageLink>,
     pub final_url: Url,
+    /// As received, or as Chromium left it.
+    pub body: Bytes,
     pub retry_after: Option<Duration>,
     pub validators: Validators,
 }
@@ -168,8 +170,9 @@ impl Pipeline {
                 && self.browser.is_some()
                 && !remaining.is_zero();
             if escalate {
-                // The fetcher tried the fallback proxy already, so a wall is still there.
-                let rendered = if got.challenge.is_wall() {
+                // The fetcher tried the fallback proxy already, so a wall is still there. Where
+                // a browser often passes by itself, it need not pay for the proxy.
+                let rendered = if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
                     self.render(&url, &options, remaining, true).await
                 } else {
                     self.render_past_walls(&url, &options, remaining).await
@@ -241,6 +244,7 @@ impl Pipeline {
             },
             links,
             final_url,
+            body,
             retry_after,
             validators,
         })
@@ -371,6 +375,7 @@ impl Known {
                 })
                 .collect(),
             final_url,
+            body: Bytes::new(),
             retry_after: None,
             validators: self.validators,
         }

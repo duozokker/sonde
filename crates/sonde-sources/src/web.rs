@@ -38,7 +38,7 @@ pub(crate) fn parse(body: &[u8]) -> SondeResult<Value> {
         .map_err(|_| SondeError::new(ErrorCode::UpstreamFailed, "the answer is not JSON"))
 }
 
-fn good(got: FetchResponse) -> SondeResult<FetchResponse> {
+pub(crate) fn good(got: FetchResponse) -> SondeResult<FetchResponse> {
     match got.status {
         200..300 if !got.challenge.is_wall() => Ok(got),
         _ if got.challenge.is_wall() => Err(got.challenge.to_error()),

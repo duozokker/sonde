@@ -813,6 +813,43 @@ fn gallery(path: &str, _: &str) -> (String, String) {
     )
 }
 
+fn checked(path: &str, request: &str) -> (String, String) {
+    match path {
+        // Loads again once the first page has gone quiet, but before it is read.
+        "/" if !request.contains("passed=1") => html(
+            "<p>checking</p><script>document.cookie = 'passed=1';
+             setTimeout(() => location.reload(), 550)</script>",
+        ),
+        "/" => html("<title>x</title><script src=/slow.js></script><p>behind the check</p>"),
+        "/slow.js" => {
+            std::thread::sleep(Duration::from_millis(1500));
+            (String::new(), String::new())
+        }
+        _ => html(""),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_waits_for_the_page_behind_a_bot_check() {
+    let Some(w) = world(checked).await else {
+        return;
+    };
+    let request = RenderRequest {
+        url: Url::parse("http://shop.example/").unwrap(),
+        headers: HeaderList::default(),
+        profile: BrowserProfile::default(),
+        proxy: None,
+        wait_ms: 0,
+        timeout_ms: 30_000,
+        solve_challenges: false,
+        via_fallback: false,
+    };
+    let page = w.pool.render(request).await.unwrap();
+    let body = std::str::from_utf8(&page.body).unwrap();
+    assert!(body.contains("behind the check"), "{body}");
+    w.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn renders_leave_out_images_media_and_fonts() {
     let Some(w) = world(gallery).await else {

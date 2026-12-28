@@ -4,8 +4,8 @@ use crate::Unknown;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sonde_proto::{
-    AttributeQuery, AttributeValues, Contacts, ExtractFormat, PageLink, ScrapeOptions,
-    ScrapeResponse, SondeError, SondeResult, Viewport,
+    AttributeQuery, AttributeValues, ChallengeKind, Contacts, ExtractFormat, PageLink,
+    ScrapeOptions, ScrapeResponse, SondeError, SondeResult, Viewport,
 };
 use std::collections::BTreeMap;
 
