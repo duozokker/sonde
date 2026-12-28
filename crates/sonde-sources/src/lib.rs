@@ -49,15 +49,15 @@ impl Sources {
         if req.query.trim().is_empty() {
             return Err(SondeError::invalid("query is empty").with_fix("Pass a non-empty query."));
         }
-        let wanted = |s: &&Box<dyn Source>| {
-            s.topics().contains(&req.topic)
-                && (req.engines.is_empty() || req.engines.iter().any(|e| e == s.name()))
-        };
-        let asked = self.list.iter().filter(wanted).map(|s| async {
-            let answer = timeout(PATIENCE, s.find(req, &*self.http)).await;
-            let late = || Err(SondeError::timeout(s.name(), PATIENCE.as_millis() as u64));
-            (s.name(), answer.unwrap_or_else(|_| late()))
-        });
+        let asked = self
+            .list
+            .iter()
+            .filter(|s| wanted(s.as_ref(), req))
+            .map(|s| async {
+                let answer = timeout(PATIENCE, s.find(req, &*self.http)).await;
+                let late = || Err(SondeError::timeout(s.name(), PATIENCE.as_millis() as u64));
+                (s.name(), answer.unwrap_or_else(|_| late()))
+            });
         let mut response = SearchResponse {
             query: req.query.clone(),
             ..SearchResponse::default()
@@ -87,6 +87,11 @@ impl Sources {
         response.response_time_ms = started.elapsed().as_millis() as u64;
         Ok(response)
     }
+}
+
+fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
+    source.topics().contains(&req.topic)
+        && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
 }
 
 /// Takes the best of each source in turn. The same URL twice becomes one hit that keeps
