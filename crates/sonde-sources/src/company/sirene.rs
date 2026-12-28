@@ -1,7 +1,8 @@
 //! Every company in France, from the state's company search: with directors, size class,
 //! VAT number and often turnover. Free, no key.
 
-use super::{Ask, Value, api, ask, company, json, link, names, place, str_at, trade};
+use super::{Ask, Value, ask, company, names, trade};
+use crate::{place, web};
 use sonde_proto::{Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait};
 
 const PER_PAGE: usize = 25;
@@ -33,7 +34,7 @@ fn employees(class: &str) -> Option<&'static str> {
 fn parse(found: &Value, local: bool) -> Vec<Record> {
     let results = found["results"].as_array().into_iter().flatten();
     let record = |r: &Value| {
-        let open = |s: &&Value| str_at(s, "/etat_administratif") == "A";
+        let open = |s: &&Value| web::text(s, "/etat_administratif") == "A";
         // The search also finds firms by an office that closed long ago.
         let here = r["matching_etablissements"]
             .as_array()
@@ -42,37 +43,37 @@ fn parse(found: &Value, local: bool) -> Vec<Record> {
             .find(open);
         let office = if local { here? } else { &r["siege"] };
         let people = r["dirigeants"].as_array().into_iter().flatten();
-        let auditor = |p: &&Value| !str_at(p, "/qualite").contains("ommissaire");
+        let auditor = |p: &&Value| !web::text(p, "/qualite").contains("ommissaire");
         let people: Vec<String> = people
             .filter(auditor)
             .map(|p| {
-                format!("{} {}", str_at(p, "/prenoms"), str_at(p, "/nom"))
+                format!("{} {}", web::text(p, "/prenoms"), web::text(p, "/nom"))
                     .trim()
                     .to_owned()
             })
             .filter(|n| !n.is_empty())
             .collect();
-        let siren = str_at(r, "/siren");
+        let siren = web::text(r, "/siren");
         Some(company(
-            str_at(r, "/nom_complet"),
+            web::text(r, "/nom_complet"),
             &format!("https://annuaire-entreprises.data.gouv.fr/entreprise/{siren}"),
-            &[
-                ("address", str_at(office, "/adresse").into()),
-                ("postal_code", str_at(office, "/code_postal").into()),
-                ("city", str_at(office, "/libelle_commune").into()),
+            [
+                ("address", web::text(office, "/adresse").into()),
+                ("postal_code", web::text(office, "/code_postal").into()),
+                ("city", web::text(office, "/libelle_commune").into()),
                 ("country", "FR".into()),
                 ("register", format!("SIREN {siren}").into()),
                 ("vat_id", r["tva"][0].clone()),
                 ("managers", people.into()),
                 (
                     "industry",
-                    format!("NAF {}", str_at(r, "/activite_principale")).into(),
+                    format!("NAF {}", web::text(r, "/activite_principale")).into(),
                 ),
                 (
                     "employees",
-                    employees(str_at(r, "/tranche_effectif_salarie")).into(),
+                    employees(web::text(r, "/tranche_effectif_salarie")).into(),
                 ),
-                ("founded", str_at(r, "/date_creation").into()),
+                ("founded", web::text(r, "/date_creation").into()),
             ],
         ))
     };
@@ -92,7 +93,7 @@ impl Source for Sirene {
             return Ok(Vec::new());
         };
         let trade = trade::trade(&what);
-        let mut url = link(
+        let mut url = web::url(
             "https://recherche-entreprises.api.gouv.fr/search?etat_administratif=A&per_page=25",
         )?;
         match trade {
@@ -110,13 +111,17 @@ impl Source for Sirene {
                 return Ok(Vec::new());
             };
             if !place.is_country {
-                let mut geo =
-                    link("https://geo.api.gouv.fr/communes?boost=population&limit=1&fields=code")?;
-                geo.query_pairs_mut().append_pair("nom", &place.name);
-                let commune = json(http, api(geo)).await?;
+                let query = [
+                    ("nom", &*place.name),
+                    ("boost", "population"),
+                    ("limit", "1"),
+                    ("fields", "code"),
+                ];
+                let geo = web::with_query("https://geo.api.gouv.fr/communes", &query)?;
+                let commune = web::api(http, geo).await?;
                 local = true;
                 url.query_pairs_mut()
-                    .append_pair("code_commune", str_at(&commune, "/0/code"));
+                    .append_pair("code_commune", web::text(&commune, "/0/code"));
             }
         } else if trade.is_some() {
             return Ok(Vec::new());
@@ -125,7 +130,7 @@ impl Source for Sirene {
         for page in 1..=req.max_results.div_ceil(PER_PAGE).min(20) {
             let mut url = url.clone();
             url.query_pairs_mut().append_pair("page", &page.to_string());
-            let got = json(http, api(url)).await?;
+            let got = web::api(http, url).await?;
             found.extend(parse(&got, local));
             if got["total_pages"].as_u64().is_none_or(|n| n <= page as u64) {
                 break;

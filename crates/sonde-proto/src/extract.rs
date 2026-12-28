@@ -122,7 +122,8 @@ pub struct ExtractedPage {
     pub attributes: Vec<AttributeValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contacts: Option<Contacts>,
-    /// Filled when a [`Source`](crate::Source) knows the site.
+    /// From a [`Source`](crate::Source) that knows the site, or what the page itself states in
+    /// JSON-LD or microdata.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<crate::Record>,
     /// `og:*`, `twitter:*`, `canonical`, `lang`, …

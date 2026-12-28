@@ -1,6 +1,7 @@
 //! SEC EDGAR: companies listed in the United States.
 
-use super::{Ask, Value, ask, company, json, link, names, place, str_at, trade};
+use super::{Ask, Value, ask, company, names, trade};
+use crate::{place, web};
 use futures_util::future::join_all;
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait,
@@ -12,21 +13,21 @@ const MOST: usize = 5;
 pub(super) struct Edgar;
 
 fn parse(filer: &Value) -> Record {
-    let address = |name: &str| str_at(filer, &format!("/addresses/business/{name}")).to_owned();
-    let cik = str_at(filer, "/cik");
+    let address = |name: &str| web::text(filer, &format!("/addresses/business/{name}")).to_owned();
+    let cik = web::text(filer, "/cik");
     company(
-        str_at(filer, "/name"),
+        web::text(filer, "/name"),
         &format!("https://www.sec.gov/edgar/browse/?CIK={cik}"),
-        &[
-            ("website", str_at(filer, "/website").into()),
+        [
+            ("website", web::text(filer, "/website").into()),
             ("address", address("street1").into()),
             ("postal_code", address("zipCode").into()),
             ("city", address("city").into()),
             ("region", address("stateOrCountry").into()),
-            ("phone", str_at(filer, "/phone").into()),
+            ("phone", web::text(filer, "/phone").into()),
             ("register", format!("CIK {cik}").into()),
-            ("lei", str_at(filer, "/lei").into()),
-            ("industry", str_at(filer, "/sicDescription").into()),
+            ("lei", web::text(filer, "/lei").into()),
+            ("industry", web::text(filer, "/sicDescription").into()),
             ("tickers", filer["tickers"].clone()),
         ],
     )
@@ -54,23 +55,25 @@ impl Source for Edgar {
         {
             return Ok(Vec::new());
         }
-        let mut url = link("https://efts.sec.gov/LATEST/search-index")?;
-        url.query_pairs_mut().append_pair("keysTyped", &what);
-        let hits = json(http, FetchRequest::new(url)).await?;
+        let query = [("keysTyped", &*what)];
+        let url = web::with_query("https://efts.sec.gov/LATEST/search-index", &query)?;
+        let hits = web::json(http, FetchRequest::new(url)).await?;
         let hits = hits["hits"]["hits"].as_array().into_iter().flatten();
         // People who file as insiders have no ticker.
         let ids = hits
             .filter(|h| {
-                !str_at(h, "/_source/tickers").is_empty()
-                    && names(&what, str_at(h, "/_source/entity"))
+                !web::text(h, "/_source/tickers").is_empty()
+                    && names(&what, web::text(h, "/_source/entity"))
             })
-            .filter_map(|h| str_at(h, "/_id").parse::<u64>().ok())
+            .filter_map(|h| web::text(h, "/_id").parse::<u64>().ok())
             .take(req.max_results.min(MOST));
         let filers = ids.map(|id| async move {
-            let url = link(&format!(
+            let url = web::url(&format!(
                 "https://data.sec.gov/submissions/CIK{id:010}.json"
             ))?;
-            json(http, FetchRequest::new(url)).await.map(|f| parse(&f))
+            web::json(http, FetchRequest::new(url))
+                .await
+                .map(|f| parse(&f))
         });
         join_all(filers).await.into_iter().collect()
     }

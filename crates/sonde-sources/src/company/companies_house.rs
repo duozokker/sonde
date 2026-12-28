@@ -1,6 +1,7 @@
 //! Companies House, the British register, from its public search pages.
 
-use super::{Ask, ask, company, decoded, link, names, or_empty, place, re, text, trade, visible};
+use super::{Ask, ask, body, company, names, or_empty, re, trade, visible};
+use crate::{place, web};
 use regex::Regex;
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait,
@@ -30,9 +31,9 @@ fn parse(html: &str) -> Vec<Record> {
                 .lines()
                 .find(|l| l.contains("company") || l.contains("artnership"));
             company(
-                &decoded(&c[2]),
+                &web::plain(&c[2]),
                 &format!("{SITE}/company/{}", &c[1]),
-                &[
+                [
                     ("legal_form", form.filter(|f| !f.contains("(link")).into()),
                     ("address", address.into()),
                     (
@@ -72,9 +73,8 @@ impl Source for CompaniesHouse {
             if trade.is_some() {
                 return Ok(Vec::new());
             }
-            let mut url = link(&format!("{SITE}/search/companies"))?;
-            url.query_pairs_mut().append_pair("q", &what);
-            let mut found = parse(&text(http, FetchRequest::new(url)).await?);
+            let url = web::with_query(&format!("{SITE}/search/companies"), &[("q", &*what)])?;
+            let mut found = parse(&body(http, FetchRequest::new(url)).await?);
             found.retain(|r| names(&what, &r.title));
             return Ok(found);
         };
@@ -86,7 +86,7 @@ impl Source for CompaniesHouse {
         };
         let mut found = Vec::new();
         for page in 1..=req.max_results.div_ceil(20).min(10) {
-            let mut url = link(&format!("{SITE}/advanced-search/get-results?status=active"))?;
+            let mut url = web::url(&format!("{SITE}/advanced-search/get-results?status=active"))?;
             {
                 let mut query = url.query_pairs_mut();
                 match trade {
@@ -98,7 +98,7 @@ impl Source for CompaniesHouse {
                 }
                 query.append_pair("page", &page.to_string());
             }
-            let got = parse(&or_empty(text(http, FetchRequest::new(url)).await)?);
+            let got = parse(&or_empty(body(http, FetchRequest::new(url)).await)?);
             let last = got.len() < 20;
             found.extend(got);
             if last {

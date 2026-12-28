@@ -1,7 +1,8 @@
 //! Every company in the Swiss commercial register, from the federal open data service
 //! LINDAS. Its purpose clause makes trades searchable.
 
-use super::{Ask, Value, ask, company, form, json, link, names, place, sparql, str_at, words};
+use super::{Ask, Value, ask, company, form, names, sparql, trade, words};
+use crate::{place, web};
 use sonde_proto::{Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait};
 
 pub(super) struct Zefix;
@@ -52,12 +53,12 @@ fn parse(found: &Value) -> Vec<Record> {
         .into_iter()
         .flatten();
     rows.map(|row| {
-        let at = |name: &str| str_at(&row[name], "/value");
+        let at = |name: &str| web::text(&row[name], "/value");
         let uid = at("uid");
         let mut record = company(
             at("name"),
             &format!("https://www.zefix.ch/de/search/entity/list?name={uid}"),
-            &[
+            [
                 ("legal_form", at("form").into()),
                 ("address", at("street").into()),
                 ("postal_code", at("code").into()),
@@ -96,17 +97,17 @@ impl Source for Zefix {
         };
         let town = place.as_ref().filter(|p| !p.is_country).map(|p| &*p.name);
         // Swiss advisers call themselves trustees.
-        let what = match super::trade::trade(&what).map(|t| t.german) {
+        let what = match trade::trade(&what).map(|t| t.german) {
             Some("Steuerberater" | "Wirtschaftsprüfer") => "treuhand",
             Some(german) => german.trim_end_matches("en"),
             None => &what,
         };
         let query = query(what, town, req.max_results.min(1000));
         let req = form(
-            sparql(link("https://lindas.admin.ch/query")?),
+            sparql(web::url("https://lindas.admin.ch/query")?),
             [("query", &*query)],
         );
-        let mut found = parse(&json(http, req).await?);
+        let mut found = parse(&web::json(http, req).await?);
         if place.is_none() {
             // "Kappler" is no answer to "Apple".
             found.retain(|r| names(what, &r.title));

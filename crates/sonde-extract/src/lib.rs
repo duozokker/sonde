@@ -309,6 +309,8 @@ impl DefaultExtractor {
         if wants(ExtractFormat::Links) {
             out.links = page::links(&doc, &base);
         }
+        out.records =
+            sonde_sources::structured::records(&cleaned.html, &cleaned.json_ld, &req.final_url);
         out.title = head.title;
         out.description = head.description;
         if wants(ExtractFormat::Metadata) {

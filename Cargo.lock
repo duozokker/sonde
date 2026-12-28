@@ -3049,6 +3049,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sonde-proto",
+ "sonde-sources",
  "tempfile",
  "tracing",
  "url",
@@ -3140,9 +3141,12 @@ name = "sonde-sources"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "futures-util",
+ "htmd",
  "proptest",
  "regex",
+ "scraper",
  "serde_json",
  "sonde-proto",
  "tokio",

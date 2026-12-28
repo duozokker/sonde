@@ -2,7 +2,8 @@
 //! Membership is mandatory for trades and crafts; professions have chambers of their own.
 //! The first 50 of a town.
 
-use super::{Ask, ask, company, decoded, place, re, text, trade};
+use super::{Ask, ask, body, company, re, trade};
+use crate::{place, web};
 use regex::Regex;
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
@@ -23,10 +24,9 @@ fn parse(html: &str) -> Vec<Record> {
         LazyLock::new(|| re(r#"(?s)<div class="street"[^>]*>(.*?)</div>"#));
     static TOWN: LazyLock<Regex> =
         LazyLock::new(|| re(r#"(?s)<div class="place"[^>]*>\s*(\d{4})(.*?)</div>"#));
-    let clean = |s: &str| decoded(s).split_whitespace().collect::<Vec<_>>().join(" ");
     let read = |article: &str| {
         let title = TITLE.captures(article)?;
-        let name = clean(&title[2]);
+        let name = web::plain(&title[2]);
         let contact = |kind: &str| {
             let found = LINK.captures_iter(article).find(|c| &c[2] == kind)?;
             let value = found[1]
@@ -38,17 +38,17 @@ fn parse(html: &str) -> Vec<Record> {
         Some(company(
             &name,
             &format!("{SITE}{}", &title[1]),
-            &[
+            [
                 ("website", contact("url").into()),
                 ("email", contact("email").into()),
                 ("phone", contact("telephone").into()),
                 ("legal_form", super::legal_form(&name).into()),
                 (
                     "address",
-                    STREET.captures(article).map(|c| clean(&c[1])).into(),
+                    STREET.captures(article).map(|c| web::plain(&c[1])).into(),
                 ),
                 ("postal_code", town.as_ref().map(|c| c[1].to_owned()).into()),
-                ("city", town.as_ref().map(|c| clean(&c[2])).into()),
+                ("city", town.as_ref().map(|c| web::plain(&c[2])).into()),
                 ("country", "AT".into()),
             ],
         ))
@@ -79,11 +79,11 @@ impl Source for Wko {
             return Ok(Vec::new());
         };
         let what = trade::trade(&what).map_or(&*what, |t| t.german);
-        let mut url = super::link(SITE)?;
+        let mut url = web::url(SITE)?;
         url.path_segments_mut()
             .map_err(|()| SondeError::internal("no path"))?
             .extend([&*what.to_lowercase(), &*place.name.to_lowercase(), ""]);
-        Ok(parse(&text(http, FetchRequest::new(url)).await?))
+        Ok(parse(&body(http, FetchRequest::new(url)).await?))
     }
 }
 

@@ -2,9 +2,8 @@
 //! everyone who may call themselves one, so its lists are complete. Its robots.txt keeps the
 //! detail pages for people; they are linked, never fetched.
 
-use super::{
-    Ask, ask, company, decoded, form, gather, link, openstreetmap, place, re, text, trade, words,
-};
+use super::{Ask, ask, body, company, decoded, form, gather, re, trade, words};
+use crate::{openstreetmap, place, web};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use regex::Regex;
 use sonde_proto::{
@@ -111,7 +110,7 @@ fn practices(entries: Vec<Entry>) -> Vec<Record> {
                 let record = company(
                     &firm,
                     &entry.url,
-                    &[
+                    [
                         ("legal_form", super::legal_form(&firm).into()),
                         ("address", street.into()),
                         ("postal_code", code.into()),
@@ -143,8 +142,11 @@ async fn page(http: &dyn Fetcher, name: &str, city: &str, code: &str) -> SondeRe
         ("ortFilter", city),
         ("plzFilter", code),
     ];
-    let req = form(FetchRequest::new(link(&format!("{SITE}?lang=de"))?), fields);
-    Ok(parse(&text(http, req).await?))
+    let req = form(
+        FetchRequest::new(web::url(&format!("{SITE}?lang=de"))?),
+        fields,
+    );
+    Ok(parse(&body(http, req).await?))
 }
 
 #[async_trait]

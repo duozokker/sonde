@@ -2,7 +2,8 @@
 //! industry and head office. Asked through the open QLever service of the University of
 //! Freiburg, because Wikimedia's own turns away clients that name no contact.
 
-use super::{Ask, Value, ask, company, json, link, sparql, str_at};
+use super::{Ask, Value, ask, company, sparql};
+use crate::web;
 use sonde_proto::{
     Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, Url, async_trait,
 };
@@ -37,7 +38,7 @@ fn parse(found: &Value, site: &Url) -> Option<Record> {
         .into_iter()
         .flatten()
     {
-        let at = |name: &str| str_at(&row[name], "/value");
+        let at = |name: &str| web::text(&row[name], "/value");
         let value = ["en", "mul", "v"]
             .into_iter()
             .map(at)
@@ -65,7 +66,7 @@ fn parse(found: &Value, site: &Url) -> Option<Record> {
             "http://www.wikidata.org/entity/",
             "https://www.wikidata.org/wiki/",
         ),
-        &[
+        [
             ("website", site.origin().ascii_serialization().into()),
             ("legal_form", one("P1454").into()),
             ("city", one("P159").into()),
@@ -94,12 +95,12 @@ impl Source for Wikidata {
         let Ask::Site(site) = ask(req) else {
             return Ok(Vec::new());
         };
-        let mut url = link("https://qlever.dev/api/wikidata")?;
-        url.query_pairs_mut().append_pair("query", &query(&site));
+        let query = [("query", &*query(&site))];
+        let url = web::with_query("https://qlever.dev/api/wikidata", &query)?;
         let mut req = sparql(url);
         // The imprint is there by then, and this only adds to it.
         req.timeout_ms = 5_000;
-        let found = json(http, req).await?;
+        let found = web::json(http, req).await?;
         Ok(parse(&found, &site).into_iter().collect())
     }
 }

@@ -1,7 +1,8 @@
 //! GLEIF, the global register of legal entity identifiers: three million companies with
 //! their legal name, address and register number. Free, CC0.
 
-use super::{Ask, Value, api, ask, company, json, link, names, place, str_at, words};
+use super::{Ask, Value, ask, company, names, trade, words};
+use crate::{place, web};
 use sonde_proto::{Fetcher, Record, SearchRequest, SearchTopic, SondeResult, Source, async_trait};
 
 const API: &str = "https://api.gleif.org/api/v1/lei-records";
@@ -13,29 +14,32 @@ fn parse(found: &Value) -> Vec<Record> {
     records
         .map(|r| {
             let entity = &r["attributes"]["entity"];
-            let at = |pointer: &str| -> Value { str_at(entity, pointer).into() };
+            let at = |pointer: &str| -> Value { web::text(entity, pointer).into() };
             let street = entity["legalAddress"]["addressLines"]
                 .as_array()
                 .into_iter()
                 .flatten();
             let street: Vec<_> = street.filter_map(Value::as_str).collect();
-            let lei = str_at(r, "/id");
+            let lei = web::text(r, "/id");
             company(
-                str_at(entity, "/legalName/name"),
+                web::text(entity, "/legalName/name"),
                 &format!("https://search.gleif.org/#/record/{lei}"),
-                &[
+                [
                     ("lei", lei.into()),
                     (
                         "legal_form",
-                        super::legal_form(str_at(entity, "/legalName/name")).into(),
+                        super::legal_form(web::text(entity, "/legalName/name")).into(),
                     ),
                     ("address", street.join(", ").into()),
                     ("postal_code", at("/legalAddress/postalCode")),
                     ("city", at("/legalAddress/city")),
                     ("country", at("/legalAddress/country")),
                     ("register", at("/registeredAs")),
-                    ("founded", str_at(entity, "/creationDate").get(..10).into()),
-                    ("status", str_at(entity, "/status").to_lowercase().into()),
+                    (
+                        "founded",
+                        web::text(entity, "/creationDate").get(..10).into(),
+                    ),
+                    ("status", web::text(entity, "/status").to_lowercase().into()),
                 ],
             )
         })
@@ -48,11 +52,9 @@ pub(super) async fn by_register(http: &dyn Fetcher, name: &str, register: &str) 
     let start = ["HRB", "HRA", "GnR", "PR", "VR", "FN"]
         .iter()
         .find_map(|k| register.find(k))?;
-    let mut url = link(API).ok()?;
     let number = register[start..].trim_start_matches("FN ");
-    url.query_pairs_mut()
-        .append_pair("filter[entity.registeredAs]", number);
-    let found = parse(&json(http, api(url)).await.ok()?);
+    let url = web::with_query(API, &[("filter[entity.registeredAs]", number)]).ok()?;
+    let found = parse(&web::api(http, url).await.ok()?);
     found
         .into_iter()
         .find(|r| words(&r.title).first() == words(name).first())
@@ -70,10 +72,10 @@ impl Source for Gleif {
         let Ask::Named { what, place: town } = ask(req) else {
             return Ok(Vec::new());
         };
-        if super::trade::trade(&what).is_some() {
+        if trade::trade(&what).is_some() {
             return Ok(Vec::new());
         }
-        let mut url = link(API)?;
+        let mut url = web::url(API)?;
         url.query_pairs_mut()
             .append_pair("filter[entity.names]", &what)
             .append_pair("page[size]", &req.max_results.clamp(10, 100).to_string());
@@ -90,7 +92,7 @@ impl Source for Gleif {
                     .append_pair("filter[entity.legalAddress.city]", &place.name);
             }
         }
-        let mut found = parse(&json(http, api(url)).await?);
+        let mut found = parse(&web::api(http, url).await?);
         found.retain(|r| names(&what, &r.title));
         // The company itself before its funds and subsidiaries.
         found.sort_by_key(|r| words(&r.title).len());

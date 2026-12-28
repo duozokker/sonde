@@ -3,7 +3,18 @@
 //! One file per source, listed in [`Sources::new`]. `search` asks the sources of a topic,
 //! `scrape` asks the one that knows the site.
 
+mod arbeitsagentur;
+mod ats;
 mod company;
+mod google_ads;
+mod google_maps;
+mod idealo;
+mod linkedin_jobs;
+mod openstreetmap;
+mod place;
+mod shopify;
+pub mod structured;
+mod web;
 
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -30,7 +41,17 @@ pub struct Sources {
 impl Sources {
     /// `web` answers the topics that are plain web search.
     pub fn new(http: Arc<dyn Fetcher>, web: Arc<dyn SearchEngine>) -> Self {
-        let list = company::sources();
+        let mut list: Vec<Box<dyn Source>> = vec![
+            Box::new(arbeitsagentur::Arbeitsagentur),
+            Box::new(linkedin_jobs::LinkedInJobs),
+            Box::new(ats::Ats),
+            Box::new(google_maps::GoogleMaps),
+            Box::new(openstreetmap::OpenStreetMap),
+            Box::new(google_ads::GoogleAds),
+            Box::new(idealo::Idealo),
+            Box::new(shopify::Shopify),
+        ];
+        list.extend(company::sources());
         Self { list, http, web }
     }
 
@@ -99,9 +120,26 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
         && (req.engines.is_empty() || req.engines.iter().any(|e| e == source.name()))
 }
 
-/// Takes the best of each source in turn. The same URL twice becomes one hit that keeps
-/// the first value of every field, and so does the same firm under two URLs: the others
-/// are listed in its field `also_at`.
+/// What two sources call the same thing by: its URL, a firm also by its name and postal code,
+/// and a place by its phone number, whatever way the country code is written.
+fn keys(record: &Record) -> Vec<String> {
+    let phone = record.fields.get("phone").and_then(|p| p.as_str());
+    let phone = phone.filter(|_| record.topic == SearchTopic::Place);
+    let digits: Vec<_> = phone
+        .unwrap_or_default()
+        .chars()
+        .rev()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let phone = digits.get(..9).map(String::from_iter);
+    std::iter::once(record.url.clone())
+        .chain(phone)
+        .chain(firm(record))
+        .collect()
+}
+
+/// Takes the best of each source in turn. The same thing twice becomes one hit that keeps
+/// the first value of every field, and lists the other URLs in `also_at`.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     let mut ranked: Vec<_> = lists
         .into_iter()
@@ -115,15 +153,11 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             engine: name.to_owned(),
             rank,
         };
-        let firm = firm(&record);
-        let same = known.get(&record.url);
-        let same = same.or_else(|| known.get(firm.as_ref()?)).copied();
-        let i = same.unwrap_or(hits.len());
-        known.entry(record.url.clone()).or_insert(i);
-        if let Some(firm) = firm {
-            known.entry(firm).or_insert(i);
-        }
-        if let Some(hit) = hits.get_mut(i) {
+        let keys = keys(&record);
+        let same = keys.iter().find_map(|k| known.get(k)).copied();
+        known.extend(keys.into_iter().map(|k| (k, same.unwrap_or(hits.len()))));
+        if let Some(i) = same {
+            let hit = &mut hits[i];
             for (key, value) in record.fields {
                 match (hit.fields.get_mut(&key), value) {
                     // The staff of one firm may be spread over several entries.
@@ -169,8 +203,9 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     hits
 }
 
-/// Name and postal code of a company or place, the same however a directory spells it:
-/// "Albrecht Lutz Steuerberater" is "Dr. Lutz Albrecht". `None` when either is missing.
+/// Name and postal code of a company or place, and the house number of a place, the same however
+/// a directory spells them: "Albrecht Lutz Steuerberater" is "Dr. Lutz Albrecht". `None` when one
+/// is missing.
 fn firm(record: &Record) -> Option<String> {
     const TITLES: [&str; 9] = [
         "dr",
@@ -201,10 +236,19 @@ fn firm(record: &Record) -> Option<String> {
         name.retain(|w| plain(&w));
     }
     name.sort();
+    // A chain may have two branches there, but not in the same house.
+    let house = record.fields.get("address").and_then(|a| a.as_str());
+    let house = house.filter(|_| topic == SearchTopic::Place);
+    let house: String = house
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     let fits = matches!(topic, SearchTopic::Company | SearchTopic::Place)
+        && (topic == SearchTopic::Company || !house.is_empty())
         && !name.is_empty()
         && !code.is_empty();
-    fits.then(|| format!("{topic:?} {} {code}", name.join(" ")))
+    fits.then(|| format!("{topic:?} {} {code} {house}", name.join(" ")))
 }
 
 #[async_trait]

@@ -1,7 +1,8 @@
 //! The German commercial register. The portal has no API; the form flow and the shape of a
 //! result row follow handelsregister-cli (MIT, Copyright 2026 Despot Bitschnau).
 
-use super::{Ask, ask, company, decoded, form, names, place, re, send, text, trade, visible};
+use super::{Ask, ask, body, company, decoded, form, names, re, trade, visible};
+use crate::{place, web};
 use regex::Regex;
 use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult,
@@ -53,7 +54,7 @@ fn parse(html: &str) -> Vec<Record> {
         Some(company(
             name,
             &format!("{SEARCH}#{}", entry.replace(' ', "-")),
-            &[
+            [
                 ("legal_form", super::legal_form(name).into()),
                 ("city", seat.into()),
                 ("country", "DE".into()),
@@ -107,12 +108,12 @@ impl Source for Handelsregister {
             }
         }
         self.admit(Instant::now())?;
-        let url = super::link(SEARCH)?;
+        let url = web::url(SEARCH)?;
         let mut start = FetchRequest::new(url.clone());
         // Its results are in the language of the visitor.
         start.headers.push("accept-language", "de");
         let mut search = start.clone();
-        let start = send(http, start).await?;
+        let start = web::good(http.fetch(start).await?)?;
         let cookies: Vec<_> = start
             .headers
             .get_all("set-cookie")
@@ -137,7 +138,7 @@ impl Source for Handelsregister {
             ("form:btnSuche", ""),
             ("javax.faces.ViewState", &*state),
         ];
-        let mut found = parse(&text(http, form(search, fields)).await?);
+        let mut found = parse(&body(http, form(search, fields)).await?);
         found.sort_by_key(|r| (!names(&what, &r.title), r.title.len()));
         Ok(found)
     }

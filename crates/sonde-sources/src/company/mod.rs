@@ -7,21 +7,21 @@ mod gleif;
 mod handelsregister;
 mod imprint;
 mod ksw;
-mod openstreetmap;
-mod place;
 mod sirene;
 mod tax_advisers;
-mod trade;
+pub(crate) mod trade;
 mod wikidata;
 mod wko;
 mod zefix;
 
+use crate::web;
 use futures_util::{Stream, StreamExt};
 use regex::Regex;
+use scraper::Html;
 use serde_json::Value;
 use sonde_proto::{
-    BrowserProfile, ChallengeVerdict, FetchRequest, FetchResponse, Fetcher, HttpMethod, Record,
-    SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url,
+    BrowserProfile, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic,
+    SondeResult, Source, Url,
 };
 use std::{sync::LazyLock, time::Duration};
 use tokio::time::{Instant, timeout_at};
@@ -37,7 +37,6 @@ pub(crate) fn sources() -> Vec<Box<dyn Source>> {
         Box::new(companies_house::CompaniesHouse),
         Box::new(handelsregister::Handelsregister::default()),
         Box::new(dasoertliche::DasOertliche),
-        Box::new(openstreetmap::OpenStreetMap),
         Box::new(gleif::Gleif),
         Box::new(edgar::Edgar),
         Box::new(wikidata::Wikidata),
@@ -46,14 +45,14 @@ pub(crate) fn sources() -> Vec<Box<dyn Source>> {
 
 /// What a query is after.
 #[derive(Debug, PartialEq)]
-enum Ask {
+pub(crate) enum Ask {
     /// "Who is behind example.com".
     Site(Url),
     /// A trade or a name, and where. "tax firms in Mannheim" is the same as a location.
     Named { what: String, place: Option<String> },
 }
 
-fn ask(req: &SearchRequest) -> Ask {
+pub(crate) fn ask(req: &SearchRequest) -> Ask {
     static HOST: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?i)\b(?:https?://)?((?:[\p{L}\d-]+\.)+\p{L}{2,24})(?:/\S*)?$"));
     let query = req.query.trim();
@@ -91,23 +90,14 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("constant pattern")
 }
 
-fn link(url: &str) -> SondeResult<Url> {
-    Url::parse(url).map_err(|_| SondeError::internal("a source built a wrong URL"))
-}
-
-/// A JSON API, which gets an honest client name.
-fn api(url: Url) -> FetchRequest {
-    accepting(url, "application/json")
-}
-
 fn sparql(url: Url) -> FetchRequest {
     accepting(url, "application/sparql-results+json")
 }
 
+/// Asks under Sonde's own name.
 fn accepting(url: Url, kind: &str) -> FetchRequest {
     let mut req = FetchRequest::new(url);
     req.profile = BrowserProfile::Raw;
-    req.headers.push("user-agent", "sonde (self-hosted search)");
     req.headers.push("accept", kind);
     req
 }
@@ -126,31 +116,9 @@ fn form<'a>(
     req
 }
 
-async fn send(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<FetchResponse> {
-    let got = http.fetch(req).await?;
-    if ChallengeVerdict::is_wall(&got.challenge) {
-        return Err(got.challenge.to_error());
-    }
-    match got.status {
-        200..300 => Ok(got),
-        404 | 410 => Err(SondeError::not_found("page", got.final_url.path())),
-        status => Err(SondeError::new(
-            sonde_proto::ErrorCode::UpstreamFailed,
-            format!(
-                "{} answered {status}",
-                got.final_url.host_str().unwrap_or("it")
-            ),
-        )),
-    }
-}
-
-async fn text(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<String> {
-    Ok(String::from_utf8_lossy(&send(http, req).await?.body).into_owned())
-}
-
-async fn json(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<Value> {
-    let got = send(http, req).await?;
-    serde_json::from_slice(&got.body).map_err(|_| SondeError::internal("the answer is not JSON"))
+async fn body(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<String> {
+    let got = web::good(http.fetch(req).await?)?;
+    Ok(String::from_utf8_lossy(&got.body).into_owned())
 }
 
 /// Collects pages until there are enough or time runs out: a long list cut short is worth
@@ -184,30 +152,12 @@ fn or_empty<T: Default>(got: SondeResult<T>) -> SondeResult<T> {
     }
 }
 
-fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-}
-
-/// Empty values are left out.
-fn company(title: &str, url: &str, fields: &[(&str, Value)]) -> Record {
-    let filled = |v: &Value| match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        _ => true,
-    };
+fn company<const N: usize>(title: &str, url: &str, fields: [(&str, Value); N]) -> Record {
     Record {
         topic: SearchTopic::Company,
         title: title.trim().to_owned(),
         url: url.to_owned(),
-        fields: fields
-            .iter()
-            .filter(|(_, v)| filled(v))
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect(),
+        fields: web::fields(fields),
         ..Record::default()
     }
 }
@@ -238,47 +188,8 @@ fn visible(html: &str) -> String {
 }
 
 fn decoded(text: &str) -> String {
-    static ENTITY: LazyLock<Regex> =
-        LazyLock::new(|| re(r"&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|(\w{2,8}));"));
-    const NAMED: [(&str, &str); 22] = [
-        ("amp", "&"),
-        ("lt", "<"),
-        ("gt", ">"),
-        ("quot", "\""),
-        ("apos", "'"),
-        ("nbsp", " "),
-        ("auml", "ä"),
-        ("ouml", "ö"),
-        ("uuml", "ü"),
-        ("Auml", "Ä"),
-        ("Ouml", "Ö"),
-        ("Uuml", "Ü"),
-        ("szlig", "ß"),
-        ("eacute", "é"),
-        ("egrave", "è"),
-        ("agrave", "à"),
-        ("ccedil", "ç"),
-        ("sect", "§"),
-        ("ndash", "–"),
-        ("mdash", "—"),
-        ("shy", ""),
-        ("middot", "·"),
-    ];
-    let char = |code: Result<u32, _>| code.ok().and_then(char::from_u32).map(String::from);
-    let text = ENTITY.replace_all(text, |c: &regex::Captures| {
-        let found = match (c.get(1), c.get(2), c.get(3)) {
-            (Some(n), ..) => char(n.as_str().parse()),
-            (_, Some(n), _) => char(u32::from_str_radix(n.as_str(), 16)),
-            (.., Some(n)) => NAMED
-                .iter()
-                .find(|(k, _)| *k == n.as_str())
-                .map(|(_, v)| (*v).to_owned()),
-            _ => None,
-        };
-        found.unwrap_or_else(|| c[0].to_owned())
-    });
+    let text: String = Html::parse_fragment(text).root_element().text().collect();
     text.replace(['\u{ad}', '\u{200b}', '\u{feff}'], "")
-        .replace('\u{a0}', " ")
 }
 
 /// Lowercase words without punctuation, umlauts spelled out.

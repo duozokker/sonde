@@ -1,51 +1,30 @@
 //! Das Örtliche, the German phone directory: any trade or name in any town, from the
 //! JSON-LD of its result pages. 25 per page.
 
-use super::{
-    Ask, Value, ask, company, gather, openstreetmap, or_empty, place, re, str_at, text, trade,
-};
+use super::{Ask, ask, body, gather, legal_form, or_empty, trade};
+use crate::{openstreetmap, place, structured, web};
 use futures_util::{StreamExt, TryStreamExt, future::ready, stream};
 use sonde_proto::{
     FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
     Url, async_trait,
 };
-use std::sync::LazyLock;
 
 const PER_PAGE: usize = 25;
 
 pub(super) struct DasOertliche;
 
-fn parse(html: &str) -> Vec<Record> {
-    static DATA: LazyLock<regex::Regex> =
-        LazyLock::new(|| re(r"(?s)<script[^>]*ld\+json[^>]*>(.*?)</script>"));
-    let lists = DATA
-        .captures_iter(html)
-        .filter_map(|c| serde_json::from_str::<Value>(c[1].trim()).ok());
-    let mut found = Vec::new();
-    for list in lists {
-        for item in list["itemListElement"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|i| &i["item"])
-        {
-            if str_at(item, "/@type") != "LocalBusiness" {
-                continue;
-            }
-            let name = str_at(item, "/name");
-            found.push(company(
-                name,
-                str_at(item, "/url"),
-                &[
-                    ("legal_form", super::legal_form(name).into()),
-                    ("address", str_at(item, "/address/streetAddress").into()),
-                    ("postal_code", str_at(item, "/address/postalCode").into()),
-                    ("city", str_at(item, "/address/addressLocality").into()),
-                    ("country", "DE".into()),
-                    ("phone", str_at(item, "/telephone").into()),
-                ],
-            ));
-        }
+fn parse(html: &str, page: &Url) -> Vec<Record> {
+    let mut found = structured::json_ld(html, page);
+    for firm in &mut found {
+        firm.topic = SearchTopic::Company;
+        // Its own page about the firm, and no trade.
+        firm.fields.remove("website");
+        firm.fields.remove("category");
+        let form = legal_form(&firm.title).into();
+        firm.fields.extend(web::fields([
+            ("legal_form", form),
+            ("country", "DE".into()),
+        ]));
     }
     found
 }
@@ -62,7 +41,7 @@ fn address(what: &str, town: &str, page: usize) -> SondeResult<Url> {
     } else {
         String::new()
     };
-    let mut url = super::link("https://www.dasoertliche.de/Themen")?;
+    let mut url = web::url("https://www.dasoertliche.de/Themen")?;
     url.path_segments_mut()
         .map_err(|()| SondeError::internal("no path"))?
         .extend([slug(what), format!("{}{page}.html", slug(town))]);
@@ -95,11 +74,9 @@ impl Source for DasOertliche {
         let load = |town: String, n: usize| {
             let url = address(what, &town, n);
             async move {
-                or_empty(
-                    text(http, FetchRequest::new(url?))
-                        .await
-                        .map(|html| parse(&html)),
-                )
+                let url = url?;
+                let html = body(http, FetchRequest::new(url.clone())).await;
+                or_empty(html.map(|html| parse(&html, &url)))
             }
         };
         let first = load(place.name.clone(), 1).await?;
@@ -112,7 +89,7 @@ impl Source for DasOertliche {
                     region.has(
                         r.fields
                             .get("city")
-                            .and_then(Value::as_str)
+                            .and_then(|c| c.as_str())
                             .unwrap_or_default(),
                     )
                 });
@@ -140,7 +117,8 @@ mod tests {
     fn reads_the_list_and_writes_its_addresses() {
         let html = r#"<script type="application/ld+json">{"@type":"BreadcrumbList","itemListElement":[{"item":"x"}]}</script>
 <script type="application/ld+json"> {"@type":"ItemList","itemListElement":[{"item":{"@type":"LocalBusiness","name":"Muster GmbH","url":"https://www.dasoertliche.de/Themen/Muster","telephone":"0621 1 23","address":{"addressLocality":"Mannheim","postalCode":"68159","streetAddress":"E 1 1"}}}]}</script>"#;
-        let got = parse(html);
+        let url = Url::parse("https://www.dasoertliche.de/").unwrap();
+        let got = parse(html, &url);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].fields["legal_form"], "GmbH");
         assert_eq!(got[0].fields["phone"], "0621 1 23");

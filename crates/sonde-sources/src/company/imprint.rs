@@ -3,9 +3,9 @@
 //! follow german-impressum-extractor (MIT, Copyright 2026 Lionel Machire).
 
 use super::{
-    Ask, FetchRequest, Value, accepting, api, ask, company, decoded, gleif, json, legal_form, re,
-    send, visible,
+    Ask, FetchRequest, Value, accepting, ask, company, decoded, gleif, legal_form, re, visible,
 };
+use crate::{structured, web};
 use regex::Regex;
 use sonde_proto::{
     ErrorCode, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url,
@@ -44,7 +44,6 @@ patterns! {
     TITLE = r"(?i)^(?:(?:diplom-\p{L}+|frau|herrn?|mr\.?|ms\.?|mrs\.?|dres|dr\.?(?:[- ]?ing\.?)?|prof\.?|h\.? ?c\.?|mult\.?|dipl\.?[- ]?\p{L}+\.?(?: ?\([^)]*\))?|mag\.?(?: ?\([^)]*\))?|rer\.?|nat\.?|pol\.?|jur\.?|med\.?|dent\.?|oec\.?|m\.?a\.?|mba|ll\.? ?m\.?|ing\.?|stb\.?|wp\.?|ra(?:in)?\.?|(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?)[\s/,]+)+";
     ROLE = r"(?i)[\s,]+(?:steuerberater|rechtsanw[aä]lt|wirtschaftspr[uü]fer)(?:in)?$";
     REFRESH = r#"(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh[^>]*?url\s*=\s*['"]?([^"'>\s]+)"#;
-    JSON_LD = r#"(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>"#;
 }
 
 /// Words that a name of a person never has, but a line after "Vertreten durch" might.
@@ -358,7 +357,7 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
     let mut record = company(
         &name,
         page.as_str(),
-        &[
+        [
             ("website", origin.into()),
             ("legal_form", legal_form(&name).into()),
             ("address", found.street.into()),
@@ -422,7 +421,7 @@ async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<(Url, String)> {
     let ask = |mut req: FetchRequest| {
         req.timeout_ms = 6_000;
         req.headers.push("accept-language", "de,en;q=0.5");
-        send(http, req)
+        async { web::good(http.fetch(req).await?) }
     };
     let got = match ask(FetchRequest::new(url.clone())).await {
         // Some hosts turn browsers from a data centre away, but not a client that says what it is.
@@ -443,8 +442,10 @@ async fn front(http: &dyn Fetcher, site: &Url) -> SondeResult<(Url, String)> {
         format!("https://www.{domain}/"),
         format!("http://{domain}/"),
     ] {
-        if got.is_err() && !other.contains("www.www.") {
-            got = page(http, super::link(&other)?).await.or(got);
+        // Who does not answer at all will not do so under another name.
+        let refused = matches!(&got, Err(e) if e.code != ErrorCode::Timeout);
+        if refused && !other.contains("www.www.") {
+            got = page(http, web::url(&other)?).await.or(got);
         }
     }
     let (home, html) = got?;
@@ -454,42 +455,22 @@ async fn front(http: &dyn Fetcher, site: &Url) -> SondeResult<(Url, String)> {
     }
 }
 
-/// What a page says about its owner in schema.org terms: a site drawn by scripts often has
-/// no other text.
-fn structured(html: &str, home: &Url) -> Option<Record> {
-    fn owner(value: &Value) -> Option<&Value> {
-        let firm = value["name"].is_string()
-            && value["address"]["streetAddress"].is_string()
-            && value["@type"] != "Place";
-        match value {
-            _ if firm => Some(value),
-            Value::Object(o) => o.values().find_map(owner),
-            Value::Array(a) => a.iter().find_map(owner),
-            _ => None,
-        }
+/// What a page states about its owner: a site drawn by scripts often has no other text.
+fn stated(html: &str, home: &Url) -> Option<Record> {
+    let mut found = structured::json_ld(html, home).into_iter();
+    let firm = found.find(|r| {
+        matches!(r.topic, SearchTopic::Company | SearchTopic::Place)
+            && r.fields.contains_key("address")
+    })?;
+    let own = [
+        ("website", home.origin().ascii_serialization().into()),
+        ("legal_form", legal_form(&firm.title).into()),
+    ];
+    let mut record = company(&firm.title, home.as_str(), own);
+    for (key, value) in firm.fields {
+        record.fields.entry(key).or_insert(value);
     }
-    let blocks: Vec<Value> = JSON_LD
-        .captures_iter(html)
-        .filter_map(|c| serde_json::from_str(&c[1]).ok())
-        .collect();
-    let firm = blocks.iter().find_map(owner)?;
-    let text = |pointer| decoded(super::str_at(firm, pointer));
-    let name = text("/name");
-    Some(company(
-        &name,
-        home.as_str(),
-        &[
-            ("website", home.origin().ascii_serialization().into()),
-            ("legal_form", legal_form(&name).into()),
-            ("address", text("/address/streetAddress").into()),
-            ("postal_code", text("/address/postalCode").into()),
-            ("city", text("/address/addressLocality").into()),
-            ("country", text("/address/addressCountry").into()),
-            ("phone", text("/telephone").into()),
-            ("email", text("/email").into()),
-            ("vat_id", vat(&text("/vatID")).into()),
-        ],
-    ))
+    Some(record)
 }
 
 /// Asks the EU's VAT register and the legal entity register about what the page claims.
@@ -507,7 +488,7 @@ async fn verify(http: &dyn Fetcher, record: &mut Record) {
         let url = format!(
             "https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{country}/vat/{number}"
         );
-        json(http, api(Url::parse(&url).ok()?)).await.ok()?["isValid"].as_bool()
+        web::api(http, Url::parse(&url).ok()?).await.ok()?["isValid"].as_bool()
     };
     let patience = Duration::from_secs(5);
     let known = gleif::by_register(http, &record.title, field("register"));
@@ -546,6 +527,7 @@ impl Source for Imprint {
         // A home page that needs a browser may still have a plain imprint.
         let (home, html, mut failed) = match front(http, &site).await {
             Ok((home, html)) => (home, html, None),
+            Err(e) if e.code == ErrorCode::Timeout => return Err(e),
             Err(e) => (site, String::new(), Some(e)),
         };
         for url in links(&html, &home) {
@@ -563,7 +545,7 @@ impl Source for Imprint {
         let mut own = parse(&html, &home);
         // A footer address without any number of a register is a guess.
         own = own.filter(|r| r.fields.contains_key("register") || r.fields.contains_key("vat_id"));
-        match (own.or_else(|| structured(&html, &home)), failed) {
+        match (own.or_else(|| stated(&html, &home)), failed) {
             (None, Some(e)) => Err(e),
             (own, _) => Ok(own.into_iter().collect()),
         }
@@ -654,7 +636,7 @@ mod tests {
     fn reads_what_a_scripted_page_says_about_its_owner() {
         let html = r#"<script type="application/ld+json">{"@graph":[{"@type":"WebSite","name":"Muster"},
 {"@type":"AccountingService","name":"Muster &amp; Partner mbB","telephone":"+49621123","address":{"streetAddress":"Musterweg 1","postalCode":"68163","addressLocality":"Mannheim"}}]}</script><div id="root"></div>"#;
-        let got = structured(html, &Url::parse("https://muster.example/").unwrap()).unwrap();
+        let got = stated(html, &Url::parse("https://muster.example/").unwrap()).unwrap();
         assert_eq!(got.title, "Muster & Partner mbB");
         assert_eq!(got.fields["postal_code"], "68163");
         assert!(!got.fields.contains_key("email"));

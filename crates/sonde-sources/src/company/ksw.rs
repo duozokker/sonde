@@ -1,7 +1,8 @@
 //! Austria's official register of tax advisers and auditors (Kammer der Steuerberater:innen
 //! und Wirtschaftsprüfer:innen), with email, website and who represents each firm.
 
-use super::{Ask, ask, company, decoded, gather, link, place, re, text, trade};
+use super::{Ask, ask, body, company, gather, re, trade};
+use crate::{place, web};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use regex::Regex;
 use sonde_proto::{
@@ -15,7 +16,7 @@ const PER_PAGE: usize = 25;
 pub(super) struct Ksw;
 
 fn address(who: &str, place: &str, page: usize) -> SondeResult<Url> {
-    let mut url = link("https://ksw.or.at/mitgliederverzeichnis/")?;
+    let mut url = web::url("https://ksw.or.at/mitgliederverzeichnis/")?;
     let mut query = url.query_pairs_mut();
     if !who.is_empty() {
         query.append_pair("tx_kswmembers_memberdirectory[memberWho]", who);
@@ -42,21 +43,23 @@ fn parse(html: &str) -> SondeResult<(Vec<Record>, usize)> {
         LazyLock::new(|| re(r#"icon-globe[^>]*></span>\s*<a href="([^"]+)""#));
     static PERSON: LazyLock<Regex> =
         LazyLock::new(|| re(r"(?s)<button[^>]*representedBy[^>]*>(.*?)</button>"));
-    let clean = |s: &str| decoded(s).split_whitespace().collect::<Vec<_>>().join(" ");
     let mut found = Vec::new();
     for member in html.split("<h4>").skip(1) {
         let (Some((name, rest)), Some(home)) = (member.split_once("</h4>"), HOME.captures(member))
         else {
             continue;
         };
-        let name = clean(name);
+        let name = web::plain(name);
         // What follows belongs to the people.
         let own = rest.split("vertreten durch").next().unwrap_or(rest);
-        let people: Vec<String> = PERSON.captures_iter(rest).map(|c| clean(&c[1])).collect();
+        let people: Vec<String> = PERSON
+            .captures_iter(rest)
+            .map(|c| web::plain(&c[1]))
+            .collect();
         found.push(company(
             &name,
             address(&name, &home[2], 1)?.as_str(),
-            &[
+            [
                 (
                     "website",
                     SITE.captures(own).map(|c| c[1].to_owned()).into(),
@@ -69,9 +72,9 @@ fn parse(html: &str) -> SondeResult<(Vec<Record>, usize)> {
                 ),
                 ("phone", PHONE.captures(own).map(|c| c[1].to_owned()).into()),
                 ("legal_form", super::legal_form(&name).into()),
-                ("address", clean(&home[1]).into()),
+                ("address", web::plain(&home[1]).into()),
                 ("postal_code", home[2].into()),
-                ("city", clean(&home[3]).into()),
+                ("city", web::plain(&home[3]).into()),
                 ("country", "AT".into()),
                 ("industry", "tax advisor".into()),
                 ("people", people.into()),
@@ -112,7 +115,7 @@ impl Source for Ksw {
         let town = if place.is_country { "" } else { &*place.name };
         let load = |page: usize| {
             let url = address("", town, page);
-            async move { parse(&text(http, FetchRequest::new(url?)).await?) }
+            async move { parse(&body(http, FetchRequest::new(url?)).await?) }
         };
         let (first, all) = load(1).await?;
         let last = all.min(req.max_results).div_ceil(PER_PAGE);
