@@ -59,9 +59,13 @@ async fn world(handler: support::Handler) -> Option<World> {
 /// Processes that still mention `dir` on their command line.
 fn processes(dir: &Path) -> usize {
     let needle = dir.to_str().unwrap();
-    let all = std::fs::read_dir("/proc").unwrap().flatten();
-    all.filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
-        .filter(|c| String::from_utf8_lossy(c).contains(needle))
+    let ps = std::process::Command::new("ps")
+        .args(["-axww", "-o", "command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|c| c.contains(needle))
         .count()
 }
 
