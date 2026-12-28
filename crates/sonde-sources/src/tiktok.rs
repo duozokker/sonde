@@ -1,80 +1,322 @@
-//! TikTok profiles from their embed, and videos from the page that Chromium renders.
+//! Public TikTok profiles, videos with their captions, and popular videos of a hashtag, from
+//! the data in its pages and the list that its page for creators asks for.
+//!
+//! What to ask and where the fields are was read from yt-dlp; see THIRD_PARTY.md.
 
-use crate::embedded::{find, first, headline, host, json_after, page, path, unix};
+use crate::embedded::{find, first, headline, host, json_after, path, send, unix, upstream};
 use crate::web::{self, fields, text as str_at};
-use serde_json::Value;
-use sonde_proto::{Fetcher, Record, SearchTopic, SondeResult, Source, Url, async_trait};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use sonde_proto::{
+    BrowserProfile, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError,
+    SondeResult, Source, Url, Utc, async_trait,
+};
+use std::time::{Duration, Instant};
+
+/// Longer lists end here, so that a part arrives before the caller gives up.
+const PATIENCE: Duration = Duration::from_secs(12);
 
 pub(crate) struct TikTok;
 
-fn target(url: &Url) -> Option<(&str, Option<&str>)> {
+enum Target<'a> {
+    Profile(&'a str),
+    Video(&'a str),
+    Tag(&'a str),
+    /// Leads to a video.
+    Short,
+}
+
+fn target(url: &Url) -> Option<Target<'_>> {
     match (host(url), &path(url)[..]) {
-        ("tiktok.com", [name]) => Some((name.strip_prefix('@')?, None)),
-        ("tiktok.com", [name, "video" | "photo", id]) => Some((name.strip_prefix('@')?, Some(id))),
+        ("tiktok.com", ["tag", tag]) => Some(Target::Tag(tag)),
+        ("tiktok.com", ["t", _]) | ("vm.tiktok.com" | "vt.tiktok.com", [_]) => Some(Target::Short),
+        ("tiktok.com", [name]) => Some(Target::Profile(name.strip_prefix('@')?)),
+        ("tiktok.com", [name, "video" | "photo", id]) if name.starts_with('@') => {
+            Some(Target::Video(id))
+        }
         _ => None,
     }
 }
 
-fn video(name: &str, id: &str, about: &str) -> Record {
-    Record {
+/// Asked as Firefox: TikTok turns our Chrome away from the pages of videos.
+async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
+    let mut req = FetchRequest::new(url);
+    req.profile = BrowserProfile::Firefox151;
+    req.timeout_ms = 8_000;
+    send(http, req).await
+}
+
+fn home(name: &str) -> String {
+    format!("https://www.tiktok.com/@{name}")
+}
+
+/// Exact numbers come as text, rounded ones as numbers.
+fn count(item: &Value, key: &str) -> Value {
+    let exact = str_at(&item["statsV2"], &format!("/{key}")).parse::<u64>();
+    exact.map_or_else(|_| item["stats"][key].clone(), Value::from)
+}
+
+fn video(item: &Value) -> Option<Record> {
+    let (name, id) = (str_at(item, "/author/uniqueId"), str_at(item, "/id"));
+    if name.is_empty() || id.is_empty() {
+        return None;
+    }
+    let text = str_at(item, "/desc");
+    let images = item["imagePost"]["images"].as_array();
+    let images: Vec<_> = images
+        .into_iter()
+        .flatten()
+        .map(|i| str_at(i, "/imageURL/urlList/0"))
+        .filter(|url| !url.is_empty())
+        .map(|url| json!({ "type": "image", "url": url }))
+        .collect();
+    let (kind, part) = match item["imagePost"].is_object() {
+        true => ("post", "photo"),
+        false => ("video", "video"),
+    };
+    let lang = Some(str_at(item, "/textLanguage")).filter(|l| *l != "un");
+    let seconds = item["video"]["duration"].as_u64().filter(|s| *s > 0);
+    Some(Record {
         topic: SearchTopic::Post,
-        title: format!("{name}: {}", headline(about)),
-        url: format!("https://www.tiktok.com/@{name}/video/{id}"),
-        text: about.to_owned(),
+        title: format!("{name}: {}", headline(text)),
+        url: format!("{}/{part}/{id}", home(name)),
+        text: text.to_owned(),
+        published_date: unix(&item["createTime"]),
+        fields: fields([
+            (
+                "author",
+                match str_at(item, "/author/nickname") {
+                    "" => name.into(),
+                    full => full.into(),
+                },
+            ),
+            ("handle", name.into()),
+            ("author_url", home(name).into()),
+            ("kind", kind.into()),
+            ("likes", count(item, "diggCount")),
+            ("comments", count(item, "commentCount")),
+            ("shares", count(item, "shareCount")),
+            ("views", count(item, "playCount")),
+            ("lang", lang.into()),
+            ("duration_s", seconds.into()),
+            ("media", images.into()),
+        ]),
         ..Record::default()
+    })
+}
+
+/// What a page holds for its own scripts.
+fn data(html: &str) -> Value {
+    let found = json_after(html, "id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"");
+    found.into_iter().next().unwrap_or_default()
+}
+
+fn account(info: &Value) -> Option<Record> {
+    let user = &info["user"];
+    let name = str_at(user, "/uniqueId");
+    if name.is_empty() {
+        return None;
+    }
+    let mut text = str_at(user, "/signature").to_owned();
+    if user["privateAccount"] == true {
+        text += "\n\nThis account is private: only followers it accepted see its videos.";
+    }
+    Some(Record {
+        title: str_at(user, "/nickname").to_owned(),
+        url: home(name),
+        text: text.trim().to_owned(),
+        fields: fields([
+            ("kind", "account".into()),
+            ("handle", name.into()),
+            ("followers", count(info, "followerCount")),
+            ("following", count(info, "followingCount")),
+            ("posts", count(info, "videoCount")),
+            ("likes", count(info, "heartCount")),
+            ("verified", user["verified"].clone()),
+            ("website", str_at(user, "/bioLink/link").into()),
+            (
+                "category",
+                str_at(user, "/commerceUserInfo/category").into(),
+            ),
+        ]),
+        ..Record::default()
+    })
+}
+
+/// A video published on the full second ends one page and starts the next.
+fn add(out: &mut Vec<Record>, items: &[Value]) {
+    for new in items.iter().filter_map(video) {
+        if out.iter().all(|old| old.url != new.url) {
+            out.push(new);
+        }
     }
 }
 
-fn profile(data: &Value) -> SondeResult<Vec<Record>> {
-    let user = first(data, "userInfo");
-    let name = str_at(user, "/uniqueId");
-    if name.is_empty() {
-        return Err(crate::embedded::upstream("the embed names no user"));
-    }
-    let home = format!("https://www.tiktok.com/@{name}");
-    let mut out = vec![Record {
-        title: str_at(user, "/nickname").to_owned(),
-        url: home.clone(),
-        text: str_at(user, "/signature").to_owned(),
-        fields: fields([
-            ("handle", name.into()),
-            ("followers", user["followerCount"].clone()),
-            ("likes", user["heartCount"].clone()),
-        ]),
-        ..Record::default()
-    }];
-    for item in first(data, "videoList").as_array().into_iter().flatten() {
-        let mut record = video(name, str_at(item, "/id"), str_at(item, "/desc"));
-        record.fields = fields([
-            ("author", name.into()),
-            ("author_url", home.clone().into()),
-            ("views", item["playCount"].clone()),
-        ]);
-        out.push(record);
+/// The account, then its videos, newest first. Pinned ones stay where their date belongs.
+async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
+    let started = Instant::now();
+    let html = page(http, web::url(&home(name))?).await?;
+    let data = data(&html);
+    let info = first(&data, "userInfo");
+    let mut out = vec![account(info).ok_or_else(|| upstream("the page names no user"))?];
+    let id = str_at(info, "/user/secUid");
+    let mut before = Utc::now().timestamp_millis();
+    while limit.is_none_or(|n| out.len() <= n) && info["user"]["privateAccount"] != true {
+        let query = [
+            ("aid", "1988"),
+            ("count", "15"),
+            ("type", "1"),
+            ("secUid", id),
+            ("cursor", &before.to_string()),
+        ];
+        let url = web::with_query("https://www.tiktok.com/api/creator/item_list/", &query)?;
+        let list = match page(http, url).await.and_then(|b| web::parse(b.as_bytes())) {
+            Ok(list) if started.elapsed() < PATIENCE => list,
+            Err(e) if out.len() == 1 => return Err(e),
+            _ => {
+                out[0].cut = true;
+                break;
+            }
+        };
+        let items = list["itemList"].as_array().map_or(&[][..], Vec::as_slice);
+        add(&mut out, items);
+        let last = items.last().and_then(|i| i["createTime"].as_i64());
+        match last.map(|seconds| seconds * 1000) {
+            Some(last) if last < before && list["hasMorePrevious"] == true => before = last,
+            _ => break,
+        }
+        if limit.is_none() {
+            break;
+        }
     }
     Ok(out)
 }
 
+/// The embed of an account or a hashtag, which lists about ten videos without their dates.
+async fn embed(http: &dyn Fetcher, what: &str) -> SondeResult<Value> {
+    let url = web::url(&format!("https://www.tiktok.com/embed/{what}"))?;
+    let html = page(http, url).await?;
+    let data = json_after(&html, "id=\"__FRONTITY_CONNECT_STATE__\"");
+    Ok(data.into_iter().next().unwrap_or_default())
+}
+
+/// Used when the page of an account refuses. Pinned videos lead the list, so the ids, which
+/// grow with time, give the order.
+fn embedded_profile(data: &Value) -> Option<Vec<Record>> {
+    let user = first(data, "userInfo");
+    let mut out = vec![account(&json!({ "user": user, "stats": user }))?];
+    out[0].cut = true;
+    let videos = first(data, "videoList").as_array().into_iter().flatten();
+    let mut videos: Vec<_> = videos.collect();
+    videos.sort_by_key(|v| std::cmp::Reverse(str_at(v, "/id").parse::<u64>().ok()));
+    out.extend(videos.into_iter().filter_map(|v| {
+        video(&json!({ "id": v["id"], "desc": v["desc"], "author": user,
+            "stats": { "playCount": v["playCount"] } }))
+    }));
+    Some(out)
+}
+
 /// The page also holds videos that play next, so only the one with this id counts.
-fn rendered(html: &str, id: &str) -> Option<Record> {
-    let data = json_after(html, "id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"");
-    let items = data.iter().flat_map(|d| find(d, "itemStruct"));
-    let item = items.into_iter().find(|i| i["id"] == id)?;
-    let name = str_at(item, "/author/uniqueId");
-    let mut record = video(name, id, str_at(item, "/desc"));
-    record.published_date = unix(&item["createTime"]);
-    record.fields = fields([
-        ("author", name.into()),
-        (
-            "author_url",
-            format!("https://www.tiktok.com/@{name}").into(),
-        ),
-        ("likes", item["stats"]["diggCount"].clone()),
-        ("comments", item["stats"]["commentCount"].clone()),
-        ("shares", item["stats"]["shareCount"].clone()),
-        ("views", item["stats"]["playCount"].clone()),
-    ]);
-    Some(record)
+fn item<'a>(data: &'a Value, id: Option<&str>) -> Option<&'a Value> {
+    let mut items = find(data, "itemStruct").into_iter();
+    items.find(|i| id.is_none_or(|id| i["id"] == id))
+}
+
+async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
+    let data = data(&page(http, url).await?);
+    if let Some(found) = item(&data, id) {
+        return Ok(found.clone());
+    }
+    match first(&data, "webapp.video-detail")["statusMsg"].as_str() {
+        Some(why) if !why.is_empty() => Err(SondeError::not_found("public video", why)),
+        _ => Err(upstream("the page holds no video")),
+    }
+}
+
+/// The words of WebVTT subtitles.
+fn spoken(vtt: &str) -> String {
+    let lines = vtt.lines().skip(1).map(str::trim);
+    let words = lines.filter(|l| !l.is_empty() && !l.contains("-->"));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// Language and address of the captions in the language of the video.
+fn captions(item: &Value) -> Option<(&str, Url)> {
+    let all = item["video"]["claInfo"]["captionInfos"].as_array()?;
+    let vtt = || all.iter().filter(|c| c["captionFormat"] == "webvtt");
+    let own = vtt().find(|c| c["isOriginalCaption"] == true);
+    let one = own.or_else(|| vtt().next())?;
+    Some((
+        str_at(one, "/languageCode"),
+        Url::parse(str_at(one, "/url")).ok()?,
+    ))
+}
+
+async fn watch(
+    http: &dyn Fetcher,
+    url: Url,
+    id: Option<&str>,
+    limit: Option<usize>,
+) -> SondeResult<Vec<Record>> {
+    let item = load(http, url, id).await?;
+    let mut record = video(&item).ok_or_else(|| upstream("the video names no author"))?;
+    if let Some((language, url)) = captions(&item) {
+        match page(http, url).await {
+            Ok(vtt) => {
+                record.text += &format!("\n\n## Transcript\n\n{}", spoken(&vtt));
+                record.fields.insert("transcript".into(), language.into());
+            }
+            Err(e) => tracing::debug!(code = %e.code, "no transcript"),
+        }
+    }
+    // Visitors see how many comments there are, but not the comments.
+    record.cut = limit.is_some_and(|n| n > 0)
+        && record.fields.get("comments").and_then(Value::as_u64) > Some(0);
+    Ok(vec![record])
+}
+
+/// About ten popular videos, which is all that visitors see of a hashtag, and what is known
+/// about the hashtag. Their own pages tell the dates.
+async fn popular(
+    http: &dyn Fetcher,
+    tag: &str,
+    wanted: usize,
+) -> SondeResult<(Value, Vec<Record>)> {
+    let data = embed(http, &format!("tag/{tag}")).await?;
+    let videos = first(&data, "videoList").as_array().into_iter().flatten();
+    let whole: Vec<_> = videos
+        .take(wanted)
+        .map(|v| {
+            let (name, id) = (str_at(v, "/authorUniqueId"), str_at(v, "/id"));
+            let url = web::url(&format!("{}/video/{id}", home(name)));
+            async move { load(http, url?, Some(id)).await }
+        })
+        .collect();
+    let found: Vec<_> = stream::iter(whole).buffered(4).collect().await;
+    let found = found.iter().flatten().filter_map(video).collect();
+    Ok((first(&data, "embedInfo").clone(), found))
+}
+
+async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
+    let (about, mut videos) = popular(http, tag, limit.unwrap_or(10)).await?;
+    videos.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+    let tag = percent_encoding::percent_decode_str(tag).decode_utf8_lossy();
+    let number = |key| str_at(&about, key).parse::<u64>().ok();
+    let views = number("/viewCount").ok_or_else(|| SondeError::not_found("hashtag", &tag))?;
+    let head = Record {
+        title: format!("#{tag}"),
+        url: format!("https://www.tiktok.com/tag/{tag}"),
+        text: "Popular videos, newest first. TikTok shows its full list of a hashtag only after \
+               a captcha."
+            .to_owned(),
+        fields: fields([
+            ("views", views.into()),
+            ("posts", number("/videoCount").into()),
+        ]),
+        cut: true,
+        ..Record::default()
+    };
+    Ok([head].into_iter().chain(videos).collect())
 }
 
 #[async_trait]
@@ -82,48 +324,121 @@ impl Source for TikTok {
     fn name(&self) -> &'static str {
         "tiktok"
     }
+    fn topics(&self) -> &'static [SearchTopic] {
+        &[SearchTopic::Post]
+    }
+    /// Visitors cannot search, only open a hashtag: the words of the query joined to one.
+    async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        let kept = |c: &char| c.is_alphanumeric() || *c == '_';
+        let tag: String = req.query.to_lowercase().chars().filter(kept).collect();
+        let since = req.time_range.and_then(web::since);
+        // Those of the last days may be any of them.
+        let wanted = since.as_ref().map_or(req.max_results, |_| usize::MAX);
+        let (_, mut found) = popular(http, &tag, wanted).await?;
+        found.retain(|r| since.is_none() || r.published_date >= since);
+        Ok(found)
+    }
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
-        let Some((name, None)) = target(url) else {
-            return Err(crate::embedded::upstream("videos need a browser"));
-        };
-        let html = page(
-            http,
-            web::url(&format!("https://www.tiktok.com/embed/@{name}"))?,
-        )
-        .await?;
-        let data = json_after(&html, "id=\"__FRONTITY_CONNECT_STATE__\"");
-        profile(data.first().unwrap_or(&Value::Null))
+        match target(url) {
+            Some(Target::Profile(name)) => match profile(http, name, limit).await {
+                Ok(records) => Ok(records),
+                Err(e) => {
+                    let data = embed(http, &format!("@{name}")).await?;
+                    embedded_profile(&data).ok_or(e)
+                }
+            },
+            Some(Target::Video(id)) => watch(http, url.clone(), Some(id), limit).await,
+            Some(Target::Short) => watch(http, url.clone(), None, limit).await,
+            Some(Target::Tag(tag)) => hashtag(http, tag, limit).await,
+            None => Err(SondeError::invalid("not a profile, video or hashtag")),
+        }
     }
     fn parse(&self, url: &Url, html: &str) -> Vec<Record> {
-        let id = target(url).and_then(|(_, id)| id);
-        id.and_then(|id| rendered(html, id)).into_iter().collect()
+        let Some(Target::Video(id)) = target(url) else {
+            return Vec::new();
+        };
+        let data = data(html);
+        item(&data, Some(id)).and_then(video).into_iter().collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn a_profile_and_its_videos() {
+    fn an_account_with_exact_numbers() {
+        let info = json!({
+            "user": { "uniqueId": "ada", "nickname": "Ada", "signature": "Hi",
+                "bioLink": { "link": "https://a.example" }, "privateAccount": true },
+            "stats": { "followerCount": 2_800_000, "videoCount": 7 },
+            "statsV2": { "followerCount": "2795940" },
+        });
+        let got = account(&info).unwrap();
+        assert_eq!(got.fields["followers"], 2_795_940);
+        assert_eq!(got.fields["posts"], 7);
+        assert_eq!(got.fields["website"], "https://a.example");
+        assert!(got.text.starts_with("Hi\n\nThis account is private"));
+        assert!(account(&json!({})).is_none());
+    }
+
+    #[test]
+    fn pages_may_overlap() {
+        let item = |id: &str| json!({"id": id, "createTime": 1, "author": {"uniqueId": "ada"}});
+        let mut out = Vec::new();
+        add(&mut out, &[item("3"), item("2")]);
+        add(&mut out, &[item("2"), item("1")]);
+        let ids: Vec<_> = out
+            .iter()
+            .filter_map(|r| r.url.split('/').next_back())
+            .collect();
+        assert_eq!(ids, ["3", "2", "1"]);
+    }
+
+    #[test]
+    fn photos_are_posts() {
+        let item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
+            "author": { "uniqueId": "ada" }, "textLanguage": "un",
+            "imagePost": { "images": [{ "imageURL": { "urlList": ["https://a.example/1.jpg"] } }] } });
+        let got = video(&item).unwrap();
+        assert_eq!(got.url, "https://www.tiktok.com/@ada/photo/71");
+        assert_eq!(got.fields["kind"], "post");
+        assert_eq!(got.fields["media"][0]["type"], "image");
+        assert!(!got.fields.contains_key("lang"));
+    }
+
+    #[test]
+    fn a_pinned_video_does_not_lead_the_embed() {
         let data = json!({ "source": { "data": { "/embed/@ada": {
-            "userInfo": { "uniqueId": "ada", "nickname": "Ada", "followerCount": 28, "heartCount": 9, "signature": "Hi" },
-            "videoList": [{ "id": "71", "desc": "One", "playCount": 37 }]
+            "userInfo": { "uniqueId": "ada", "nickname": "Ada", "followerCount": 28 },
+            "videoList": [{ "id": "5", "desc": "Pinned" }, { "id": "71", "desc": "New", "playCount": 37 }]
         } } } });
-        let got = profile(&data).unwrap();
+        let got = embedded_profile(&data).unwrap();
         assert_eq!(got[0].fields["followers"], 28);
         assert_eq!(got[1].url, "https://www.tiktok.com/@ada/video/71");
         assert_eq!(got[1].fields["views"], 37);
-        assert!(profile(&json!({})).is_err());
+        assert!(embedded_profile(&json!({})).is_none());
+    }
+
+    #[test]
+    fn captions_in_the_language_of_the_video() {
+        let item = json!({ "video": { "claInfo": { "captionInfos": [
+            { "languageCode": "en", "captionFormat": "webvtt", "url": "https://a.example/en" },
+            { "languageCode": "de", "captionFormat": "webvtt", "url": "https://a.example/de",
+              "isOriginalCaption": true },
+        ] } } });
+        assert_eq!(captions(&item).unwrap().0, "de");
+        assert!(captions(&json!({})).is_none());
+        let vtt = "WEBVTT\n\n00:00:00.560 --> 00:00:03.820\nGuten Tag\n\n00:00:04.480 --> 00:00:05.960\nzusammen";
+        assert_eq!(spoken(vtt), "Guten Tag zusammen");
     }
 
     #[test]

@@ -62,6 +62,8 @@ instagram   profile    0  https://www.instagram.com/natgeo/                   fo
 instagram   profile    0  https://www.instagram.com/thisdoesnotexist000111222/  !not_found|empty|login
 instagram   posts      12 https://www.instagram.com/nasa/                     .
 instagram   posts      12 https://www.instagram.com/natgeo/                   .
+instagram   posts      20 https://www.instagram.com/explore/tags/jwst/        jwst|webb
+instagram   posts      20 https://www.instagram.com/explore/tags/vanlife/     vanlife
 instagram   post       0  https://www.instagram.com/p/BsOGulcndj-/            world record
 instagram   post       0  https://www.instagram.com/p/DhGk5h5NZun/            worth the wait
 instagram   post       0  https://www.instagram.com/p/DhGO54zOslY/            alright, alright
@@ -75,6 +77,7 @@ tiktok      profile    0  https://www.tiktok.com/@nosuchuser000111222         !n
 tiktok      posts      20 https://www.tiktok.com/@nasa                        .
 tiktok      posts      20 https://www.tiktok.com/@duolingo                    .
 tiktok      posts      10 https://www.tiktok.com/tag/jwst                     jwst|webb
+tiktok      posts      10 https://www.tiktok.com/tag/vanlife                  vanlife
 tiktok      post       0  https://www.tiktok.com/@tiktok/video/7106594312292453675  how many frogs
 tiktok      post       0  https://www.tiktok.com/@nasa/video/7710369465740872974  week of exploration
 tiktok      comments   10 https://www.tiktok.com/@tiktok/video/7106594312292453675  .
