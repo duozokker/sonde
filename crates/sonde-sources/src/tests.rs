@@ -64,6 +64,29 @@ async fn sources_complete_each_other_and_one_failure_is_reported() {
     assert_eq!(found.engines_failed[0].engine, "c");
 }
 
+#[test]
+fn one_firm_under_two_addresses_is_one_hit() {
+    let firm = |url: &str, title: &str, code: &str| Record {
+        topic: SearchTopic::Company,
+        title: title.into(),
+        ..record(url, ("postal_code", code))
+    };
+    let a = vec![
+        firm("a/1", "Muster & Co. GmbH", "68159"),
+        firm("a/2", "Ohne Ort", ""),
+    ];
+    let b = vec![
+        firm("b/1", "MUSTER & Co GmbH", "68159"),
+        firm("b/2", "Ohne Ort", ""),
+    ];
+    let c = vec![firm("c/1", "Muster & Co. GmbH", "10115")];
+    let got = merged(vec![("a", a), ("b", b), ("c", c)]);
+    let urls: Vec<_> = got.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(urls, ["a/1", "c/1", "a/2", "b/2"]);
+    assert_eq!(got[0].fields["also_at"][0], "b/1");
+    assert_eq!(got[0].engines_matched, ["a", "b"]);
+}
+
 #[tokio::test]
 async fn web_topics_go_to_the_web_and_empty_topics_say_so() {
     let s = sources(vec![Fixed("a", Err(ErrorCode::UpstreamFailed))]);

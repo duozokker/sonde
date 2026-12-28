@@ -216,7 +216,8 @@ async fn poll_until<T, E: Clone, F: Future<Output = SondeResult<T>>>(
 
 async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
     let deadline = Instant::now() + RAW_CONTENT_BUDGET;
-    let req: SearchRequest = serde_json::from_value(Value::Object(args)).map_err(bad_args)?;
+    let mut req: SearchRequest = serde_json::from_value(Value::Object(args)).map_err(bad_args)?;
+    req.max_results = req.max_results.min(req.topic.max_results());
     let mut found = rt.search().search(&req).await?;
     if req.include_raw_content {
         let crawler = rt.crawler();

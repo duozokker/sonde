@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 ///
 /// `fields` uses these names, and leaves out what the source does not say:
 /// - company: `website`, `legal_form`, `address`, `postal_code`, `city`, `country`, `phone`,
-///   `email`, `register`, `vat_id`, `lei`, `managers`, `industry`, `employees`, `founded`
+///   `email`, `register`, `vat_id`, `lei`, `managers`, `people`, `industry`, `employees`, `founded`,
+///   `region`, `status`, `tickers`, `verified_by` (registers that confirm it)
 /// - person: `role`, `company`, `email`, `email_status`, `phone`, `profile_url`
 /// - job: `company`, `location`, `remote`, `salary`, `apply_url`
 /// - place: `address`, `postal_code`, `city`, `country`, `phone`, `website`, `lat`, `lon`,
@@ -17,6 +18,8 @@ use serde_json::{Map, Value};
 /// - post: `author`, `author_url`, `likes`, `comments`, `views`
 /// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`
 /// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `landing_url`, `image_url`
+///
+/// A search adds `also_at`, the other URLs of a company or place that several sources know.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {

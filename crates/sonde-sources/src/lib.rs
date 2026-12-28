@@ -3,10 +3,13 @@
 //! One file per source, listed in [`Sources::new`]. `search` asks the sources of a topic,
 //! `scrape` asks the one that knows the site.
 
+mod company;
+
 use futures_util::future::join_all;
+use serde_json::json;
 use sonde_proto::{
     Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
-    SearchResponse, SondeError, SondeResult, Source, Url, async_trait,
+    SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::{
     collections::HashMap,
@@ -27,7 +30,7 @@ pub struct Sources {
 impl Sources {
     /// `web` answers the topics that are plain web search.
     pub fn new(http: Arc<dyn Fetcher>, web: Arc<dyn SearchEngine>) -> Self {
-        let list: Vec<Box<dyn Source>> = vec![];
+        let list = company::sources();
         Self { list, http, web }
     }
 
@@ -83,7 +86,9 @@ impl Sources {
             });
         }
         response.results = merged(lists);
-        response.results.truncate(req.max_results);
+        response
+            .results
+            .truncate(req.max_results.min(req.topic.max_results()));
         response.response_time_ms = started.elapsed().as_millis() as u64;
         Ok(response)
     }
@@ -95,7 +100,8 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
 }
 
 /// Takes the best of each source in turn. The same URL twice becomes one hit that keeps
-/// the first value of every field.
+/// the first value of every field, and so does the same firm under two URLs: the others
+/// are listed in its field `also_at`.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
     let mut ranked: Vec<_> = lists
         .into_iter()
@@ -109,10 +115,26 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             engine: name.to_owned(),
             rank,
         };
-        if let Some(&i) = known.get(&record.url) {
-            let hit = &mut hits[i];
+        let firm = firm(&record);
+        let same = known.get(&record.url);
+        let same = same.or_else(|| known.get(firm.as_ref()?)).copied();
+        let i = same.unwrap_or(hits.len());
+        known.entry(record.url.clone()).or_insert(i);
+        if let Some(firm) = firm {
+            known.entry(firm).or_insert(i);
+        }
+        if let Some(hit) = hits.get_mut(i) {
             for (key, value) in record.fields {
                 hit.fields.entry(key).or_insert(value);
+            }
+            if hit.url != record.url {
+                let also = hit.fields.entry("also_at").or_insert_with(|| json!([]));
+                if let Some(also) = also
+                    .as_array_mut()
+                    .filter(|a| !a.contains(&json!(record.url)))
+                {
+                    also.push(json!(record.url));
+                }
             }
             if hit.engines_matched.iter().all(|e| e != name) {
                 hit.engines_matched.push(name.to_owned());
@@ -120,7 +142,6 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             }
             continue;
         }
-        known.insert(record.url.clone(), hits.len());
         hits.push(SearchHit {
             title: record.title,
             url: record.url,
@@ -135,6 +156,23 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
         });
     }
     hits
+}
+
+/// Name and postal code of a company or place, the same however a directory spells it.
+/// `None` when either is missing.
+fn firm(record: &Record) -> Option<String> {
+    let about = record.topic;
+    let code = record.fields.get("postal_code")?.as_str()?;
+    let name: String = record
+        .title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let fits = matches!(about, SearchTopic::Company | SearchTopic::Place)
+        && !name.is_empty()
+        && !code.is_empty();
+    fits.then(|| format!("{about:?} {name} {code}"))
 }
 
 #[async_trait]

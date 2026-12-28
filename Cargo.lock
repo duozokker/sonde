@@ -3142,6 +3142,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "proptest",
+ "regex",
  "serde_json",
  "sonde-proto",
  "tokio",
