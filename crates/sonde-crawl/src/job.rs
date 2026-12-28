@@ -2,16 +2,18 @@
 
 use crate::{
     Inner, MAX_PAGES,
-    discovery::{MAX_SITEMAP_FILES, Net, RobotsState},
-    scrape::{Scraped, is_credential_header},
-    store::{Change, NewPage, PageRecord, PageRow, PageState, StoredPage},
+    discovery::{Net, RobotsState, SITEMAP_BACKLOG},
+    politeness::Pace,
+    scrape::{Known, Scraped, is_credential_header},
+    store::{Change, NewPage, PageRecord, PageRow, PageState, Previous, Stamp, StoredPage},
     urls::{Identity, Scope, Section, bare_host, is_asset, origin_of},
 };
+use chrono::{DateTime, NaiveDate, Utc};
 use dashmap::DashMap;
 use regex::Regex;
 use sonde_proto::{
-    ChallengeKind, CrawlJobStatus, CrawlRequest, ErrorCode, ScrapeRequest, SitemapEntry,
-    SondeError, SondeResult,
+    ChallengeKind, CrawlJobStatus, CrawlRequest, ErrorCode, RenderMode, ScrapeRequest,
+    SitemapEntry, SondeError, SondeResult,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -81,9 +83,34 @@ struct Context {
     identity: Identity,
     seed: Url,
     robots: DashMap<String, Arc<OnceCell<RobotsState>>>,
+    /// The crawl this one is compared with.
+    previous: Option<Previous>,
 }
 
 impl Context {
+    /// The request lists its pages.
+    fn is_batch(&self) -> bool {
+        !self.request.urls.is_empty()
+    }
+
+    /// The page as the previous crawl got it, if the server can tell whether it changed.
+    async fn known(&self, page: &PageRow) -> Option<Known> {
+        let previous = self.previous.as_ref()?;
+        // What one account got to see is no answer for another, and a rendered page is
+        // more than its document.
+        let headers = &self.request.scrape.headers;
+        if headers.iter().any(|(k, _)| is_credential_header(k))
+            || self.request.scrape.render == RenderMode::Always
+        {
+            return None;
+        }
+        let known = self.inner.store.known_page(&previous.id, &page.key).await;
+        known.unwrap_or_else(|e| {
+            tracing::warn!(code = %e.code, "cannot read the previous crawl");
+            None
+        })
+    }
+
     fn job_delay(&self) -> Duration {
         self.inner
             .settings
@@ -133,15 +160,28 @@ enum Outcome {
 
 struct PageDone {
     outcome: Outcome,
-    /// The host asked us to slow down: one request at a time from now on.
+    /// The host refused at least one request for being too many.
     throttled: bool,
+    /// `robots.txt` asks for a pause between requests.
+    spaced: bool,
 }
 
-async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url) -> PageDone {
+async fn run_page(
+    ctx: Arc<Context>,
+    scope: Arc<Scope>,
+    page: PageRow,
+    url: Url,
+    gap: Duration,
+) -> PageDone {
     let is_seed = page.depth == 0;
-    let mut delay = ctx.job_delay();
+    let mut delay = ctx.job_delay().max(gap);
     let mut throttled = false;
-    let done = |outcome, throttled| PageDone { outcome, throttled };
+    let mut spaced = false;
+    let done = |outcome, throttled, spaced| PageDone {
+        outcome,
+        throttled,
+        spaced,
+    };
     let disallowed = || {
         SondeError::new(ErrorCode::Forbidden, "disallowed by robots.txt")
             .with_fix("Set ignore_robots if you are allowed to crawl this site.")
@@ -151,7 +191,7 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
     if !ctx.request.ignore_robots {
         match ctx.robots(&url).await {
             RobotsState::Rules(r) => rules = Some(r),
-            RobotsState::Unreachable(e) => return done(Outcome::Failed(e), false),
+            RobotsState::Unreachable(e) => return done(Outcome::Failed(e), false, false),
         }
     }
     if let Some(rules) = &rules {
@@ -161,18 +201,19 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
             } else {
                 Outcome::Skipped
             };
-            return done(outcome, false);
+            return done(outcome, false, false);
         }
         if let Some(asked) = rules.crawl_delay() {
             delay = delay.max(asked.min(ctx.inner.settings.max_crawl_delay));
-            throttled = !asked.is_zero();
+            spaced = !asked.is_zero();
         }
     }
 
     let host = url.host_str().unwrap_or_default().to_owned();
     let mut options = ctx.request.scrape.clone();
-    // Credentials meant for the seed site must not travel to other hosts.
-    if bare_host(&url) != bare_host(&ctx.seed) {
+    // Credentials meant for the seed site must not travel to other hosts. The caller named
+    // every page of a batch, and what to send there.
+    if !ctx.is_batch() && bare_host(&url) != bare_host(&ctx.seed) {
         options.headers.0.retain(|(k, _)| !is_credential_header(k));
     }
 
@@ -184,7 +225,8 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
             url: url.clone(),
             options: options.clone(),
         };
-        match ctx.inner.pipeline.scrape(request, true, slot).await {
+        let known = ctx.known(&page).await;
+        match ctx.inner.pipeline.scrape(request, true, known, slot).await {
             Ok(scraped) => {
                 let response = &scraped.response;
                 if response.status == 429 || response.challenge.kind == ChallengeKind::RateLimited {
@@ -199,7 +241,7 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
                     }
                     let error = SondeError::new(ErrorCode::RateLimited, "target is rate limiting")
                         .with_fix("Raise delay_ms or lower concurrency.");
-                    return done(Outcome::Failed(error), throttled);
+                    return done(Outcome::Failed(error), throttled, spaced);
                 }
                 let landed = ctx.identity.normalize(&scraped.final_url);
                 if !is_seed && landed != url {
@@ -208,12 +250,12 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
                             ErrorCode::Forbidden,
                             "redirected outside the crawl scope",
                         );
-                        return done(Outcome::Failed(error), throttled);
+                        return done(Outcome::Failed(error), throttled, spaced);
                     }
                     if origin_of(&landed) == origin_of(&url)
                         && rules.as_ref().is_some_and(|r| !r.is_allowed(&landed))
                     {
-                        return done(Outcome::Skipped, throttled);
+                        return done(Outcome::Skipped, throttled, spaced);
                     }
                 }
                 // An empty SPA shell is a real (if thin) page; bot walls are not.
@@ -224,10 +266,10 @@ async fn run_page(ctx: Arc<Context>, scope: Arc<Scope>, page: PageRow, url: Url)
                 } else {
                     Outcome::Done(Box::new(scraped))
                 };
-                return done(outcome, throttled);
+                return done(outcome, throttled, spaced);
             }
             Err(e) if e.is_retryable() && attempt == 0 => attempt += 1,
-            Err(e) => return done(Outcome::Failed(e), throttled),
+            Err(e) => return done(Outcome::Failed(e), throttled, spaced),
         }
     }
 }
@@ -252,7 +294,8 @@ async fn read_sitemaps(ctx: Arc<Context>, out: mpsc::Sender<Vec<SitemapEntry>>) 
 struct HostQueue {
     waiting: VecDeque<i64>,
     active: usize,
-    throttled: bool,
+    spaced: bool,
+    pace: Pace,
 }
 
 enum Step {
@@ -262,7 +305,7 @@ enum Step {
     Done(Vec<Url>),
 }
 
-struct Known {
+struct Visited {
     depth: u32,
     step: Step,
 }
@@ -282,7 +325,7 @@ struct Frontier {
     /// that led there.
     seen: HashMap<String, i64>,
     /// Unfinished pages, and finished ones while a shorter path to them may turn up.
-    pages: HashMap<i64, Known>,
+    pages: HashMap<i64, Visited>,
     /// Number of unfinished pages per depth.
     open: BTreeMap<u32, usize>,
     hosts: HashMap<String, HostQueue>,
@@ -309,7 +352,7 @@ impl Frontier {
         *self.open.entry(page.depth).or_default() += 1;
         self.pages.insert(
             page.id,
-            Known {
+            Visited {
                 depth: page.depth,
                 step: Step::Waiting(page),
             },
@@ -325,7 +368,7 @@ impl Frontier {
                 self.seen.insert(row.key, row.id);
                 self.pages.insert(
                     row.id,
-                    Known {
+                    Visited {
                         depth: row.depth,
                         step: Step::Done(links),
                     },
@@ -338,14 +381,19 @@ impl Frontier {
     }
 
     /// Next page of the first host that has room, rotating between hosts.
-    fn next(&mut self, per_host: usize) -> Option<(String, PageRow, Url)> {
+    /// Also returns the gap to keep to the host's other requests.
+    fn next(&mut self, per_host: usize) -> Option<(String, PageRow, Url, Duration)> {
         for _ in 0..self.rotation.len() {
             let host = self.rotation.pop_front()?;
             self.rotation.push_back(host.clone());
             let Some(queue) = self.hosts.get_mut(&host) else {
                 continue;
             };
-            let cap = if queue.throttled { 1 } else { per_host };
+            let cap = if queue.spaced {
+                1
+            } else {
+                queue.pace.slots(per_host)
+            };
             while queue.active < cap {
                 let Some(id) = queue.waiting.pop_front() else {
                     break;
@@ -358,17 +406,22 @@ impl Frontier {
                     && let Ok(url) = Url::parse(&page.url)
                 {
                     queue.active += 1;
-                    return Some((host, page, url));
+                    return Some((host, page, url, queue.pace.gap()));
                 }
             }
         }
         None
     }
 
-    fn release(&mut self, host: &str, throttled: bool) {
+    fn release(&mut self, host: &str, done: &PageDone, per_host: usize) {
         if let Some(queue) = self.hosts.get_mut(host) {
             queue.active = queue.active.saturating_sub(1);
-            queue.throttled |= throttled;
+            queue.spaced |= done.spaced;
+            if done.throttled {
+                queue.pace.refused();
+            } else if matches!(done.outcome, Outcome::Done(_)) {
+                queue.pace.answered(per_host);
+            }
         }
     }
 
@@ -439,6 +492,7 @@ struct Crawl {
     scope: Arc<Scope>,
     section: Section,
     frontier: Frontier,
+    revisited: bool,
 }
 
 impl Crawl {
@@ -488,7 +542,11 @@ impl Crawl {
 
     /// Queue what a sitemap lists. The limit goes to the crawled section first: entries
     /// elsewhere wait until nothing else is left.
-    fn discover_listed(&mut self, entries: &[SitemapEntry], change: &mut Change) {
+    fn discover_listed(&mut self, mut entries: Vec<SitemapEntry>, change: &mut Change) {
+        if let Some(previous) = &self.ctx.previous {
+            // Dates in sitemaps are often wrong, so they only decide who gets the limit first.
+            entries.sort_by_key(|e| !is_newer(e.lastmod.as_deref(), previous.created_at));
+        }
         let mut now = Vec::new();
         for url in self.relevant(entries.iter().map(|e| e.loc.as_str())) {
             let key = self.ctx.identity.key(&url);
@@ -512,6 +570,23 @@ impl Crawl {
         }
     }
 
+    /// Queue the pages of the previous crawl that this one did not come across: they may be
+    /// gone, or just no longer linked.
+    async fn revisit(&mut self, change: &mut Change) -> SondeResult<()> {
+        let Some(previous) = self.ctx.previous.as_ref().filter(|_| !self.revisited) else {
+            return Ok(());
+        };
+        self.revisited = true;
+        let pages = self.ctx.inner.store.stamped_pages(&previous.id).await?;
+        for page in pages {
+            if !self.frontier.seen.contains_key(&page.landed_key) {
+                let url = self.relevant(std::iter::once(page.url.as_str()));
+                self.discover(vec![(url, page.depth)], change);
+            }
+        }
+        Ok(())
+    }
+
     /// Store `change`. `false` once the job has ended or runs elsewhere.
     async fn apply(&mut self, change: Change) -> SondeResult<bool> {
         if change.is_empty() {
@@ -529,6 +604,10 @@ impl Crawl {
     /// Persist one finished page together with what it links to.
     async fn record(&mut self, page: PageRow, outcome: Outcome) -> SondeResult<bool> {
         let is_seed = page.depth == 0;
+        let is_batch = self.ctx.is_batch();
+        let incremental = self.ctx.request.incremental;
+        // Keep the links of pages that may be answered with "not modified" next time.
+        let mut keep_links = false;
         let mut change = Change::default();
         let mut depth = self.frontier.close(page.id).unwrap_or(page.depth);
         let mut found = Vec::new();
@@ -540,7 +619,7 @@ impl Crawl {
                 let landed = self.ctx.identity.normalize(&scraped.final_url);
                 let key = self.ctx.identity.key(&landed);
                 let mut original = None;
-                if key != page.key {
+                if key != page.key && !is_batch {
                     let known = self.frontier.seen.get(&key).copied();
                     let twin = known.filter(|id| self.frontier.is_waiting(*id));
                     if let Some(closer) = twin.and_then(|id| self.frontier.close(id)) {
@@ -548,6 +627,9 @@ impl Crawl {
                         change
                             .finished
                             .extend(twin.map(|id| (id, PageRecord::Skipped)));
+                        if incremental {
+                            change.stamps.extend(twin.map(|id| (id, Stamp::Gone)));
+                        }
                         self.frontier.total = self.frontier.total.saturating_sub(1);
                         if closer < depth {
                             depth = closer;
@@ -555,7 +637,7 @@ impl Crawl {
                         }
                     }
                     if known.is_none() || twin.is_some() {
-                        self.frontier.seen.insert(key, page.id);
+                        self.frontier.seen.insert(key.clone(), page.id);
                     } else if !is_seed {
                         original = known;
                     }
@@ -572,10 +654,17 @@ impl Crawl {
                     if let Some(again) = self.frontier.lower(original, depth, &mut change) {
                         found.push((again, depth.saturating_add(1)));
                     }
+                    if incremental {
+                        change.stamps.push((page.id, Stamp::Gone));
+                    }
                     PageRecord::Skipped
                 } else {
-                    let follow = (200..300).contains(&scraped.response.status)
-                        && !self.ctx.request.sitemap_only;
+                    let ok = (200..300).contains(&scraped.response.status);
+                    if incremental && let Some(stamp) = Stamp::of(&scraped, key) {
+                        keep_links = stamp.can_ask_again();
+                        change.stamps.push((page.id, stamp));
+                    }
+                    let follow = ok && !is_batch && !self.ctx.request.sitemap_only;
                     if follow {
                         let all = scraped.links.iter().take(MAX_LINKS_PER_PAGE);
                         links = self.relevant(all.map(|l| l.url.as_str()));
@@ -586,16 +675,21 @@ impl Crawl {
         };
         if matches!(record, PageRecord::Skipped) {
             self.frontier.total = self.frontier.total.saturating_sub(1);
-        } else if self.frontier.may_get_closer(depth) {
-            let stored = links.iter().map(|l| l.as_str().to_owned()).collect();
-            change.links.push((page.id, stored));
-            self.frontier.pages.insert(
-                page.id,
-                Known {
-                    depth,
-                    step: Step::Done(links.clone()),
-                },
-            );
+        } else {
+            let may_get_closer = self.frontier.may_get_closer(depth);
+            if may_get_closer || keep_links {
+                let stored = links.iter().map(|l| l.as_str().to_owned()).collect();
+                change.links.push((page.id, stored));
+            }
+            if may_get_closer {
+                self.frontier.pages.insert(
+                    page.id,
+                    Visited {
+                        depth,
+                        step: Step::Done(links.clone()),
+                    },
+                );
+            }
         }
         change.finished.push((page.id, record));
         found.push((links, depth.saturating_add(1)));
@@ -616,9 +710,13 @@ impl Crawl {
             ctx.inner.settings.per_host_concurrency
         };
 
-        let (listed, mut sitemaps) = mpsc::channel(MAX_SITEMAP_FILES);
+        let (listed, mut sitemaps) = mpsc::channel(SITEMAP_BACKLOG);
         let mut reader = None;
-        if !request.ignore_sitemap && request.max_depth > 0 && self.frontier.total < request.limit {
+        if !request.ignore_sitemap
+            && !ctx.is_batch()
+            && request.max_depth > 0
+            && self.frontier.total < request.limit
+        {
             let read = tokio::spawn(read_sitemaps(ctx.clone(), listed));
             reader = Some(AbortOnDropHandle::new(read));
             self.frontier.sitemap_open = true;
@@ -629,11 +727,11 @@ impl Crawl {
         let mut nearest = None;
         loop {
             while tasks.len() < concurrency {
-                let Some((host, page, url)) = self.frontier.next(per_host) else {
+                let Some((host, page, url, gap)) = self.frontier.next(per_host) else {
                     break;
                 };
-                let task =
-                    tasks.spawn(run_page(ctx.clone(), self.scope.clone(), page.clone(), url));
+                let run = run_page(ctx.clone(), self.scope.clone(), page.clone(), url, gap);
+                let task = tasks.spawn(run);
                 running.insert(task.id(), (host, page));
             }
             if self.frontier.total >= request.limit && reader.take().is_some() {
@@ -646,6 +744,7 @@ impl Crawl {
             }
             if tasks.is_empty() && reader.is_none() {
                 let mut change = Change::default();
+                self.revisit(&mut change).await?;
                 self.use_reserve(&mut change);
                 if change.is_empty() {
                     return Ok(true);
@@ -668,19 +767,20 @@ impl Crawl {
                             PageDone {
                                 outcome: Outcome::Failed(SondeError::internal("page task crashed")),
                                 throttled: false,
+                                spaced: false,
                             },
                         ),
                     };
                     let Some((host, page)) = running.remove(&id) else {
                         continue;
                     };
-                    self.frontier.release(&host, done.throttled);
+                    self.frontier.release(&host, &done, per_host);
                     self.record(page, done.outcome).await?
                 }
                 entries = sitemaps.recv(), if reader.is_some() && seed_done => match entries {
                     Some(entries) => {
                         let mut change = Change::default();
-                        self.discover_listed(&entries, &mut change);
+                        self.discover_listed(entries, &mut change);
                         self.apply(change).await?
                     }
                     None => {
@@ -694,6 +794,20 @@ impl Crawl {
                 return Ok(false);
             }
         }
+    }
+}
+
+/// Whether a sitemap's `lastmod`, a date or a time, is not before `since`.
+fn is_newer(lastmod: Option<&str>, since: DateTime<Utc>) -> bool {
+    let Some(lastmod) = lastmod.map(str::trim) else {
+        return false;
+    };
+    match DateTime::parse_from_rfc3339(lastmod) {
+        Ok(at) => at >= since,
+        Err(_) => lastmod
+            .get(..10)
+            .and_then(|day| day.parse::<NaiveDate>().ok())
+            .is_some_and(|day| day >= since.date_naive()),
     }
 }
 
@@ -740,16 +854,22 @@ async fn crawl(
             identity,
             seed,
             robots: DashMap::new(),
+            previous: stored.previous,
         }),
         filter,
         scope: Arc::new(scope),
         section,
         frontier,
+        revisited: false,
     };
     if !job.drive().await? {
         return Ok(None);
     }
 
+    // Whether any page of a batch worked says nothing about the others.
+    if job.ctx.is_batch() {
+        return Ok(Some((CrawlJobStatus::Completed, None)));
+    }
     let summary = inner.store.job(id).await?;
     if summary.completed == 0 && summary.failed > 0 {
         let error = inner.store.seed_error(id).await?;

@@ -63,6 +63,9 @@ impl BrowserPool for SpyPool {
     fn subscribe(&self) -> broadcast::Receiver<SessionInfo> {
         self.inner.subscribe()
     }
+    async fn put_file(&self, id: &str, name: &str, content: Bytes) -> SondeResult<()> {
+        self.inner.put_file(id, name, content).await
+    }
     async fn act(&self, id: &str, req: PageActionRequest) -> SondeResult<PageSnapshot> {
         self.inner.act(id, req).await
     }

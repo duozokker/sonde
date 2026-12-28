@@ -19,7 +19,9 @@
 //! # }
 //! ```
 
+mod contacts;
 mod discovery;
+mod elements;
 mod job;
 mod map;
 mod politeness;
@@ -38,16 +40,17 @@ use politeness::{HostLimiter, Slots};
 use scrape::{Pipeline, millis};
 use sha2::{Digest, Sha256};
 use sonde_proto::{
-    BrowserPool, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest, Crawler, EgressGuard,
-    ErrorCode, Extractor, Fetcher, MapRequest, MapResponse, ScrapeRequest, ScrapeResponse,
-    SondeError, SondeResult, async_trait, new_id,
+    BrowserPool, CrawlChanges, CrawlJob, CrawlJobStatus, CrawlPage, CrawlRequest, Crawler,
+    EgressGuard, ErrorCode, ExtractFormat, Extractor, Fetcher, MapRequest, MapResponse,
+    ScrapeRequest, ScrapeResponse, SondeError, SondeResult, async_trait, new_id,
 };
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, Once},
     time::{Duration, Instant},
 };
-use store::Store;
+use store::{NewPage, Store};
 use tokio::{
     runtime::Handle,
     sync::broadcast,
@@ -65,11 +68,13 @@ const MAX_PAGES: usize = 100_000;
 /// a busy machine does not lose its jobs.
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const EVICT_EVERY: Duration = Duration::from_secs(600);
+/// No copy of a page is served or kept beyond this, whatever a request accepts.
+const MAX_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 #[derive(Debug, Clone)]
 struct Settings {
     cache_ttl: Duration,
-    cache_entries: usize,
+    cache_max_bytes: u64,
     host_delay: Duration,
     max_crawl_delay: Duration,
     per_host_concurrency: usize,
@@ -84,7 +89,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             cache_ttl: Duration::ZERO,
-            cache_entries: 10_000,
+            cache_max_bytes: 256 * 1024 * 1024,
             host_delay: Duration::from_millis(100),
             max_crawl_delay: Duration::from_secs(30),
             per_host_concurrency: 4,
@@ -133,10 +138,17 @@ impl CrawlerBuilder {
         self
     }
 
-    /// Reuse successful scrapes for `ttl`. Requests with custom headers or a proxy are
-    /// never cached, and crawl jobs always fetch fresh. Off by default.
+    /// Reuse successful scrapes for `ttl` when a request does not set `max_age_ms` itself.
+    /// Requests with custom headers or a proxy are never cached, and crawl jobs always
+    /// fetch fresh. Off by default.
     pub fn cache_ttl(mut self, ttl: Duration) -> Self {
         self.settings.cache_ttl = ttl;
+        self
+    }
+
+    /// The oldest copies go when all together exceed this many MiB. Default 256.
+    pub fn cache_max_mb(mut self, mb: u64) -> Self {
+        self.settings.cache_max_bytes = mb.saturating_mul(1024 * 1024);
         self
     }
 
@@ -212,9 +224,7 @@ impl CrawlerBuilder {
         });
         if self.resume {
             inner.spawn_until_shutdown(Inner::adopt_jobs);
-            if inner.settings.retention.is_some() || inner.settings.store_max_bytes.is_some() {
-                inner.spawn_until_shutdown(Inner::evict_jobs);
-            }
+            inner.spawn_until_shutdown(Inner::evict_old);
         }
         Ok(DefaultCrawler { inner })
     }
@@ -295,7 +305,7 @@ impl Inner {
         }
     }
 
-    async fn evict_jobs(self: Arc<Self>) {
+    async fn evict_old(self: Arc<Self>) {
         let mut tick = interval(EVICT_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let Settings {
@@ -305,6 +315,12 @@ impl Inner {
         } = self.settings;
         loop {
             tick.tick().await;
+            if let Err(e) = self.store.cache_expire(MAX_CACHE_AGE).await {
+                tracing::warn!(code = %e.code, "cannot delete old copies of pages");
+            }
+            if retention.is_none() && store_max_bytes.is_none() {
+                continue;
+            }
             if let Err(e) = self.store.evict(retention, store_max_bytes).await {
                 tracing::warn!(code = %e.code, "cannot delete old crawls");
             }
@@ -378,16 +394,24 @@ impl DefaultCrawler {
         }
     }
 
-    /// Cache identity, or `None` when the request must not be cached.
-    fn cache_key(&self, req: &ScrapeRequest) -> Option<String> {
-        if self.inner.settings.cache_ttl.is_zero()
-            || !req.options.headers.is_empty()
-            || req.options.proxy.is_some()
-        {
+    /// How old a copy may be and its key, or `None` when the request must not be cached.
+    fn cache_key(&self, req: &ScrapeRequest) -> Option<(Duration, String)> {
+        let options = &req.options;
+        let max_age = match options.max_age_ms {
+            Some(ms) => Duration::from_millis(ms).min(MAX_CACHE_AGE),
+            None if self.inner.settings.cache_ttl.is_zero() => return None,
+            None => self.inner.settings.cache_ttl.min(MAX_CACHE_AGE),
+        };
+        // Whatever a header says, the answer may be meant for this caller alone.
+        if !options.headers.is_empty() || options.proxy.is_some() {
             return None;
         }
-        let encoded = serde_json::to_vec(req).ok()?;
-        Some(hex::encode(Sha256::digest(encoded)))
+        let mut same = req.clone();
+        same.options.max_age_ms = None;
+        same.options.store_in_cache = true;
+        same.options.timeout_ms = 0;
+        let encoded = serde_json::to_vec(&same).ok()?;
+        Some((max_age, hex::encode(Sha256::digest(encoded))))
     }
 }
 
@@ -397,10 +421,10 @@ impl Crawler for DefaultCrawler {
         let started = Instant::now();
         let inner = &self.inner;
         inner.pipeline.check(&req.url, &req.options)?;
-        let key = self.cache_key(&req);
-        let ttl = inner.settings.cache_ttl;
-        if let Some(key) = &key {
-            match inner.store.cache_get(key, ttl).await {
+        let cached = self.cache_key(&req);
+        let store = req.options.store_in_cache;
+        if let Some((max_age, key)) = cached.as_ref().filter(|(age, _)| !age.is_zero()) {
+            match inner.store.cache_get(key, *max_age).await {
                 Ok(Some(mut hit)) => {
                     hit.elapsed_ms = millis(started.elapsed());
                     return Ok(hit);
@@ -418,13 +442,14 @@ impl Crawler for DefaultCrawler {
                     .with_fix("Retry later, or raise timeout_ms.")
             })?;
         req.options.timeout_ms -= millis(queued.elapsed()).min(req.options.timeout_ms);
-        let response = inner.pipeline.scrape(req, false, slot).await?.response;
-        if let Some(key) = key
+        let scraped = inner.pipeline.scrape(req, false, None, slot).await?;
+        let response = scraped.response;
+        if let Some((_, key)) = cached.filter(|_| store)
             && (200..300).contains(&response.status)
             && !response.challenge.is_blocked()
             && let Err(e) = inner
                 .store
-                .cache_put(key, response.clone(), ttl, inner.settings.cache_entries)
+                .cache_put(key, response.clone(), inner.settings.cache_max_bytes)
                 .await
         {
             tracing::warn!(code = %e.code, "scrape cache write failed");
@@ -445,26 +470,54 @@ impl Crawler for DefaultCrawler {
         if req.sitemap_only && req.ignore_sitemap {
             return Err(sitemap_conflict());
         }
+        let is_batch = !req.urls.is_empty();
+        if is_batch && req.incremental {
+            return Err(
+                SondeError::invalid("`urls` cannot be crawled incrementally")
+                    .with_fix("Drop `incremental`, or crawl the site from one `url`."),
+            );
+        }
+        if req.urls.len() > MAX_PAGES {
+            return Err(SondeError::invalid("too many `urls`")
+                .with_fix(format!("Pass at most {MAX_PAGES}.")));
+        }
+        for url in &req.urls {
+            inner.pipeline.check_url(url)?;
+        }
+        let formats = &mut req.scrape.extract.formats;
+        if req.incremental && !formats.contains(&ExtractFormat::Markdown) {
+            formats.push(ExtractFormat::Markdown);
+        }
         req.limit = req.limit.min(MAX_PAGES);
         let identity = Identity::new(&inner.pipeline, &req);
         req.url = identity.normalize(&req.url);
         job::PathFilter::new(&req)?;
 
+        let seeds: Vec<NewPage> = if is_batch {
+            // Listed pages are taken as they are: the caller looks for exactly these.
+            let mut seen = HashSet::new();
+            let unique = std::mem::take(&mut req.urls).into_iter();
+            let unique: Vec<_> = unique.filter(|u| seen.insert(u.clone())).collect();
+            let pages = unique.iter().map(|url| NewPage::seed(url.to_string(), url));
+            let pages = pages.collect();
+            req.limit = unique.len();
+            req.urls = unique;
+            pages
+        } else {
+            vec![NewPage::seed(identity.key(&req.url), &req.url)]
+        };
         let job = CrawlJob {
-            id: new_id("crawl"),
+            id: new_id(if is_batch { "batch" } else { "crawl" }),
             status: CrawlJobStatus::Queued,
-            url: req.url.to_string(),
-            total: 1,
+            url: seeds[0].url.clone(),
+            total: seeds.len(),
             completed: 0,
             failed: 0,
             created_at: chrono::Utc::now(),
             finished_at: None,
             error: None,
         };
-        inner
-            .store
-            .create_job(job.clone(), &req, identity.key(&req.url))
-            .await?;
+        inner.store.create_job(job.clone(), &req, seeds).await?;
         let has_secrets = req
             .scrape
             .proxy
@@ -489,6 +542,15 @@ impl Crawler for DefaultCrawler {
 
     async fn pages(&self, id: &str, cursor: Option<&str>, limit: usize) -> SondeResult<CrawlPage> {
         self.inner.store.pages(id, cursor, limit).await
+    }
+
+    async fn changes(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> SondeResult<CrawlChanges> {
+        self.inner.store.changes(id, cursor, limit).await
     }
 
     async fn cancel(&self, id: &str) -> SondeResult<CrawlJob> {

@@ -5,6 +5,7 @@ mod bing;
 mod brave;
 mod duckduckgo;
 mod github;
+mod parallel;
 mod searxng;
 mod serper;
 mod startpage;
@@ -15,13 +16,14 @@ pub use bing::BingHtmlEngine;
 pub use brave::BraveApiEngine;
 pub use duckduckgo::DuckDuckGoHtmlEngine;
 pub use github::GitHubSearchEngine;
+pub use parallel::ParallelEngine;
 pub use searxng::SearxngEngine;
 pub use serper::SerperApiEngine;
 pub use startpage::StartpageHtmlEngine;
 pub use wikipedia::WikipediaEngine;
 
 use crate::{
-    canonical::{DomainFilter, clean_url},
+    canonical::{DomainFilter, canonicalize_url, clean_url},
     text,
 };
 use scraper::Selector;
@@ -30,11 +32,22 @@ use sonde_proto::{
     BrowserProfile, Bytes, ChallengeKind, Citation, ErrorCode, FetchRequest, FetchResponse,
     Fetcher, SearchHit, SearchRequest, SearchResponse, SondeError, SondeResult, Url,
 };
-use std::{fmt, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::Semaphore;
 
 const TIMEOUT_MS: u64 = 10_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A page with fewer new results than this is the last one.
+const FULL_PAGE: usize = 5;
+const MAX_PAGES: u32 = 3;
+/// Time for a further page, and how early the page before it has to be there. Together
+/// well below the time limit of a basic search, which would discard the first page too.
+const NEXT_PAGE: Duration = Duration::from_millis(1500);
 /// Larger answers take milliseconds to parse, which would stall an async worker.
 const MAX_INLINE_PARSE: usize = 32 * 1024;
 /// Keeps a burst of searches from claiming a thread per answer.
@@ -48,6 +61,8 @@ struct RawHit {
     url: String,
     snippet: String,
     published: Option<String>,
+    /// For an engine that asks others: who found it, and at which rank.
+    sources: Vec<Citation>,
 }
 
 #[derive(Clone)]
@@ -95,22 +110,74 @@ impl Client {
         parse: Parser,
     ) -> SondeResult<SearchResponse> {
         let started = Instant::now();
-        let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
+        let raw = self.raw_hits(fetch, parse).await?;
+        self.response(req, raw, started)
+    }
+
+    /// Like [`Self::run`], for engines whose first page can be too short for
+    /// `max_results`. `page` gets the 1-based page number.
+    async fn run_pages(
+        &self,
+        req: &SearchRequest,
+        page: impl Fn(u32) -> SondeResult<FetchRequest>,
+        parse: Parser,
+    ) -> SondeResult<SearchResponse> {
+        let started = Instant::now();
+        let mut raw = self.raw_hits(page(1)?, parse).await?;
+        let mut seen: HashSet<_> = raw
+            .iter()
+            .filter_map(|h| canonicalize_url(&h.url))
+            .collect();
+        let mut new = raw.len();
+        for number in 2..=MAX_PAGES {
+            if raw.len() >= req.max_results || new < FULL_PAGE || started.elapsed() > NEXT_PAGE {
+                break;
+            }
+            let mut fetch = page(number)?;
+            fetch.timeout_ms = u64::try_from(NEXT_PAGE.as_millis()).unwrap_or(TIMEOUT_MS);
+            // What is there already is worth more than the reason why there is no more.
+            let Ok(more) = self.raw_hits(fetch, parse).await else {
+                break;
+            };
+            let before = raw.len();
+            let offset = u32::try_from(before).unwrap_or(u32::MAX);
+            raw.extend(more.into_iter().filter_map(|mut hit| {
+                for source in &mut hit.sources {
+                    source.rank = source.rank.saturating_add(offset);
+                }
+                seen.insert(canonicalize_url(&hit.url)?).then_some(hit)
+            }));
+            new = raw.len() - before;
+        }
+        self.response(req, raw, started)
+    }
+
+    async fn raw_hits(&self, fetch: FetchRequest, parse: Parser) -> SondeResult<Vec<RawHit>> {
         let resp = self.fetcher.fetch(fetch).await?;
         if !(200..300).contains(&resp.status) {
             return Err(self.status_error(&resp));
         }
         // Result pages about captchas can look like one, so readable results win over
         // the verdict.
-        let raw = match parse_answer(resp.body.clone(), parse).await {
-            Ok(raw) if !raw.is_empty() => raw,
+        match parse_answer(resp.body.clone(), parse).await {
+            Ok(raw) if !raw.is_empty() => Ok(raw),
             _ if resp.challenge.is_blocked()
                 && resp.challenge.kind != ChallengeKind::EmptySpaShell =>
             {
-                return Err(resp.challenge.to_error());
+                Err(resp.challenge.to_error())
             }
-            other => other?,
-        };
+            other => other,
+        }
+    }
+
+    /// Clean, filter and number what an engine found.
+    fn response(
+        &self,
+        req: &SearchRequest,
+        raw: Vec<RawHit>,
+        started: Instant,
+    ) -> SondeResult<SearchResponse> {
+        let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
         let results: Vec<SearchHit> = raw
             .into_iter()
             .filter_map(|raw| Some((clean_url(&raw.url)?, raw)))
@@ -128,10 +195,12 @@ impl Client {
                 engine: self.engine.to_owned(),
                 engines_matched: vec![self.engine.to_owned()],
                 published_date: raw.published.as_deref().and_then(text::date),
-                citations: vec![Citation {
+                citations: std::iter::once(Citation {
                     engine: self.engine.to_owned(),
                     rank,
-                }],
+                })
+                .chain(raw.sources)
+                .collect(),
                 raw_content: None,
             })
             .collect();

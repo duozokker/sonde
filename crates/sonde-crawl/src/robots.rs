@@ -10,7 +10,6 @@ pub const ROBOTS_AGENT: &str = "sonde";
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_RULES: usize = 4096;
 const MAX_PATTERN: usize = 2048;
-const MAX_SITEMAPS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
@@ -96,7 +95,7 @@ impl Robots {
                         }
                     }
                 }
-                "sitemap" if !value.is_empty() && sitemaps.len() < MAX_SITEMAPS => {
+                "sitemap" if !value.is_empty() => {
                     sitemaps.push(value.to_owned());
                 }
                 _ => {}

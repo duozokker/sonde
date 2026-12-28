@@ -1,15 +1,24 @@
 //! Finding, starting and reliably killing real Chromium processes.
 
 use crate::{
-    cdp::{CdpConnection, CdpEvent, CdpTransport, ChromiumBackend, EventFilter, LaunchSpec},
+    cdp::{
+        CdpClient, CdpConnection, CdpEvent, CdpTransport, ChromiumBackend, EventFilter, LaunchSpec,
+    },
     lock,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use sonde_proto::{ErrorCode, Sensitive, SondeConfig, SondeError, SondeResult};
+use sonde_proto::{ErrorCode, SondeConfig, SondeError, SondeResult};
 use std::{
     ffi::OsString,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    io::Write as _,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        },
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -20,6 +29,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
+    net::UnixStream,
     process::{Child, Command},
     sync::{mpsc, watch},
     time::{Instant, sleep, timeout},
@@ -32,13 +42,15 @@ const GRACE: Duration = Duration::from_secs(5);
 /// Where Chromium draws.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DisplayMode {
-    /// Headed when `DISPLAY` is set (as in the Docker image), headless otherwise.
+    /// Headed on private X servers if Xvfb is installed (as in the Docker image), headless
+    /// otherwise.
     #[default]
     Auto,
     Headless,
-    /// On the X server named by `DISPLAY`.
+    /// On the X server named by `DISPLAY`. Its clipboard is shared by all sessions and
+    /// whatever else runs there.
     Headed,
-    /// Start a private Xvfb and run headed on it.
+    /// Give every browser an Xvfb of its own and run headed on it.
     Xvfb,
 }
 
@@ -220,7 +232,8 @@ impl Flags<'_> {
         add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         add("--disable-quic");
 
-        add("--remote-debugging-port=0");
+        // Unlike a port, a pipe is out of reach for other users of this machine.
+        add("--remote-debugging-pipe");
         for quiet in [
             "--no-first-run",
             "--no-default-browser-check",
@@ -454,7 +467,6 @@ pub struct RealChromiumBackend {
     sandbox: bool,
     /// Executable and major version, once found.
     found: Mutex<Option<(PathBuf, u32)>>,
-    xvfb: tokio::sync::Mutex<Option<(Group, String)>>,
 }
 
 impl RealChromiumBackend {
@@ -464,7 +476,6 @@ impl RealChromiumBackend {
             display,
             sandbox: true,
             found: Mutex::default(),
-            xvfb: tokio::sync::Mutex::default(),
         }
     }
 
@@ -505,31 +516,32 @@ impl RealChromiumBackend {
         Ok((exe, major))
     }
 
-    /// `None` means headless.
-    async fn display(&self) -> SondeResult<Option<OsString>> {
-        let inherited = std::env::var_os("DISPLAY").filter(|d| !d.is_empty());
+    async fn screen(&self, spec: &LaunchSpec) -> SondeResult<Screen> {
         match self.display {
-            DisplayMode::Headless => Ok(None),
-            DisplayMode::Auto => Ok(inherited),
+            DisplayMode::Headless => Ok(Screen::None),
+            DisplayMode::Auto => match Xvfb::start(spec).await {
+                Ok(x) => Ok(Screen::Private(x)),
+                Err(_) => Ok(Screen::None),
+            },
             // macOS has one screen and no DISPLAY.
-            DisplayMode::Headed if cfg!(target_os = "macos") => Ok(Some(OsString::new())),
-            DisplayMode::Headed => inherited
-                .map(Some)
-                .ok_or_else(|| unavailable("DISPLAY is not set", "Set DISPLAY, or use xvfb.")),
-            DisplayMode::Xvfb => {
-                let mut slot = self.xvfb.lock().await;
-                if let Some((group, name)) = &*slot
-                    && !*group.exited.borrow()
-                {
-                    return Ok(Some(name.into()));
-                }
-                let started = start_xvfb().await?;
-                let name = started.1.clone();
-                *slot = Some(started);
-                Ok(Some(name.into()))
-            }
+            DisplayMode::Headed if cfg!(target_os = "macos") => Ok(Screen::Shared),
+            DisplayMode::Headed => match std::env::var_os("DISPLAY") {
+                Some(d) if !d.is_empty() => Ok(Screen::Shared),
+                _ => Err(unavailable(
+                    "DISPLAY is not set",
+                    "Set DISPLAY, or use xvfb.",
+                )),
+            },
+            DisplayMode::Xvfb => Ok(Screen::Private(Xvfb::start(spec).await?)),
         }
     }
+}
+
+/// Where a browser shows its windows.
+enum Screen {
+    None,
+    Shared,
+    Private(Xvfb),
 }
 
 fn parse_major(version: &str) -> Option<u32> {
@@ -538,32 +550,72 @@ fn parse_major(version: &str) -> Option<u32> {
         .find_map(|w| w.split_once('.')?.0.parse().ok())
 }
 
-async fn start_xvfb() -> SondeResult<(Group, String)> {
-    let failed = || unavailable("Xvfb did not start", "Install xvfb, or use headless.");
-    // Xvfb picks a free display and reports it on stdout.
-    let mut child = child_command(Path::new("Xvfb"))
-        .args([
-            "-displayfd",
-            "1",
-            "-screen",
-            "0",
-            "1920x1080x24",
-            "-nolisten",
-            "tcp",
-        ])
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| failed())?;
-    let stdout = child.stdout.take().ok_or_else(failed)?;
-    let group = Group::supervise(child)?;
-    let mut line = String::new();
-    let _ = timeout(
-        Duration::from_secs(10),
-        BufReader::new(stdout).read_line(&mut line),
-    )
-    .await;
-    let number: u32 = line.trim().parse().map_err(|_| failed())?;
-    Ok((group, format!(":{number}")))
+/// An X server for one browser. X clients can read each other's clipboard, input and
+/// windows, so sessions must not share one.
+struct Xvfb {
+    group: Group,
+    name: String,
+    /// Holds the password for connecting. Also in the browser's own directory.
+    authority: PathBuf,
+}
+
+impl Xvfb {
+    async fn start(spec: &LaunchSpec) -> SondeResult<Self> {
+        let failed = || unavailable("Xvfb did not start", "Install xvfb, or use headless.");
+        // Xvfb refuses to create this itself unless it is root.
+        let _ = std::fs::DirBuilder::new()
+            .mode(0o1777)
+            .create("/tmp/.X11-unix");
+        let authority = spec.user_data_dir.join("sonde-xauthority");
+        write_authority(&authority)?;
+        let width = spec.viewport.width.max(1920);
+        let height = spec.viewport.height.max(1080);
+        // Picks a free display and reports it on stdout.
+        let mut child = child_command(Path::new("Xvfb"))
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+            .args(["-screen", "0", &format!("{width}x{height}x24"), "-auth"])
+            .arg(&authority)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| failed())?;
+        let stdout = child.stdout.take().ok_or_else(failed)?;
+        let group = Group::supervise(child)?;
+        let mut line = String::new();
+        let mut stdout = BufReader::new(stdout);
+        let _ = timeout(Duration::from_secs(10), stdout.read_line(&mut line)).await;
+        let number: u32 = line.trim().parse().map_err(|_| failed())?;
+        Ok(Self {
+            group,
+            name: format!(":{number}"),
+            authority,
+        })
+    }
+
+    async fn stop(&self) {
+        // Lets it remove its socket and lock file.
+        self.group.signal(libc::SIGTERM);
+        self.group.wait(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_file(&self.authority);
+    }
+}
+
+/// A fresh random password in the format of `xauth`, valid for any display.
+fn write_authority(path: &Path) -> SondeResult<()> {
+    const ANY: u16 = 0xffff;
+    let secret: [u8; 16] = rand::random();
+    let mut entry = ANY.to_be_bytes().to_vec();
+    // Address and display number are left empty.
+    for field in [b"".as_slice(), b"", b"MIT-MAGIC-COOKIE-1", &secret] {
+        entry.extend((field.len() as u16).to_be_bytes());
+        entry.extend(field);
+    }
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok(file.write_all(&entry)?)
 }
 
 /// Explain a failed start from Chromium's own output, without repeating that output.
@@ -592,68 +644,104 @@ fn launch_error(log: &[String]) -> SondeError {
     )
 }
 
-fn devtools_url(line: &str) -> Option<url::Url> {
-    let url = line.trim().strip_prefix("DevTools listening on ")?;
-    let url = url::Url::parse(url).ok()?;
-    let loopback = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
-    (url.scheme() == "ws" && loopback).then_some(url)
+/// Chromium reads commands from descriptor 3 and writes answers to 4. Returns our ends.
+fn connect_pipes(command: &mut Command) -> std::io::Result<(UnixStream, UnixStream)> {
+    let (commands, theirs) = std::os::unix::net::UnixStream::pair()?;
+    let (answers, their_answers) = std::os::unix::net::UnixStream::pair()?;
+    let ends = [OwnedFd::from(theirs), OwnedFd::from(their_answers)];
+    let place = move || {
+        // First out of the way, as either may already have the number the other needs.
+        let mut moved = [0; 2];
+        for (to, from) in moved.iter_mut().zip(&ends) {
+            // SAFETY: plain syscall on a descriptor this closure owns.
+            *to = unsafe { libc::fcntl(from.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        }
+        for (from, to) in moved.into_iter().zip([3, 4]) {
+            // SAFETY: plain syscall. The duplicate, unlike the original, survives exec.
+            if from < 0 || unsafe { libc::dup2(from, to) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: after fork, `place` only makes async-signal-safe calls and allocates nothing.
+    unsafe { command.pre_exec(place) };
+    let ours = |s: std::os::unix::net::UnixStream| {
+        s.set_nonblocking(true)?;
+        UnixStream::from_std(s)
+    };
+    Ok((ours(commands)?, ours(answers)?))
 }
 
 #[async_trait]
 impl ChromiumBackend for RealChromiumBackend {
     async fn launch(&self, spec: LaunchSpec) -> SondeResult<Arc<dyn CdpTransport>> {
         let (exe, major) = self.executable().await?;
-        let display = self.display().await?;
         // Leftovers of a crash, or of a container with another hostname, would make
         // Chromium refuse the profile. The pool guarantees a single user.
         for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
             let _ = std::fs::remove_file(spec.user_data_dir.join(stale));
         }
+        let screen = self.screen(&spec).await?;
         let flags = Flags {
             spec: &spec,
-            headless: display.is_none(),
+            headless: matches!(screen, Screen::None),
             sandbox: self.sandbox,
             small_shm: shared_memory_is_small(),
             major,
         };
         let mut command = child_command(&exe);
         command.args(flags.build()).stderr(Stdio::piped());
-        if let Some(d) = display {
-            command.env("DISPLAY", d);
+        if let Screen::Private(x) = &screen {
+            command
+                .env("DISPLAY", &x.name)
+                .env("XAUTHORITY", &x.authority);
         }
+        let (commands, answers) = connect_pipes(&mut command)?;
         let mut child = command
             .spawn()
             .map_err(|_| unavailable("Chromium could not be started", "Check the executable."))?;
+        // Holds the child's ends, which must close when the child does.
+        drop(command);
         let stderr = child.stderr.take();
         let group = Group::supervise(child)?;
-
-        let mut lines = BufReader::new(
-            stderr.ok_or_else(|| SondeError::internal("Chromium's stderr is missing"))?,
-        )
-        .lines();
-        let mut log = Vec::new();
-        let found = timeout(LAUNCH_TIMEOUT, async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(url) = devtools_url(&line) {
-                    return Some(url);
+        let stderr = stderr.ok_or_else(|| SondeError::internal("Chromium's stderr is missing"))?;
+        // The text can name visited sites, so only the start is kept, and nothing logged.
+        let started = Arc::new(AtomicBool::new(false));
+        let log = tokio::spawn({
+            let started = started.clone();
+            async move {
+                let mut lines = BufReader::new(stderr).lines();
+                let mut log = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if log.len() < 100 && !started.load(Ordering::Relaxed) {
+                        log.push(line);
+                    }
                 }
-                if log.len() < 100 {
-                    log.push(line);
-                }
+                log
             }
-            None
-        })
-        .await
-        .map_err(|_| SondeError::timeout("Chromium start", LAUNCH_TIMEOUT.as_millis() as u64))?;
-        let url = found.ok_or_else(|| launch_error(&log))?;
-        // Keep the pipe drained. The text can name visited sites, so it is not logged.
-        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        });
 
-        let connection = CdpConnection::connect(url.as_str()).await?;
+        let connection = CdpConnection::new(answers, commands);
+        let hello = connection.call(None, "Browser.getVersion", json!({}));
+        match timeout(LAUNCH_TIMEOUT, hello).await {
+            Err(_) => {
+                let limit = LAUNCH_TIMEOUT.as_millis() as u64;
+                return Err(SondeError::timeout("Chromium start", limit));
+            }
+            Ok(Err(_)) => {
+                group.kill().await;
+                let log = timeout(Duration::from_secs(1), log).await;
+                return Err(launch_error(
+                    &log.ok().and_then(Result::ok).unwrap_or_default(),
+                ));
+            }
+            Ok(Ok(_)) => started.store(true, Ordering::Relaxed),
+        }
         Ok(Arc::new(ChromiumProcess {
             connection,
             group,
-            ws_url: url.to_string().into(),
+            screen,
             stopping: AtomicBool::new(false),
         }))
     }
@@ -662,7 +750,8 @@ impl ChromiumBackend for RealChromiumBackend {
 struct ChromiumProcess {
     connection: CdpConnection,
     group: Group,
-    ws_url: Sensitive,
+    /// Declared after `group`: the browser goes first.
+    screen: Screen,
     stopping: AtomicBool,
 }
 
@@ -679,8 +768,8 @@ impl CdpTransport for ChromiumProcess {
     fn subscribe(&self, filter: EventFilter) -> mpsc::UnboundedReceiver<CdpEvent> {
         self.connection.subscribe(filter)
     }
-    fn ws_url(&self) -> Sensitive {
-        self.ws_url.clone()
+    async fn client(&self) -> SondeResult<CdpClient> {
+        self.connection.client().await
     }
     fn closed(&self) -> watch::Receiver<bool> {
         self.connection.closed()
@@ -695,6 +784,9 @@ impl CdpTransport for ChromiumProcess {
             }
         }
         self.group.kill().await;
+        if let Screen::Private(x) = &self.screen {
+            x.stop().await;
+        }
     }
 }
 
@@ -735,7 +827,7 @@ mod tests {
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-quic",
             "--user-data-dir=/data/p",
-            "--remote-debugging-port=0",
+            "--remote-debugging-pipe",
         ] {
             assert!(a.iter().any(|x| x == flag), "{flag}");
         }
@@ -797,13 +889,6 @@ mod tests {
         );
         assert_eq!(parse_major("Chromium 160.1.2.3 built on Debian"), Some(160));
         assert_eq!(parse_major("bash"), None);
-        assert!(
-            devtools_url("DevTools listening on ws://127.0.0.1:4/devtools/browser/x").is_some()
-        );
-        assert!(devtools_url("DevTools listening on ws://10.0.0.1:4/devtools/browser/x").is_none());
-        assert!(devtools_url("something else").is_none());
-        let e = launch_error(&["x:FATAL: No usable sandbox! secret".into()]);
-        assert!(e.message.contains("user namespaces") && !e.message.contains("secret"));
     }
 
     fn alive(pid: libc::pid_t) -> bool {

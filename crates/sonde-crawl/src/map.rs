@@ -1,7 +1,7 @@
 //! Fast site mapper: sitemaps plus the links of the given page.
 
 use crate::{
-    discovery::{MAX_SITEMAP_FILES, Net, RobotsState},
+    discovery::{Net, RobotsState, SITEMAP_BACKLOG},
     politeness::HostLimiter,
     scrape::{Pipeline, Scraped, millis, net_options},
     sitemap_conflict,
@@ -33,6 +33,7 @@ enum Rank {
 struct Collector {
     scope: Scope,
     section: Section,
+    ignore_query: bool,
     /// Keyed by deduplication key.
     links: HashMap<String, (Rank, MapLink)>,
     /// Links that rank above `Site`.
@@ -44,6 +45,9 @@ impl Collector {
         let Ok(url) = Url::parse(url) else { return };
         let url = normalize_url(&url);
         if !self.scope.contains(&url) || is_asset(&url) {
+            return;
+        }
+        if self.ignore_query && url.query().is_some() {
             return;
         }
         let rank = if self.section.contains(&url) {
@@ -126,18 +130,20 @@ pub(crate) async fn run(
         delay: Duration::ZERO,
     };
 
-    let (listed, mut sitemaps) = mpsc::channel(MAX_SITEMAP_FILES);
+    let (listed, mut sitemaps) = mpsc::channel(SITEMAP_BACKLOG);
     let read = async move {
         if req.ignore_sitemap {
-            return;
+            return true;
         }
         let declared = match timeout_at(deadline, net.robots(&start)).await {
-            Ok(RobotsState::Rules(r)) => r.sitemaps().to_vec(),
-            _ => Vec::new(),
+            Ok(RobotsState::Rules(r)) => Some(r.sitemaps().to_vec()),
+            // There may be sitemaps we do not know of.
+            _ => None,
         };
         // Scope and search discard entries, so `limit` must not bound the read.
-        net.sitemaps(&start, &declared, MAX_LINKS, deadline, listed)
-            .await;
+        let known = declared.as_deref().unwrap_or_default();
+        let read_all = net.sitemaps(&start, known, MAX_LINKS, deadline, listed);
+        read_all.await && declared.is_some()
     };
     let page = async {
         let mut request = ScrapeRequest::new(req.url.clone());
@@ -145,7 +151,7 @@ pub(crate) async fn run(
         request.options.extract.formats = vec![ExtractFormat::Metadata];
         timeout_at(deadline, async {
             let slot = pipeline.slots.take().await;
-            pipeline.scrape(request, true, slot).await
+            pipeline.scrape(request, true, None, slot).await
         })
         .await
         .unwrap_or_else(|_| Err(SondeError::timeout("map", req.timeout_ms)))
@@ -157,6 +163,7 @@ pub(crate) async fn run(
     let mut found = Collector {
         scope: Scope::new(&req.url, req.include_subdomains, false),
         section: Section::new(&req.url),
+        ignore_query: req.ignore_query,
         links: HashMap::new(),
         preferred: 0,
     };
@@ -171,7 +178,10 @@ pub(crate) async fn run(
                 failure = found.add_page(got);
             }
             Some(entries) = sitemaps.recv() => early.extend(entries),
-            () = &mut read, if reading => reading = false,
+            complete = &mut read, if reading => {
+                reading = false;
+                truncated |= !complete;
+            }
             else => break,
         }
         // Only the page tells whether the site moved to another host.
@@ -184,14 +194,15 @@ pub(crate) async fn run(
         // With enough links from where the caller pointed, the rest of a large site is not
         // worth the wait. A search has to see everything.
         if words.is_empty() && !found.section.is_whole_site() && found.preferred >= limit {
-            truncated = reading || !sitemaps.is_empty();
+            truncated |= reading || !sitemaps.is_empty();
             break;
         }
     }
-    if found.links.is_empty()
-        && let Some(e) = failure
-    {
-        return Err(e);
+    if let Some(e) = failure {
+        if found.links.is_empty() {
+            return Err(e);
+        }
+        truncated = true;
     }
 
     let mut links = rank(found.links.into_values().collect(), &words);

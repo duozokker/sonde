@@ -187,6 +187,174 @@ fn open_graph_and_json_ld() {
 }
 
 #[test]
+fn images_come_from_where_the_page_keeps_them() {
+    for (img, want) in [
+        ("<img src='/blank.gif' data-src='/a.jpg'>", "/a.jpg"),
+        ("<img src='/s.jpg' data-src='/x_{width}.jpg'>", "/s.jpg"),
+        (
+            "<img src='/lazy.svg' srcset='/s.jpg 320w, /l.jpg 1280w, /m.jpg 640w'>",
+            "/l.jpg",
+        ),
+        // Commas inside the URL, and a candidate without a descriptor.
+        (
+            "<img srcset='/w_1,c_fill/a.jpg, /w_2,c_fill/a.jpg 2x'>",
+            "/w_2,c_fill/a.jpg",
+        ),
+        (
+            "<picture><source srcset='/p.webp 2x'><img alt=''></picture>",
+            "/p.webp",
+        ),
+        ("<img src='/real.jpg' srcset='/big.jpg 4x'>", "/real.jpg"),
+        ("<img src='/blank.gif'>", "/blank.gif"),
+    ] {
+        let markdown = html(&format!("<body><p>{img}</p></body>"))
+            .markdown
+            .unwrap();
+        assert_eq!(
+            markdown,
+            format!("![](https://www.example.de{want})"),
+            "{img}"
+        );
+    }
+}
+
+#[test]
+fn code_blocks_keep_their_language() {
+    for (block, want) in [
+        (
+            "<pre class='lang-js prettyprint'><code>x</code></pre>",
+            "js",
+        ),
+        ("<pre><code class='hljs python'>x</code></pre>", "python"),
+        (
+            "<div class='highlight highlight-source-shell'><pre>x</pre></div>",
+            "shell",
+        ),
+        (
+            "<div class='highlight-text-html-basic'><pre>x</pre></div>",
+            "html",
+        ),
+        ("<pre class='brush: sql; gutter: false'>x</pre>", "sql"),
+        ("<pre lang='rust'><code>x</code></pre>", "rust"),
+        (
+            "<div data-lang='go'><div><pre><code>x</code></pre></div></div>",
+            "go",
+        ),
+        ("<pre class='language-foo'><code>x</code></pre>", "foo"),
+        (
+            "<div class='lang-cs go'><pre lang='de'><code>x</code></pre></div>",
+            "",
+        ),
+    ] {
+        let markdown = html(&format!("<body>{block}</body>")).markdown.unwrap();
+        assert_eq!(markdown, format!("```{want}\nx\n```"), "{block}");
+    }
+}
+
+#[test]
+fn a_forum_that_hides_its_posts_in_noscript_is_read() {
+    let posts = "<div class=post><p>Die Antwort steht nur hier im Beitrag.</p></div>".repeat(20);
+    let page = html(&format!(
+        "<html><body><div id=main></div><noscript>{posts}</noscript></body></html>"
+    ));
+    assert_eq!(page.markdown.unwrap().matches("Die Antwort").count(), 20);
+}
+
+const SENTENCE: &str =
+    "The kettle holds two litres, boils in four minutes and switches itself off. ";
+
+#[test]
+fn a_shop_page_keeps_the_product_and_loses_what_surrounds_it() {
+    let product = SENTENCE.repeat(8);
+    let page = html(&format!(
+        "<body><div class=top><h1>Kettle</h1><p>{product}</p>\
+         <div class='reviewed'><p>Tested in our lab</p></div></div>\
+         <div id='product-reviews'><p>Five stars from Ann</p></div>\
+         <div class='l1'><div class='l2'><h3>You may also like</h3></div><p>Toaster</p></div>\
+         <div class='x-breadcrumb-x'><p>Home, Kitchen</p></div></body>"
+    ));
+    let markdown = page.markdown.unwrap();
+    for gone in ["Five stars", "Toaster", "You may also", "Home, Kitchen"] {
+        assert!(!markdown.contains(gone), "{gone}: {markdown}");
+    }
+    assert!(markdown.contains("two litres") && markdown.contains("Tested in our lab"));
+}
+
+#[test]
+fn misleading_class_names_do_not_empty_the_page() {
+    // One block holds most of the text, or many small ones do together.
+    let whole = format!(
+        "<body><div class=sidebar><p>{}</p></div><p>x</p></body>",
+        SENTENCE.repeat(5)
+    );
+    let parts = format!("<div class='related'><p>{SENTENCE}</p></div>").repeat(6);
+    for page in [whole, format!("<body>{parts}<p>x</p></body>")] {
+        assert!(html(&page).markdown.unwrap().contains("two litres"));
+    }
+    // A headline is never part of the surroundings.
+    let headed = format!("<body><div class=modal><h1>Kettle</h1></div><p>{SENTENCE}</p></body>");
+    assert!(html(&headed).markdown.unwrap().contains("# Kettle"));
+}
+
+#[test]
+fn an_article_may_be_about_reviews() {
+    let page = html(&format!(
+        "<head><meta property='og:type' content='article'></head><body><main><h1>Kettles</h1>\
+         <p>{}</p><div class=review><p>Our verdict is good.</p></div></main></body>",
+        SENTENCE.repeat(8)
+    ));
+    assert!(page.markdown.unwrap().contains("Our verdict"));
+}
+
+#[test]
+fn a_teaser_is_not_taken_for_the_article() {
+    let teaser = format!(
+        "<article><p>{}</p></article>",
+        "A short teaser, with commas, for one story. ".repeat(8)
+    );
+    let rest: String = (0..12)
+        .map(|i| {
+            format!("<div><h2>Topic {i}</h2><p>{SENTENCE}</p><ul><li>{SENTENCE}</li></ul></div>")
+        })
+        .collect();
+    let markdown = html(&format!("<body>{teaser}<section>{rest}</section></body>"))
+        .markdown
+        .unwrap();
+    assert!(markdown.contains("Topic 11"), "{markdown}");
+}
+
+#[test]
+fn many_comments_do_not_outweigh_the_article() {
+    let story: String = (0..6)
+        .map(|_| format!("<p>{}</p>", SENTENCE.repeat(3)))
+        .collect();
+    let comment = format!("<li><p>I disagree, strongly. {SENTENCE}</p></li>");
+    let markdown = html(&format!(
+        "<body><article><h1>Kettles</h1>{story}</article><div id=comments><ul>{}</ul></div></body>",
+        comment.repeat(50)
+    ))
+    .markdown
+    .unwrap();
+    assert!(markdown.contains("two litres"));
+    assert!(!markdown.contains("I disagree"), "{markdown}");
+}
+
+#[test]
+fn main_wins_over_a_long_menu() {
+    let menu = "<div><a href='/c'>Category</a></div>".repeat(60);
+    let markdown = html(&format!(
+        "<body><div>{menu}</div><main><ul><li>{}</li></ul></main></body>",
+        SENTENCE.repeat(4)
+    ))
+    .markdown
+    .unwrap();
+    assert!(
+        !markdown.contains("Category") && markdown.contains("two litres"),
+        "{markdown}"
+    );
+}
+
+#[test]
 fn formats_and_selectors() {
     let body =
         "<body><div id='a'><p>eins</p><p class='ad'>Werbung</p></div><div id='b'>zwei</div></body>";
@@ -218,6 +386,7 @@ fn non_html_bodies() {
     let extractor = DefaultExtractor::default();
     for (body, content_type) in [
         (&b"%PDF-1.7"[..], Some("application/pdf")),
+        (b"PK\x03\x04", Some("application/zip")),
         (b"\x89PNG\r\n", None),
         (b"ab\0\0cd", Some("application/octet-stream")),
     ] {
@@ -318,6 +487,16 @@ fn hostile_documents_finish_quickly() {
         format!("<div{many_attrs}>x</div>"),
         formatting,
         fonts,
+        "<div class=related>x".repeat(50_000),
+        "<h2>Related items</h2>x".repeat(50_000),
+        "<pre><code>".repeat(20_000),
+        "<noscript>".repeat(50_000),
+        format!(
+            "{}</noscript>{}",
+            "<noscript>x".repeat(50_000),
+            "<noscript>y</noscript>".repeat(20_000)
+        ),
+        format!("<img srcset='{}'>", ", a 1w".repeat(200_000)),
     ];
     let extractor = DefaultExtractor::default();
     for case in cases {

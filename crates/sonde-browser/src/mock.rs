@@ -1,27 +1,24 @@
 //! A Chromium stand-in: answers the commands this crate sends, runs no JavaScript.
 
 use crate::{
-    cdp::{CdpEvent, CdpTransport, ChromiumBackend, EventFilter, EventHub, LaunchSpec, crashed},
+    cdp::{
+        CdpClient, CdpEvent, CdpTransport, ChromiumBackend, ClientSink, EventFilter, EventHub,
+        LaunchSpec, Mailbox, crashed,
+    },
     lock,
 };
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use sonde_proto::{ErrorCode, Sensitive, SondeError, SondeResult};
+use sonde_proto::{ErrorCode, SondeError, SondeResult};
 use std::{
     collections::HashSet,
-    net::SocketAddr,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Notify, mpsc, watch},
-};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Expression that never finishes, for testing how actions are aborted.
 const HANG: &str = "sonde.hang";
@@ -69,7 +66,6 @@ impl ChromiumBackend for MockCdpBackend {
                 "mock launch failure",
             ));
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let browser = Arc::new(MockCdpTransport {
             hub: EventHub::default(),
             closed: watch::Sender::new(false),
@@ -78,11 +74,9 @@ impl ChromiumBackend for MockCdpBackend {
             casting: Mutex::default(),
             pages: Mutex::new(vec!["page-1".into()]),
             next: AtomicU64::new(2),
-            addr: listener.local_addr()?,
             alive: self.alive.clone(),
         });
         self.alive.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(devtools(listener, Arc::downgrade(&browser)));
         lock(&self.launched).push(browser.clone());
         lock(&self.specs).push(spec);
         Ok(browser)
@@ -99,7 +93,6 @@ pub struct MockCdpTransport {
     casting: Mutex<HashSet<String>>,
     pages: Mutex<Vec<String>>,
     next: AtomicU64,
-    addr: SocketAddr,
     alive: Arc<AtomicUsize>,
 }
 
@@ -171,7 +164,7 @@ impl MockCdpTransport {
         let library =
             |call: &str| expression.starts_with("(globalThis.__sonde") && expression.contains(call);
         if library(")()).snapshot(") {
-            return json!({"url": "https://example.com/", "title": "Mock", "text": "# Mock",
+            return json!({"url": "https://example.com/", "title": "Mock", "text": "# Mock", "next": 2,
                 "elements": [{"ref": "e1", "role": "button", "name": "Go", "value": null}]});
         }
         if library(")()).html(") {
@@ -246,8 +239,12 @@ impl CdpTransport for MockCdpTransport {
     fn subscribe(&self, filter: EventFilter) -> mpsc::UnboundedReceiver<CdpEvent> {
         self.hub.subscribe(filter)
     }
-    fn ws_url(&self) -> Sensitive {
-        format!("ws://{}/devtools/browser/mock", self.addr).into()
+    async fn client(&self) -> SondeResult<CdpClient> {
+        let (mailbox, from_browser) = Mailbox::new();
+        Ok(CdpClient {
+            to_browser: Box::new(Echo(mailbox)),
+            from_browser,
+        })
     }
     fn closed(&self) -> watch::Receiver<bool> {
         self.closed.subscribe()
@@ -257,32 +254,15 @@ impl CdpTransport for MockCdpTransport {
     }
 }
 
-/// The browser's own WebSocket, as the relay sees it: echoes each command back.
-async fn devtools(listener: TcpListener, browser: Weak<MockCdpTransport>) {
-    let Some(mut closed) = browser.upgrade().map(|b| b.closed.subscribe()) else {
-        return;
-    };
-    let mut clients = tokio::task::JoinSet::new();
-    loop {
-        let tcp = tokio::select! {
-            _ = closed.wait_for(|c| *c) => return,
-            a = listener.accept() => match a {
-                Ok((tcp, _)) => tcp,
-                Err(_) => return,
-            },
-        };
-        clients.spawn(async move {
-            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
-                return;
-            };
-            while let Some(Ok(m)) = ws.next().await {
-                let Message::Text(text) = m else { continue };
-                let command: Value = serde_json::from_str(&text).unwrap_or_default();
-                let reply = json!({"id": command["id"], "result": {"echo": command}});
-                if ws.send(Message::text(reply.to_string())).await.is_err() {
-                    return;
-                }
-            }
-        });
+/// What the relay talks to: echoes each command back.
+struct Echo(Mailbox);
+
+#[async_trait]
+impl ClientSink for Echo {
+    async fn send(&self, message: String) -> bool {
+        let command: Value = serde_json::from_str(&message).unwrap_or_default();
+        let reply = json!({"id": command["id"], "result": {"echo": command}});
+        self.0.put(reply.to_string());
+        true
     }
 }

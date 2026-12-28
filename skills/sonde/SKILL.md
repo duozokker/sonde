@@ -12,9 +12,11 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | You have | Run | You get |
 |---|---|---|
 | A question | `sonde search "rust http client" --json` | Ranked results with URLs to cite |
-| One URL | `sonde scrape https://example.com` | Clean Markdown |
+| One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
+| A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |
 | A section of a site | `sonde crawl https://example.com/docs --json` | Many pages as Markdown. Without `--json`: an overview |
+| A site you crawled before | `sonde crawl https://example.com/docs --incremental` | What is new, changed or gone |
 | A page that needs clicks or a login | `sonde session create`, then `sonde session act <id> …` | A live browser that keeps its state |
 
 `sonde <command> --help` lists the flags. Map first and crawl only the paths you need. Scrape falls back to Chromium by itself when a page needs it, so open a session only to interact. Sessions live in the server: start `sonde serve` and set `SONDE_URL=http://127.0.0.1:7317`, or use MCP. Over MCP, large output arrives as `{ file, bytes, preview }`: read the parts of `file` you need. Close each session you opened.
@@ -26,7 +28,7 @@ Use this for passwords, 2FA codes, passkeys, payments and captchas. The person t
 1. Request a takeover for the session with a reason the person can act on: "Sign in to GitHub, then press Finish."
 2. Give the person the full takeover URL. It works once and expires after 10 minutes. Keep it out of logs, files and commits.
 3. Wait for `handoff.finished`, or check the takeover state. Your connection to the session closes while the person drives.
-4. Reconnect and take a fresh snapshot; earlier element refs are stale. Continue once the snapshot shows the expected page. If the takeover expired, ask before sending a new link.
+4. Reconnect and take a fresh snapshot: the page may have changed. A ref works as long as its element exists. Continue once the snapshot shows the expected page. If the takeover expired, ask before sending a new link.
 
 ## MCP
 

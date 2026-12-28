@@ -570,3 +570,21 @@ async fn interrupting_a_crawl_cancels_it_for_the_daemon_too() {
     assert_eq!(job.json()["status"], "cancelled", "{}", job.body);
     s.stop().await;
 }
+
+#[test]
+fn documents_are_converted_by_a_process_of_their_own() {
+    use std::io::Write;
+    let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_sonde"))
+        .arg(sonde_extract::WORKER_ARGUMENT)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = worker.stdin.take().unwrap();
+    stdin.write_all(b"%PDF-1.4 and then nothing").unwrap();
+    drop(stdin);
+    let said = worker.wait_with_output().unwrap();
+    assert!(said.status.success());
+    let said: Value = serde_json::from_slice(&said.stdout).unwrap();
+    assert_eq!(said["Done"]["Err"]["message"], "the PDF is damaged");
+}

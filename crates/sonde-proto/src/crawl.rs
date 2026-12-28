@@ -1,8 +1,8 @@
 //! Single-page scrape pipeline, multi-page crawl jobs and site maps.
 
 use crate::{
-    BrowserProfile, ChallengeVerdict, ExtractOptions, ExtractedPage, HeaderList, ProxyConfig,
-    SondeError, SondeResult,
+    AttributeQuery, BrowserProfile, ChallengeVerdict, ExtractOptions, ExtractedPage, HeaderList,
+    ProxyConfig, SondeError, SondeResult,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -36,6 +36,18 @@ pub struct ScrapeOptions {
     /// Solve a captcha in the browser, which costs money and up to two minutes of
     /// `timeout_ms`. An error if that was needed and did not work out.
     pub solve_challenges: bool,
+    /// A stored copy up to this old will do; 0 always loads the page. `None` neither reads
+    /// nor stores copies unless the crawler was set up to. Requests with headers or a
+    /// proxy of their own are never stored, and crawls always load their pages.
+    pub max_age_ms: Option<u64>,
+    /// Keep the page for later requests with `max_age_ms`.
+    pub store_in_cache: bool,
+    /// Fill `ExtractedPage::images`.
+    pub images: bool,
+    /// Fill `ExtractedPage::attributes`.
+    pub attributes: Vec<AttributeQuery>,
+    /// Fill `ExtractedPage::contacts`.
+    pub contacts: bool,
 }
 
 impl Default for ScrapeOptions {
@@ -49,6 +61,11 @@ impl Default for ScrapeOptions {
             wait_ms: 0,
             timeout_ms: crate::fetch::default_timeout_ms(),
             solve_challenges: false,
+            max_age_ms: None,
+            store_in_cache: true,
+            images: false,
+            attributes: Vec::new(),
+            contacts: false,
         }
     }
 }
@@ -84,6 +101,15 @@ pub struct ScrapeResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrawlRequest {
     pub url: Url,
+    /// Scrape exactly these pages and follow nothing. `url`, `limit` and everything that
+    /// selects pages are then unused; robots.txt still counts unless `ignore_robots`.
+    #[serde(default)]
+    pub urls: Vec<Url>,
+    /// Compare with the last finished incremental crawl of the same `url` and options, see
+    /// `Crawler::changes`. Asks servers for changed pages only, and also visits the pages
+    /// that crawl knew. Adds Markdown to the formats, because that is what is compared.
+    #[serde(default)]
+    pub incremental: bool,
     /// Maximum pages.
     #[serde(default = "default_crawl_limit")]
     pub limit: usize,
@@ -136,6 +162,8 @@ impl CrawlRequest {
     pub fn new(url: Url) -> Self {
         Self {
             url,
+            urls: Vec::new(),
+            incremental: false,
             limit: default_crawl_limit(),
             max_depth: default_max_depth(),
             include_paths: Vec::new(),
@@ -209,6 +237,40 @@ pub struct CrawlPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageChange {
+    New,
+    Same,
+    Changed,
+    /// Answers 404 or 410 now, or redirects to another page.
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedPage {
+    pub url: String,
+    pub change: PageChange,
+}
+
+/// What an incremental crawl found out about the site since `previous`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrawlChanges {
+    /// Job this one was compared with. `None`: it was the first, so every page is new.
+    pub previous: Option<String>,
+    pub new: usize,
+    pub same: usize,
+    pub changed: usize,
+    pub removed: usize,
+    /// Pages of `previous` that this crawl got no answer about: they failed, robots.txt
+    /// forbids them by now, or the limit was reached first.
+    pub unchecked: usize,
+    pub pages: Vec<ChangedPage>,
+    /// Pass back to continue with `pages`.
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MapRequest {
     pub url: Url,
@@ -224,6 +286,9 @@ pub struct MapRequest {
     /// List only what the sitemap has. Excludes `ignore_sitemap`.
     #[serde(default)]
     pub sitemap_only: bool,
+    /// Leave out URLs with a query.
+    #[serde(default)]
+    pub ignore_query: bool,
     #[serde(default = "crate::fetch::default_timeout_ms")]
     pub timeout_ms: u64,
 }
@@ -241,6 +306,7 @@ impl MapRequest {
             include_subdomains: false,
             ignore_sitemap: false,
             sitemap_only: false,
+            ignore_query: false,
             timeout_ms: crate::fetch::default_timeout_ms(),
         }
     }
@@ -249,7 +315,8 @@ impl MapRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapResponse {
     pub links: Vec<MapLink>,
-    /// More links existed than `limit`.
+    /// The site has more links than these: there were more than `limit`, or sitemaps were
+    /// left out because of their number, their size, the time or an error.
     pub truncated: bool,
     pub elapsed_ms: u64,
 }
@@ -276,6 +343,15 @@ pub trait Crawler: Send + Sync {
     /// Newest first.
     async fn list(&self, limit: usize) -> SondeResult<Vec<CrawlJob>>;
     async fn pages(&self, id: &str, cursor: Option<&str>, limit: usize) -> SondeResult<CrawlPage>;
+    /// What a completed `incremental` crawl found; `Conflict` before that.
+    async fn changes(
+        &self,
+        _id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> SondeResult<CrawlChanges> {
+        Err(SondeError::invalid("this crawler does not compare crawls"))
+    }
     /// Idempotent; a finished job is returned unchanged.
     async fn cancel(&self, id: &str) -> SondeResult<CrawlJob>;
     /// Emits each job once, when it reaches a terminal status.

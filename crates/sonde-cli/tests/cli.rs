@@ -343,7 +343,7 @@ async fn session_lifecycle_and_takeover() {
     let run = h.run(&["session", "act", &id, "click", "e1"]).await;
     run.assert_code(0);
     assert!(run.out.starts_with("UNTRUSTED"));
-    assert!(run.out.contains("[e1] link \"Next\""));
+    assert!(run.out.contains("[e1 link \"Next\"]"));
     for action in [
         vec!["navigate", "example.com/x"],
         vec!["fill", "e1", "secret"],
@@ -444,6 +444,15 @@ async fn remote_mode_sends_typed_operations_and_builds_no_engine() {
     h.run(&["session", "act", "s", "fill", "e1", "pw"])
         .await
         .assert_code(0);
+    let dir = tempfile::tempdir().unwrap();
+    let cv = dir.path().join("cv.pdf");
+    std::fs::write(&cv, "content").unwrap();
+    let act = ["session", "act", "s", "upload", "e2"];
+    h.run(&[&act[..], &[cv.to_str().unwrap()]].concat())
+        .await
+        .assert_code(0);
+    let missing = h.run(&[&act[..], &["/nope/x"]].concat()).await;
+    assert!(missing.err.contains("cannot read /nope/x"));
     assert_eq!(h.built(), 0);
 
     let seen = fake.seen.lock().unwrap();
@@ -459,6 +468,12 @@ async fn remote_mode_sends_typed_operations_and_builds_no_engine() {
     );
     assert!(matches!(&seen[4].2, Operation::SessionAct { request, .. }
         if matches!(&request.action, PageAction::Fill { text, .. } if text.expose() == "pw")));
+    // The daemon gets the content and the bare name, never the path here.
+    assert!(
+        matches!(&seen[5].2, Operation::SessionAct { request, files, .. }
+        if files == &[("cv.pdf".to_owned(), "content".into())]
+        && matches!(&request.action, PageAction::Upload { files, .. } if files == &["cv.pdf"]))
+    );
 }
 
 #[tokio::test]

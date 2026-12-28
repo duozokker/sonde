@@ -108,6 +108,10 @@ async fn takeover_revokes_leases_and_blocks_new_ones() {
         ErrorCode::TakeoverActive
     );
     assert_eq!(
+        code(w.pool.put_file(&s.id, "a.txt", "a".into()).await),
+        ErrorCode::TakeoverActive
+    );
+    assert_eq!(
         code(w.pool.begin_takeover(&s.id).await),
         ErrorCode::Conflict
     );

@@ -555,20 +555,24 @@ impl BrowserPool for MockEngine {
     fn subscribe(&self) -> broadcast::Receiver<SessionInfo> {
         self.session_tx.subscribe()
     }
+    async fn put_file(&self, id: &str, _name: &str, _content: Bytes) -> SondeResult<()> {
+        self.with_agent_session(id, |_| Ok(()))
+    }
+
     async fn act(&self, id: &str, req: PageActionRequest) -> SondeResult<PageSnapshot> {
         self.with_agent_session(id, |_| {
             let mut snap = PageSnapshot {
                 url: "https://example.com/".into(),
                 title: "Mock page".into(),
-                text: PAGE_MARKDOWN.into(),
+                text: format!("{PAGE_MARKDOWN}\n[e1 link \"Next\"]"),
                 elements: vec![SnapshotElement {
                     r#ref: "e1".into(),
                     role: "link".into(),
                     name: "Next".into(),
-                    value: None,
+                    ..SnapshotElement::default()
                 }],
                 screenshot_png_base64: req.screenshot.then(|| "iVBORw0KGgo=".into()),
-                eval_result: None,
+                ..PageSnapshot::default()
             };
             match req.action {
                 PageAction::Navigate { url } => {

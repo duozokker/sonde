@@ -12,7 +12,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::TimeDelta;
 use sonde_proto::{
-    BrowserPool, CaptchaSolver, CdpLease, CreateSessionRequest, EgressGuard, EgressProxy,
+    BrowserPool, Bytes, CaptchaSolver, CdpLease, CreateSessionRequest, EgressGuard, EgressProxy,
     ErrorCode, FetchResponse, Fetcher, FrameViewer, InputEvent, PageActionRequest, PageSnapshot,
     PoolStats, ProxyRoute, RenderRequest, ScreenFrame, SessionInfo, SessionState, SondeConfig,
     SondeError, SondeResult, Utc, Viewport, new_id,
@@ -433,6 +433,10 @@ impl BrowserPool for ChromiumBrowserPool {
             self.inner.guard.validate_url(url)?;
         }
         session.act(req).await
+    }
+
+    async fn put_file(&self, id: &str, name: &str, content: Bytes) -> SondeResult<()> {
+        self.session(id)?.put_file(name, content).await
     }
 
     async fn acquire_cdp(&self, id: &str) -> SondeResult<CdpLease> {

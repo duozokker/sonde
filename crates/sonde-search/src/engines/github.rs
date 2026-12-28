@@ -88,6 +88,7 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
                 url: r.html_url,
                 snippet: format!("{about} ({})", facts.join("; ")),
                 published: r.pushed_at,
+                ..RawHit::default()
             }
         })
         .collect())

@@ -65,6 +65,42 @@ pub struct PageLink {
     pub text: String,
 }
 
+/// Which attribute of which elements to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeQuery {
+    /// CSS.
+    pub selector: String,
+    pub attribute: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeValues {
+    pub selector: String,
+    pub attribute: String,
+    /// In document order.
+    pub values: Vec<String>,
+}
+
+/// How to reach whoever runs a site, found by patterns and not checked in any way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Contacts {
+    /// Lowercase. Includes spellings such as `info (at) example (dot) com`.
+    pub emails: Vec<String>,
+    /// As written, without decoration around the digits.
+    pub phones: Vec<String>,
+    pub socials: Vec<SocialProfile>,
+    /// The page naming the site's owner: `Impressum`, `Imprint`, `Legal notice`.
+    pub imprint_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialProfile {
+    /// Lowercase, e.g. `linkedin`.
+    pub network: String,
+    pub url: String,
+}
+
 /// Every string here is untrusted page content. Formats not requested are `None`/empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -78,6 +114,14 @@ pub struct ExtractedPage {
     pub raw_html: Option<String>,
     pub text: Option<String>,
     pub links: Vec<PageLink>,
+    /// Absolute URLs. This and the next two are filled by `Crawler::scrape`, see
+    /// `ScrapeOptions`; an `Extractor` leaves them empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<AttributeValues>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<Contacts>,
     /// `og:*`, `twitter:*`, `canonical`, `lang`, …
     pub metadata: BTreeMap<String, String>,
     pub word_count: usize,

@@ -4,17 +4,25 @@
 use crate::{ApiResult, ApiState, error::ApiJson, tavily::add_raw_content};
 use axum::{
     Json, Router,
-    extract::{Path, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     routing::{delete, get, post},
 };
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sonde_proto::{
-    CrawlJob, CrawlPage, CrawlRequest, CreateSessionRequest, ExtractFormat, MapRequest,
-    MapResponse, PageActionRequest, PageSnapshot, ScrapeRequest, ScrapeResponse, SearchRequest,
-    SearchResponse, SessionInfo, SondeError, TakeoverRequest, TakeoverTicket,
+    CrawlChanges, CrawlJob, CrawlPage, CrawlRequest, CreateSessionRequest, ExtractFormat,
+    MapRequest, MapResponse, PageActionRequest, PageSnapshot, ScrapeRequest, ScrapeResponse,
+    SearchRequest, SearchResponse, SessionInfo, SondeError, SondeResult, TakeoverRequest,
+    TakeoverTicket,
 };
 use tokio::time::Instant;
 
 const PAGE_LIMIT: usize = 50;
+/// Room for a file of 64 MB as base64.
+const MAX_FILE_BYTES: usize = 90 << 20;
+/// These carry no content.
+const CHANGES_LIMIT: usize = 1000;
 
 pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
@@ -24,9 +32,14 @@ pub(crate) fn routes() -> Router<ApiState> {
         .route("/api/crawl", post(start))
         .route("/api/crawl/{id}", get(job).delete(cancel))
         .route("/api/crawl/{id}/pages", get(pages))
+        .route("/api/crawl/{id}/changes", get(changes))
         .route("/api/sessions", get(list).post(create))
         .route("/api/sessions/{id}", delete(close))
         .route("/api/sessions/{id}/act", post(act))
+        .route(
+            "/api/sessions/{id}/files",
+            post(put_file).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
         .route("/api/takeover", post(takeover))
 }
 
@@ -72,13 +85,9 @@ async fn cancel(State(s): State<ApiState>, Path(id): Path<String>) -> ApiResult<
     Ok(Json(s.runtime().crawler().cancel(&id).await?))
 }
 
-/// `?cursor=` continues where the last page ended, `?limit=` is at most 50.
-async fn pages(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-    RawQuery(query): RawQuery,
-) -> ApiResult<Json<CrawlPage>> {
-    let (mut cursor, mut limit) = (None, PAGE_LIMIT);
+/// `?cursor=` continues where the last page ended, `?limit=` is at most `max`.
+fn position(query: Option<String>, max: usize) -> SondeResult<(Option<String>, usize)> {
+    let (mut cursor, mut limit) = (None, max);
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         match &*key {
             "cursor" => cursor = Some(value.into_owned()),
@@ -90,9 +99,28 @@ async fn pages(
             _ => {}
         }
     }
+    Ok((cursor, limit.clamp(1, max)))
+}
+
+async fn pages(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Json<CrawlPage>> {
+    let (cursor, limit) = position(query, PAGE_LIMIT)?;
     let crawler = s.runtime().crawler();
-    let page = crawler.pages(&id, cursor.as_deref(), limit.clamp(1, PAGE_LIMIT));
-    Ok(Json(page.await?))
+    Ok(Json(crawler.pages(&id, cursor.as_deref(), limit).await?))
+}
+
+/// What a crawl with `incremental` found out.
+async fn changes(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Json<CrawlChanges>> {
+    let (cursor, limit) = position(query, CHANGES_LIMIT)?;
+    let crawler = s.runtime().crawler();
+    Ok(Json(crawler.changes(&id, cursor.as_deref(), limit).await?))
 }
 
 async fn list(State(s): State<ApiState>) -> ApiResult<Json<Vec<SessionInfo>>> {
@@ -116,6 +144,27 @@ async fn act(
     ApiJson(req): ApiJson<PageActionRequest>,
 ) -> ApiResult<Json<PageSnapshot>> {
     Ok(Json(s.runtime().browser().act(&id, req).await?))
+}
+
+#[derive(Deserialize)]
+struct SessionFile {
+    name: String,
+    content_base64: String,
+}
+
+/// Stores a file for the `upload` action.
+async fn put_file(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+    ApiJson(file): ApiJson<SessionFile>,
+) -> ApiResult<Json<Value>> {
+    let content = BASE64_STANDARD
+        .decode(file.content_base64)
+        .map_err(|_| SondeError::invalid("content_base64 is not valid base64"))?;
+    let stored = json!({ "name": file.name, "bytes": content.len() });
+    let browser = s.runtime().browser();
+    browser.put_file(&id, &file.name, content.into()).await?;
+    Ok(Json(stored))
 }
 
 async fn takeover(

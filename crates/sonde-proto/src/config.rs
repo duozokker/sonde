@@ -29,6 +29,11 @@ pub struct SondeConfig {
     pub searxng_url: Option<Url>,
     pub brave_api_key: Option<Secret>,
     pub serper_api_key: Option<Secret>,
+    /// Also ask Parallel's hosted search, which needs no key, when the web engines are
+    /// blocked or come up short. Off by default: those queries leave for a third party that
+    /// may log them, under its own terms (<https://parallel.ai/customer-terms>) and rate
+    /// limits. Its results never enter the offline search index.
+    pub parallel_search: bool,
     pub twocaptcha_api_key: Option<Secret>,
     /// Allow loopback, private and link-local destinations.
     pub allow_private_egress: bool,
@@ -55,6 +60,7 @@ impl Default for SondeConfig {
             searxng_url: None,
             brave_api_key: None,
             serper_api_key: None,
+            parallel_search: false,
             twocaptcha_api_key: None,
             allow_private_egress: false,
             file_offload_bytes: 8192,

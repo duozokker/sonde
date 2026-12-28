@@ -85,6 +85,7 @@ fn parse(body: &[u8]) -> SondeResult<Vec<RawHit>> {
             url: i.url,
             snippet: strip_html(&i.description.unwrap_or_default()),
             published: i.page_age.or(i.age),
+            ..RawHit::default()
         })
         .collect())
 }

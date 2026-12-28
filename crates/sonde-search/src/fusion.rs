@@ -3,16 +3,22 @@
 use crate::{
     canonical::{DomainFilter, canonical_key, clean_url},
     quality::{MAX_QUALITY, domain_quality},
-    text,
+    relevance::Coverage,
 };
 use sonde_proto::{Citation, SearchHit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// Dampening constant from the original RRF paper.
-pub const RRF_K: f64 = 60.0;
-/// Factor for a hit that contains none of the query terms. Search engines answer
-/// suspected bots with loosely related pages; this keeps them below real matches.
-const MIN_COVERAGE_FACTOR: f64 = 0.6;
+/// Dampening constant. The original paper merges many rankings with 60, which makes
+/// neighbouring ranks nearly equal. With the few engines here that let the factors below
+/// overrule a good order; see `bench/search`.
+pub const RRF_K: f64 = 10.0;
+/// Factor for a hit that contains none of the query terms: worth about one rank at the top.
+/// Lists that miss the query altogether never get here, see `Relevance::is_unrelated`.
+const MIN_COVERAGE_FACTOR: f64 = 0.9;
+/// Factor for a hit with the title or text of a better one, on the same site or elsewhere.
+const COPY_FACTOR: f64 = 0.7;
+/// Factor for the third page of one site, squared for the fourth, and so on.
+const SAME_SITE_FACTOR: f64 = 0.9;
 /// A snippet shorter than this is replaced by a longer one from another engine.
 const THIN_SNIPPET: usize = 40;
 
@@ -39,20 +45,62 @@ struct Merged {
     rrf: f64,
 }
 
-/// Share of `terms` found in the hit; 1.0 without terms.
-fn coverage(terms: &[String], hit: &SearchHit) -> f64 {
-    if terms.is_empty() {
-        return 1.0;
+/// Votes of the engines behind an engine such as SearXNG, beyond the one its own rank
+/// stands for. An engine in `known` has a list of its own here and votes there.
+fn extra_votes(hit: &SearchHit, weight: f64, known: &HashSet<String>) -> f64 {
+    let behind = hit.citations.iter().skip(1);
+    behind
+        .filter(|c| {
+            let name = c.engine.rsplit('/').next().unwrap_or(&c.engine);
+            !known.contains(name)
+        })
+        .skip(1)
+        .map(|c| rrf_score(weight, c.rank))
+        .sum()
+}
+
+/// Push down what adds little to the hits above it: copies, and the third and later
+/// pages of one site. `hits` is sorted by score.
+fn demote_repetition(hits: &mut [Merged]) {
+    let mut titles = HashSet::new();
+    let mut texts = HashSet::new();
+    let mut hosts: HashMap<String, i32> = HashMap::new();
+    for m in hits {
+        let host = host(&m.key).to_owned();
+        let letters = |s: &str| -> String {
+            let kept = s.chars().filter(|c| c.is_alphanumeric());
+            kept.flat_map(char::to_lowercase).collect()
+        };
+        let (title, text) = (letters(&m.hit.title), letters(&m.hit.snippet));
+        let copied_text = text.len() >= THIN_SNIPPET && !texts.insert(text);
+        if !titles.insert((host.clone(), title)) | copied_text {
+            m.hit.score *= COPY_FACTOR;
+        }
+        let earlier = hosts.entry(host).or_default();
+        m.hit.score *= SAME_SITE_FACTOR.powi((*earlier - 1).max(0));
+        *earlier += 1;
     }
-    let text = format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase();
-    let found = terms.iter().filter(|t| text.contains(t.as_str())).count();
-    found as f64 / terms.len() as f64
+}
+
+fn host(key: &str) -> &str {
+    let host = key.trim_start_matches("https://");
+    host.split(['/', ':', '?', '#']).next().unwrap_or(host)
+}
+
+fn sort(hits: &mut [Merged]) {
+    hits.sort_by(|a, b| {
+        b.hit
+            .score
+            .total_cmp(&a.hit.score)
+            .then_with(|| b.best.total_cmp(&a.best))
+            .then_with(|| a.key.cmp(&b.key))
+    });
 }
 
 /// Merge the lists into one, best first. Hits with the same canonical URL become one
 /// hit that cites every engine. Links that are not http(s) are dropped.
 ///
-/// The score is `Σ weight / (60 + rank) × domain quality × query coverage`, scaled
+/// The score is `Σ weight / (RRF_K + rank) × domain quality × query coverage`, scaled
 /// so that 1.0 means first place in every list on an official domain.
 pub fn fuse(lists: Vec<RankedList>, query: &str) -> Vec<SearchHit> {
     fuse_allowed(lists, query, &DomainFilter::default())
@@ -65,11 +113,15 @@ pub(crate) fn fuse_allowed(
     query: &str,
     filter: &DomainFilter,
 ) -> Vec<SearchHit> {
-    let terms = text::terms(query);
+    let query = Coverage::of(query);
+    let known: HashSet<String> = lists.iter().map(|l| l.engine.clone()).collect();
     let best_possible: f64 = lists
         .iter()
         .filter(|l| !l.hits.is_empty())
-        .map(|l| rrf_score(l.weight, 1))
+        .map(|l| {
+            let extra = l.hits.iter().map(|h| extra_votes(h, l.weight, &known));
+            rrf_score(l.weight, 1) + extra.fold(0.0, f64::max)
+        })
         .sum::<f64>()
         * MAX_QUALITY;
 
@@ -89,19 +141,23 @@ pub(crate) fn fuse_allowed(
             // Engines report the original position, which survives domain filtering.
             let rank = hit.citations.first().map_or(position, |c| c.rank.max(1));
             let part = rrf_score(weight, rank);
+            let votes = part + extra_votes(&hit, weight, &known);
             let key = canonical_key(&url);
             let secure = url.scheme() == "https";
             hit.url = url.into();
-            let coverage = coverage(&terms, &hit);
-            let citation = Citation {
-                engine: engine.clone(),
-                rank,
-            };
+            let coverage = query.share(&hit);
+            let mut citations = std::mem::take(&mut hit.citations);
+            if citations.is_empty() {
+                citations.push(Citation {
+                    engine: engine.clone(),
+                    rank,
+                });
+            }
 
             let Some(&at) = by_key.get(&key) else {
                 hit.engine.clone_from(&engine);
                 hit.engines_matched = vec![engine.clone()];
-                hit.citations = vec![citation];
+                hit.citations = citations;
                 by_key.insert(key.clone(), merged.len());
                 merged.push(Merged {
                     hit,
@@ -109,7 +165,7 @@ pub(crate) fn fuse_allowed(
                     secure,
                     best: part,
                     coverage,
-                    rrf: part,
+                    rrf: votes,
                 });
                 continue;
             };
@@ -118,10 +174,10 @@ pub(crate) fn fuse_allowed(
             if m.hit.engines_matched.contains(&engine) {
                 continue;
             }
-            m.rrf += part;
+            m.rrf += votes;
             m.coverage = m.coverage.max(coverage);
             m.hit.engines_matched.push(engine.clone());
-            m.hit.citations.push(citation);
+            m.hit.citations.extend(citations);
             if m.hit.published_date.is_none() {
                 m.hit.published_date = hit.published_date;
             }
@@ -147,22 +203,26 @@ pub(crate) fn fuse_allowed(
     }
 
     for m in &mut merged {
-        let host = m.key.trim_start_matches("https://");
-        let host = host.split(['/', ':', '?', '#']).next().unwrap_or(host);
         let factor = MIN_COVERAGE_FACTOR + (1.0 - MIN_COVERAGE_FACTOR) * m.coverage;
-        m.hit.score = (m.rrf * domain_quality(host) * factor / best_possible).clamp(0.0, 1.0);
+        m.hit.score =
+            (m.rrf * domain_quality(host(&m.key)) * factor / best_possible).clamp(0.0, 1.0);
         m.hit
             .citations
             .sort_by(|a, b| (a.rank, &a.engine).cmp(&(b.rank, &b.engine)));
     }
-    merged.sort_by(|a, b| {
-        b.hit
-            .score
-            .total_cmp(&a.hit.score)
-            .then_with(|| b.best.total_cmp(&a.best))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    merged.into_iter().map(|m| m.hit).collect()
+    sort(&mut merged);
+    if filter.include().is_empty() {
+        demote_repetition(&mut merged);
+        sort(&mut merged);
+    }
+    merged
+        .into_iter()
+        .map(|mut m| {
+            // Few enough digits to come back unchanged from a cache that stores JSON.
+            m.hit.score = (m.hit.score * 1e6).round() / 1e6;
+            m.hit
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -210,7 +270,7 @@ mod tests {
         assert_eq!(top.citations.len(), 2);
         assert_eq!(top.citations[0].rank, 2);
         let expected = 2.0 * rrf_score(1.0, 2) / (2.0 * rrf_score(1.0, 1) * MAX_QUALITY);
-        assert!((top.score - expected).abs() < 1e-12);
+        assert!((top.score - expected).abs() < 1e-6);
     }
 
     #[test]
@@ -221,7 +281,7 @@ mod tests {
                 &[
                     "https://www.codegrepper.com/x",
                     "https://blog.com/x",
-                    "https://github.com/a/b",
+                    "https://sqlite.org/fts5.html",
                 ],
             )],
             "",
@@ -229,7 +289,7 @@ mod tests {
         assert_eq!(
             urls(&fused),
             [
-                "https://github.com/a/b",
+                "https://sqlite.org/fts5.html",
                 "https://blog.com/x",
                 "https://www.codegrepper.com/x"
             ]
@@ -240,10 +300,69 @@ mod tests {
     fn off_topic_hits_sink() {
         let mut good = hit("https://b.com/");
         good.title = "Tokio tutorial for Rust".to_owned();
-        let mut lists = list("a", &["https://a.com/rust-game"]);
+        let mut lists = list("a", &["https://a.com/game"]);
         lists.hits.push(good);
         let fused = fuse(vec![lists], "rust tokio tutorial");
         assert_eq!(fused[0].url, "https://b.com/");
+    }
+
+    #[test]
+    fn a_good_order_survives_missing_words() {
+        let mut lists = list("a", &["https://a.com/", "https://b.com/", "https://c.com/"]);
+        lists.hits[2].title = "Zulassungsstelle online".to_owned();
+        let fused = fuse(vec![lists], "zulassungsstelle online");
+        assert_eq!(fused[0].url, "https://a.com/");
+    }
+
+    #[test]
+    fn repetition_sinks_unless_one_site_was_asked_for() {
+        let mut lists = list(
+            "a",
+            &[
+                "https://a.com/1",
+                "https://a.com/2",
+                "https://a.com/3",
+                "https://c.com/",
+                "https://b.com/copy",
+            ],
+        );
+        let text = "The same long text about the same thing on two sites";
+        lists.hits[0].snippet = text.to_owned();
+        lists.hits[4].snippet = text.to_uppercase();
+        let fused = fuse(vec![lists.clone()], "");
+        assert_eq!(
+            urls(&fused),
+            [
+                "https://a.com/1",
+                "https://a.com/2",
+                "https://c.com/",
+                "https://a.com/3",
+                "https://b.com/copy"
+            ]
+        );
+        let only = DomainFilter::new(&["a.com".to_owned(), "b.com".to_owned()], &[]).unwrap();
+        let fused = fuse_allowed(vec![lists], "", &only);
+        assert_eq!(fused[2].url, "https://a.com/3");
+    }
+
+    #[test]
+    fn engines_behind_an_engine_vote_once_each() {
+        let by = |engine: &str, rank| Citation {
+            engine: engine.to_owned(),
+            rank,
+        };
+        let found = |others: &[&str]| {
+            let mut sx = list("searxng", &["https://one.com/", "https://agreed.com/"]);
+            sx.hits[0].citations = vec![by("searxng", 1), by("searxng/x", 1)];
+            sx.hits[1].citations = vec![by("searxng", 2)];
+            let others = others.iter().map(|o| by(&format!("searxng/{o}"), 2));
+            sx.hits[1].citations.extend(others);
+            fuse(vec![sx, list("bing", &["https://other.com/"])], "")
+        };
+        assert_eq!(found(&["x", "y"])[0].url, "https://agreed.com/");
+        // Bing has a list of its own and does not vote through SearXNG as well.
+        assert_ne!(found(&["x", "bing"])[0].url, "https://agreed.com/");
+        assert_eq!(found(&["x", "y"])[0].citations.len(), 3);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! few warm spares and one shared process for throwaway renders.
 //!
 //! How the security rules are kept:
-//! - **Takeover isolation.** Agents never get Chromium's own DevTools URL. A
+//! - **Takeover isolation.** Chromium has no DevTools port: only this process is connected,
+//!   over a pipe. A
 //!   [`CdpLease`](sonde_proto::CdpLease) points at a loopback relay in this crate, which
 //!   checks the lease on connect and cuts the sockets itself on revocation, whether or
 //!   not the gateway does. State, leases and frame channels change under one lock
@@ -33,8 +34,12 @@ mod relay;
 mod render;
 mod resources;
 mod session;
+mod settle;
+mod uploads;
 
-pub use cdp::{CdpEvent, CdpTransport, ChromiumBackend, EventFilter, EventHub, LaunchSpec};
+pub use cdp::{
+    CdpClient, CdpEvent, CdpTransport, ChromiumBackend, EventFilter, EventHub, LaunchSpec,
+};
 pub use chromium::{DisplayMode, RealChromiumBackend, discover_chromium};
 #[cfg(any(test, feature = "mock"))]
 pub use mock::{MockCdpBackend, MockCdpTransport};

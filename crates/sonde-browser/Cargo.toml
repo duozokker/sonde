@@ -23,6 +23,7 @@ libc.workspace = true
 rand.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+similar = "3"
 sonde-proto.workspace = true
 subtle.workspace = true
 tokio-tungstenite.workspace = true

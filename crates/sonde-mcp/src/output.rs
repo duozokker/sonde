@@ -27,6 +27,10 @@ pub struct ToolOutput {
     pub keep: Map<String, Value>,
     /// PNG shown as an image block, never as text.
     pub image_base64: Option<String>,
+    /// How much of an offloaded result to show anyway.
+    pub preview_bytes: usize,
+    /// For MCP clients in place of `result.output`, which scripts get in full.
+    pub brief: Option<Value>,
 }
 
 impl ToolOutput {
@@ -35,6 +39,8 @@ impl ToolOutput {
             result,
             keep: Map::new(),
             image_base64: None,
+            preview_bytes: PREVIEW_BYTES,
+            brief: None,
         }
     }
     /// Data from this server only.
@@ -131,10 +137,15 @@ pub(crate) async fn render(
         mut result,
         keep,
         image_base64,
+        preview_bytes,
+        brief,
     } = out;
+    if let Some(brief) = brief {
+        result.output = brief;
+    }
     let size = result.content.len().max(result.output.to_string().len());
     if size > config.file_offload_bytes {
-        result = offload(result, keep, config, access).await;
+        result = offload(result, keep, preview_bytes, config, access).await;
     }
     if !result.output.is_object() {
         result.output = json!({ "result": result.output });
@@ -176,19 +187,28 @@ pub(crate) async fn render(
 async fn offload(
     result: McpToolResult,
     keep: Map<String, Value>,
+    preview_bytes: usize,
     config: &SondeConfig,
     access: FileAccess,
 ) -> McpToolResult {
-    let preview = head(
-        &result.content,
-        PREVIEW_BYTES.min(config.file_offload_bytes / 2),
-    )
-    .to_owned();
+    let long = preview_bytes > PREVIEW_BYTES;
+    let share = config.file_offload_bytes / 4 * if long { 3 } else { 2 };
+    let mut preview = head(&result.content, preview_bytes.min(share));
+    // A long one is meant to be read, so it ends with a whole line.
+    if long && let Some(end) = preview.rfind('\n') {
+        preview = &preview[..end];
+    }
+    let preview = preview.to_owned();
     let mut output = match write_file(&config.data_dir, &result.framed_content()).await {
         Ok((file, bytes)) => {
             let name = file.rsplit('/').next().unwrap_or_default();
+            let find = if long {
+                "Action find looks through the whole page. "
+            } else {
+                ""
+            };
             let mut hint = format!(
-                "The full result is in a file. Read only what you need: sonde.read({{file, offset, limit}}) in sonde_execute, or resources/read {OFFLOAD_URI_PREFIX}{name}"
+                "{find}The full result is in a file. Read only what you need: sonde.read({{file, offset, limit}}) in sonde_execute, or resources/read {OFFLOAD_URI_PREFIX}{name}"
             );
             if access == FileAccess::Local {
                 let path = absolute(&config.data_dir).join(&file);
@@ -220,7 +240,15 @@ async fn offload(
         }
     }
     McpToolResult {
-        content: output.to_string(),
+        content: if long {
+            let hint = output["hint"].as_str().unwrap_or_default();
+            format!(
+                "{}\n\n[cut here] {hint}",
+                output["preview"].as_str().unwrap_or_default()
+            )
+        } else {
+            output.to_string()
+        },
         output,
         ..result
     }

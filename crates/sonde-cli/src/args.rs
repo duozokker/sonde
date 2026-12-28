@@ -2,8 +2,8 @@
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sonde_proto::{
-    ExtractFormat, McpClientMode, ProxyConfig, SearchDepth, Secret, SondeConfig, SondeError,
-    SondeResult, Url,
+    ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, Secret, SondeConfig,
+    SondeError, SondeResult, Url,
 };
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -148,6 +148,9 @@ pub struct ScrapeArgs {
     pub solve_captcha: bool,
     #[arg(long, value_parser = secret)]
     pub proxy: Option<Secret>,
+    /// Accept a stored copy up to this many seconds old, and store the page.
+    #[arg(long, value_name = "SECONDS")]
+    pub max_age: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +164,9 @@ pub struct CrawlArgs {
     /// Wait for the job and print its pages; always on without a daemon.
     #[arg(long)]
     pub wait: bool,
+    /// Report what changed since the last crawl with this option and the same arguments.
+    #[arg(long)]
+    pub incremental: bool,
 }
 
 #[derive(Debug, Args)]
@@ -215,7 +221,7 @@ pub enum SessionCommand {
     Close { id: String },
 }
 
-/// Elements are addressed by the `ref` of the latest snapshot, e.g. `e12`.
+/// Elements are addressed by a `ref` from a snapshot, e.g. `e12`.
 #[derive(Debug, Subcommand)]
 pub enum Action {
     /// Open a URL.
@@ -230,6 +236,24 @@ pub enum Action {
     },
     /// Choose an option of a select element.
     Select { r#ref: String, value: String },
+    /// Move the mouse over an element, as for menus and tooltips.
+    Hover { r#ref: String },
+    /// Drag one element onto another.
+    Drag { r#ref: String, to: String },
+    /// Choose local files for a file field, or for the button that opens its dialog.
+    Upload {
+        r#ref: String,
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
+    /// Decide how the next dialog is answered. Others are dismissed.
+    Dialog {
+        #[arg(value_enum)]
+        answer: DialogAnswer,
+        /// Input for a prompt.
+        #[arg(long, value_parser = secret)]
+        text: Option<Secret>,
+    },
     /// A key or chord such as Enter or Control+A.
     Press { key: String },
     /// Scroll by pixels.
@@ -253,6 +277,20 @@ pub enum Action {
     Reload,
     /// Only print the current page.
     Snapshot,
+    /// Print only the lines of the page with this text.
+    Find { text: String },
+    /// List the tabs.
+    Tabs,
+    /// Make a tab the active one, e.g. t2.
+    SwitchTab { tab: String },
+    /// Close a tab.
+    CloseTab { tab: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DialogAnswer {
+    Accept,
+    Dismiss,
 }
 
 #[derive(Debug, Args)]
@@ -300,16 +338,24 @@ pub enum Format {
     Html,
     Text,
     Links,
+    Images,
+    /// E-mail addresses, phone numbers, social profiles and the imprint.
+    Contacts,
 }
 
-impl From<Format> for ExtractFormat {
-    fn from(f: Format) -> Self {
-        match f {
-            Format::Markdown => Self::Markdown,
-            Format::Html => Self::Html,
-            Format::Text => Self::Text,
-            Format::Links => Self::Links,
-        }
+impl Format {
+    pub(crate) fn request(self, options: &mut ScrapeOptions) {
+        let extract = match self {
+            Self::Markdown => Some(ExtractFormat::Markdown),
+            Self::Html => Some(ExtractFormat::Html),
+            Self::Text => Some(ExtractFormat::Text),
+            Self::Links => Some(ExtractFormat::Links),
+            Self::Images | Self::Contacts => None,
+        };
+        options.images = self == Self::Images;
+        options.contacts = self == Self::Contacts;
+        options.extract.formats = extract.into_iter().collect();
+        options.extract.formats.push(ExtractFormat::Metadata);
     }
 }
 
@@ -400,6 +446,15 @@ impl Cli {
         if let Some(raw) = var(env, "SONDE_CRAWL_STORE_MAX_MB") {
             c.crawl_store_max_mb = parse_env("SONDE_CRAWL_STORE_MAX_MB", &raw)?;
         }
+        // Sends queries to a third party; see `SondeConfig::parallel_search`.
+        c.parallel_search = match var(env, "SONDE_PARALLEL_SEARCH").as_deref() {
+            None | Some("0" | "false") => false,
+            Some("1" | "true") => true,
+            Some(_) => {
+                return Err(SondeError::invalid("SONDE_PARALLEL_SEARCH is not valid")
+                    .with_fix("Use 1 to allow Parallel's hosted search, or unset it."));
+            }
+        };
         c.allow_private_egress = match var(env, "SONDE_ALLOW_PRIVATE_EGRESS").as_deref() {
             None | Some("0" | "false") => false,
             Some("1" | "true") => true,

@@ -5,3 +5,11 @@ server:
   image_proxy: false
 search:
   formats: [html, json]
+# Measured with bench/search from a data centre: Yahoo answers reliably there, Keenable has
+# a public API without a key. Google's source ends on 2027-01-01, the others are blocked.
+engines:
+  - name: yahoo
+    disabled: false
+  - name: keenable
+    disabled: false
+    timeout: 1.5

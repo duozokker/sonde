@@ -1,7 +1,12 @@
 //! SQLite cache: whole responses by request (TTL) and a full-text index of every
-//! page seen, which answers when no engine does.
+//! page seen, which answers when no engine does. Also remembers which engines are paused.
 
-use crate::{canonical::canonicalize_url, text};
+use crate::{
+    canonical::canonicalize_url,
+    health::Trouble,
+    relevance::{Coverage, prefixes},
+    text,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use sonde_proto::{ErrorCode, SearchHit, SearchResponse, SondeError, SondeResult};
@@ -58,6 +63,10 @@ CREATE TABLE IF NOT EXISTS responses (
     key TEXT PRIMARY KEY, body TEXT NOT NULL, expires_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS responses_expiry ON responses (expires_at);
+CREATE TABLE IF NOT EXISTS engine_trouble (
+    engine TEXT PRIMARY KEY, setup TEXT NOT NULL, failures INTEGER NOT NULL,
+    pauses INTEGER NOT NULL, paused_until INTEGER NOT NULL, code TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pages (
     id INTEGER PRIMARY KEY, canonical TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
     title TEXT NOT NULL, snippet TEXT NOT NULL, published TEXT, seen_at INTEGER NOT NULL
@@ -127,6 +136,58 @@ impl SearchCache {
 
     pub(crate) fn ttl(&self) -> Duration {
         self.config.ttl
+    }
+
+    /// Engines that were in trouble under the same `setup`.
+    pub(crate) fn troubles(&self, setup: &str) -> SondeResult<Vec<(String, Trouble)>> {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rows = db
+            .prepare(
+                "SELECT engine, failures, pauses, paused_until, code FROM engine_trouble
+                 WHERE setup = ?1",
+            )
+            .map_err(storage)?;
+        let now = now_ms();
+        let found = rows
+            .query_map([setup], |r| {
+                let left = u64::try_from(r.get::<_, i64>(3)?.saturating_sub(now)).unwrap_or(0);
+                let code: String = r.get(4)?;
+                Ok((
+                    r.get(0)?,
+                    Trouble {
+                        failures: r.get(1)?,
+                        pauses: r.get(2)?,
+                        pause_left: Duration::from_millis(left),
+                        code: serde_json::from_str(&code).unwrap_or(ErrorCode::UpstreamFailed),
+                    },
+                ))
+            })
+            .map_err(storage)?;
+        found.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    /// `None` when the engine is fine again.
+    pub(crate) async fn set_trouble(
+        &self,
+        engine: String,
+        setup: String,
+        trouble: Option<Trouble>,
+    ) -> SondeResult<()> {
+        self.run(move |db, _| {
+            let Some(t) = trouble else {
+                return db
+                    .execute("DELETE FROM engine_trouble WHERE engine = ?1", [engine])
+                    .map(drop);
+            };
+            let until = now_ms().saturating_add(in_ms(t.pause_left));
+            let code = serde_json::json!(t.code).to_string();
+            db.execute(
+                "INSERT OR REPLACE INTO engine_trouble VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![engine, setup, t.failures, t.pauses, until, code],
+            )
+            .map(drop)
+        })
+        .await
     }
 
     /// Hash of whatever identifies a request.
@@ -234,26 +295,32 @@ impl SearchCache {
         .await
     }
 
-    /// Pages seen earlier that contain every term of `query`, best match first.
+    /// Pages seen earlier that have most of the words of `query`, in whatever form. Best
+    /// match first.
     pub async fn search_pages(&self, query: &str, limit: u32) -> SondeResult<Vec<SearchHit>> {
         // Terms are alphanumeric only, so quoting is enough to disarm FTS syntax.
         let terms: Vec<_> = text::terms(query)
             .iter()
-            .map(|t| format!("\"{t}\""))
+            .flat_map(|t| prefixes(t))
+            .map(|p| match p.chars().count() {
+                0..5 => format!("\"{p}\""),
+                _ => format!("\"{p}\"*"),
+            })
             .collect();
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let expression = terms.join(" ");
+        let expression = terms.join(" OR ");
+        let coverage = Coverage::of(query);
         self.run(move |db, config| {
             let oldest = now_ms().saturating_sub(in_ms(config.page_ttl));
-            db.prepare_cached(
+            let mut found = db.prepare_cached(
                 "SELECT p.url, p.title, p.snippet, p.published
                  FROM pages_fts JOIN pages p ON p.id = pages_fts.rowid
                  WHERE pages_fts MATCH ?1 AND p.seen_at > ?2
-                 ORDER BY bm25(pages_fts, 3.0, 1.0) LIMIT ?3",
-            )?
-            .query_map(params![expression, oldest, limit], |r| {
+                 ORDER BY bm25(pages_fts, 3.0, 1.0) LIMIT 1000",
+            )?;
+            let hits = found.query_map(params![expression, oldest], |r| {
                 Ok(SearchHit {
                     url: r.get(0)?,
                     title: r.get(1)?,
@@ -261,8 +328,19 @@ impl SearchCache {
                     published_date: r.get(3)?,
                     ..SearchHit::default()
                 })
-            })?
-            .collect()
+            })?;
+            let mut kept = Vec::new();
+            for hit in hits {
+                let hit = hit?;
+                let share = coverage.share(&hit);
+                if share > 0.5 {
+                    kept.push((share, hit));
+                }
+            }
+            // Stable: equal shares stay in the order of the index.
+            kept.sort_by(|a, b| b.0.total_cmp(&a.0));
+            kept.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            Ok(kept.into_iter().map(|(_, hit)| hit).collect())
         })
         .await
     }
@@ -354,7 +432,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_text_search_needs_every_term_and_sees_updates() {
+    async fn full_text_search_forgives_spelling_and_one_missing_word() {
+        let c = SearchCache::open(CacheConfig::default()).unwrap();
+        let r = response(&[
+            ("https://a.com/", "Steuerberatung in München"),
+            ("https://b.com/", "Steuerberater Muenchen"),
+            ("https://c.com/", "Steuerberater Mainz"),
+        ]);
+        c.index(r.results).await.unwrap();
+        for query in ["steuerberater münchen", "steuerberater muenchen"] {
+            let found = c.search_pages(query, 9).await.unwrap();
+            assert_eq!(found.len(), 2, "{query}");
+        }
+        let found = c.search_pages("steuerberater mainz altstadt", 9).await;
+        assert_eq!(found.unwrap()[0].url, "https://c.com/");
+    }
+
+    #[tokio::test]
+    async fn trouble_belongs_to_one_setup() {
+        let c = SearchCache::open(CacheConfig::default()).unwrap();
+        let trouble = Trouble {
+            failures: 4,
+            pauses: 2,
+            pause_left: HOUR,
+            code: ErrorCode::RateLimited,
+        };
+        let set = |t| c.set_trouble("bing".into(), "one".into(), t);
+        set(Some(trouble.clone())).await.unwrap();
+        let (engine, found) = c.troubles("one").unwrap().remove(0);
+        assert_eq!((&*engine, found.pauses), ("bing", 2));
+        assert_eq!(found.code, ErrorCode::RateLimited);
+        assert!(found.pause_left <= HOUR && found.pause_left > HOUR / 2);
+        assert!(c.troubles("other").unwrap().is_empty());
+        set(None).await.unwrap();
+        assert!(c.troubles("one").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_text_search_needs_most_terms_and_sees_updates() {
         let c = SearchCache::open(CacheConfig::default()).unwrap();
         let r = response(&[
             ("https://a.com/", "Tokio runtime für Rust"),

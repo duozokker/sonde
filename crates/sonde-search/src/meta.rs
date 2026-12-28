@@ -2,8 +2,8 @@
 
 use crate::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, BreakerConfig, CacheConfig, DuckDuckGoHtmlEngine,
-    EngineHealth, GitHubSearchEngine, RankedList, SearchCache, SearxngEngine, SerperApiEngine,
-    StartpageHtmlEngine, WikipediaEngine,
+    EngineHealth, GitHubSearchEngine, ParallelEngine, RankedList, SearchCache, SearxngEngine,
+    SerperApiEngine, StartpageHtmlEngine, WikipediaEngine,
     canonical::{DomainFilter, canonicalize_url},
     fusion::fuse_allowed,
     health::Breaker,
@@ -11,8 +11,9 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use sonde_proto::{
-    EngineFailure, ErrorCode, Fetcher, SearchDepth, SearchEngine, SearchHit, SearchRequest,
-    SearchResponse, SearchTopic, SondeConfig, SondeError, SondeResult, TimeRange, async_trait,
+    EngineFailure, ErrorCode, Fetcher, ProxyConfig, SearchDepth, SearchEngine, SearchHit,
+    SearchRequest, SearchResponse, SearchTopic, Secret, SondeConfig, SondeError, SondeResult,
+    TimeRange, async_trait,
 };
 use std::{
     collections::HashSet,
@@ -28,7 +29,10 @@ const NAME: &str = "sonde";
 const LOCAL_INDEX: &str = "cache";
 const MAX_RESULTS: usize = 50;
 const MAX_QUERY_CHARS: usize = 1000;
+/// For answers that another try could improve.
 const PARTIAL_TTL: Duration = Duration::from_secs(60);
+/// Results of general engines that make an answer good, whoever else failed.
+const GOOD_ANSWER: usize = 5;
 const NEWS_TTL: Duration = Duration::from_secs(120);
 /// Below what a web engine's tenth result scores, so that single-site engines add to web
 /// results and confirm them but do not outrank them.
@@ -69,6 +73,8 @@ pub struct EngineProfile {
     pub supports_news: bool,
     /// News of the past year; shorter ranges fall under `supports_time_range`.
     pub supports_news_year: bool,
+    /// Whether its results may go into the offline index, which keeps them for days.
+    pub may_index: bool,
 }
 
 impl EngineProfile {
@@ -80,6 +86,7 @@ impl EngineProfile {
             supports_time_range: true,
             supports_news: true,
             supports_news_year: true,
+            may_index: true,
         }
     }
     const fn site(role: EngineRole, site: &'static str) -> Self {
@@ -90,6 +97,7 @@ impl EngineProfile {
             supports_time_range: true,
             supports_news: false,
             supports_news_year: false,
+            may_index: true,
         }
     }
 
@@ -108,6 +116,8 @@ struct Member {
     engine: Arc<dyn SearchEngine>,
     profile: EngineProfile,
     breaker: Breaker,
+    /// Where other processes find out about trouble with the engine, and under which setup.
+    shared: Option<(SearchCache, String)>,
 }
 
 /// One search, shared with the tasks that query the engines.
@@ -142,12 +152,20 @@ impl Member {
             Ok(answer) => answer.map(|response| response.results),
             Err(_) => Err(SondeError::timeout(name, millis(*limit))),
         };
+        let before = self.breaker.trouble(Instant::now());
         match &outcome {
             Ok(_) => self.breaker.success(permit),
             Err(error) => {
                 tracing::debug!(engine = name, code = %error.code, "search engine failed");
                 self.breaker.failure(permit, Instant::now(), error);
             }
+        }
+        let after = self.breaker.trouble(Instant::now());
+        if (before.is_some() || after.is_some())
+            && let Some((cache, setup)) = &self.shared
+            && let Err(error) = cache.set_trouble(name.into(), setup.clone(), after).await
+        {
+            tracing::warn!(%error, "could not remember the state of a search engine");
         }
         outcome
     }
@@ -163,6 +181,8 @@ pub struct MetaSearchBuilder {
     advanced_timeout: Duration,
     breaker: BreakerConfig,
     cache: Option<SearchCache>,
+    /// Identifies the configuration: a pause ends when a key or proxy changes.
+    setup: String,
 }
 
 impl MetaSearchBuilder {
@@ -190,17 +210,37 @@ impl MetaSearchBuilder {
         self.cache = Some(cache);
         self
     }
+    /// The engines so far, in the order they are reported.
+    pub fn engines(&self) -> &[(Arc<dyn SearchEngine>, EngineProfile)] {
+        &self.engines
+    }
     pub fn build(self) -> MetaSearchEngine {
         let breaker = self.breaker;
+        let known = match &self.cache {
+            Some(cache) => cache.troubles(&self.setup).unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the state of the search engines");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let shared = self.cache.clone().map(|cache| (cache, self.setup));
+        let resume = |name: &str| {
+            let breaker = Breaker::new(breaker.clone());
+            if let Some((_, trouble)) = known.iter().find(|(engine, _)| engine == name) {
+                breaker.restore(trouble, Instant::now());
+            }
+            breaker
+        };
         MetaSearchEngine {
             members: self
                 .engines
                 .into_iter()
                 .map(|(engine, profile)| {
                     Arc::new(Member {
+                        breaker: resume(engine.name()),
+                        shared: shared.clone(),
                         engine,
                         profile,
-                        breaker: Breaker::new(breaker.clone()),
                     })
                 })
                 .collect(),
@@ -251,6 +291,7 @@ impl MetaSearchEngine {
             advanced_timeout: Duration::from_secs(8),
             breaker: BreakerConfig::default(),
             cache: None,
+            setup: String::new(),
         }
     }
 
@@ -332,6 +373,18 @@ impl MetaSearchEngine {
                 EngineProfile::new(Fallback),
             );
         }
+        if config.parallel_search {
+            b = b.engine(
+                Arc::new(ParallelEngine::new(f())),
+                EngineProfile {
+                    supports_time_range: false,
+                    supports_news: false,
+                    may_index: false,
+                    ..EngineProfile::new(Fallback)
+                },
+            );
+        }
+        b.setup = setup(config);
         b
     }
 
@@ -412,6 +465,7 @@ impl MetaSearchEngine {
             "serper" => Some("SONDE_SERPER_API_KEY"),
             "searxng" => Some("SONDE_SEARXNG_URL"),
             "startpage" => Some("SONDE_FALLBACK_PROXY"),
+            "parallel" => Some("SONDE_PARALLEL_SEARCH"),
             _ => None,
         };
         if let Some(setting) = setting {
@@ -544,6 +598,15 @@ impl MetaSearchEngine {
             && got.lists.iter().map(|(_, hits)| hits.len()).sum::<usize>() >= req.max_results
     }
 
+    /// Whether another try soon is unlikely to bring more. An engine that always fails
+    /// says nothing about that.
+    fn is_good(&self, got: &Collected) -> bool {
+        let general = |i: &usize| self.members[*i].profile.role.is_general();
+        let found = got.lists.iter().filter(|(i, _)| general(i));
+        let found: usize = found.map(|(_, hits)| hits.len()).sum();
+        found >= GOOD_ANSWER || got.failed.is_empty()
+    }
+
     fn fuse(
         &self,
         lists: Vec<(usize, Vec<SearchHit>)>,
@@ -581,6 +644,11 @@ impl MetaSearchEngine {
         (!hits.is_empty()).then_some(hits)
     }
 
+    fn may_index(&self, engine: &str) -> bool {
+        let member = self.members.iter().find(|m| m.engine.name() == engine);
+        member.is_some_and(|m| m.profile.may_index)
+    }
+
     fn cache_key(&self, req: &SearchRequest, filter: &DomainFilter) -> SondeResult<String> {
         // Results depend on what is configured, and the file outlives a restart.
         let configured: Vec<_> = self.members.iter().map(|m| m.engine.name()).collect();
@@ -600,6 +668,18 @@ impl MetaSearchEngine {
             (filter.include(), filter.exclude()),
         ))
     }
+}
+
+/// Hash of everything that decides how engines are reached.
+fn setup(config: &SondeConfig) -> String {
+    let proxy = |p: &Option<ProxyConfig>| p.as_ref().map(ProxyConfig::expose_url);
+    let key = |k: &Option<Secret>| k.as_ref().map(|k| k.expose().to_owned());
+    SearchCache::key(&(
+        [proxy(&config.default_proxy), proxy(&config.fallback_proxy)],
+        [key(&config.brave_api_key), key(&config.serper_api_key)],
+        &config.searxng_url,
+    ))
+    .unwrap_or_default()
 }
 
 fn normalized(req: &SearchRequest) -> SondeResult<SearchRequest> {
@@ -684,10 +764,12 @@ impl SearchEngine for MetaSearchEngine {
             req,
         });
         let req = &question.req;
+        let got = self.collect(plan, &question).await;
+        let good = self.is_good(&got);
         let Collected {
             mut lists,
             mut failed,
-        } = self.collect(plan, &question).await;
+        } = got;
 
         let general = |i: usize| self.members[i].profile.role.is_general();
         let web_answered = lists.iter().any(|(i, _)| general(*i));
@@ -742,7 +824,7 @@ impl SearchEngine for MetaSearchEngine {
         };
         if let Some(cache) = &self.cache {
             let fresh = req.topic == SearchTopic::News || req.time_range == Some(TimeRange::Day);
-            let ttl = if !response.engines_failed.is_empty() || response.results.is_empty() {
+            let ttl = if !good || response.results.is_empty() {
                 cache.ttl().min(PARTIAL_TTL)
             } else if fresh {
                 cache.ttl().min(NEWS_TTL)
@@ -754,7 +836,8 @@ impl SearchEngine for MetaSearchEngine {
             }
             let shown = response.results.iter().take(original.max_results);
             let shown = shown.cloned().collect();
-            let pages = std::mem::replace(&mut response.results, shown);
+            let mut pages = std::mem::replace(&mut response.results, shown);
+            pages.retain(|hit| hit.engines_matched.iter().all(|name| self.may_index(name)));
             let cache = cache.clone();
             tokio::spawn(async move {
                 if let Err(error) = cache.index(pages).await {
@@ -1296,6 +1379,86 @@ mod tests {
         req.exclude_domains = vec!["tokio.rs".into()];
         meta.search(&req).await.unwrap();
         assert!(mock.requests().len() > sent);
+    }
+
+    /// How long the only cached answer lives, in seconds.
+    fn lifetime(dir: &std::path::Path) -> i64 {
+        let db = rusqlite::Connection::open(dir.join("search_cache.db")).unwrap();
+        let until: i64 = db
+            .query_row("SELECT expires_at FROM responses", [], |r| r.get(0))
+            .unwrap();
+        (until - chrono::Utc::now().timestamp_millis()) / 1000
+    }
+
+    #[tokio::test]
+    async fn a_good_answer_is_kept_whoever_else_failed() {
+        for (results, minutes) in [(10, 14..16), (2, 0..2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = SondeConfig {
+                data_dir: dir.path().to_owned(),
+                ..SondeConfig::default()
+            };
+            let mock = web()
+                .on("www.bing.com/search", reply(200, &many("a", results)))
+                .on("duckduckgo.com", blocked(ChallengeKind::HCaptcha));
+            let meta = MetaSearchEngine::from_config(&config, mock.shared());
+            let r = meta.search(&query()).await.unwrap();
+            assert_eq!(failed(&r), [("duckduckgo", ErrorCode::ChallengeBlocked)]);
+            let kept = (lifetime(dir.path()) + 5) / 60;
+            assert!(minutes.contains(&kept), "{results} results, {kept} min");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_process_does_not_ask_a_blocked_engine_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SondeConfig {
+            data_dir: dir.path().to_owned(),
+            ..SondeConfig::default()
+        };
+        let mock = web().on("duckduckgo.com", blocked(ChallengeKind::HCaptcha));
+        let search = async |config: &SondeConfig, text: &str| {
+            let meta = MetaSearchEngine::from_config(config, mock.shared());
+            meta.search(&SearchRequest::new(text)).await.unwrap()
+        };
+        search(&config, "rust tokio tutorial").await;
+        let r = search(&config, "rust tokio runtime").await;
+        assert_eq!(mock.count("duckduckgo.com"), 1);
+        assert!(r.engines_failed[0].error.retry_after_ms.unwrap() > 50_000);
+
+        // A proxy may be all it takes, so new settings start over.
+        config.brave_api_key = Some("b".into());
+        search(&config, "rust tokio basics").await;
+        assert_eq!(mock.count("duckduckgo.com"), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_is_opt_in_and_stays_out_of_the_offline_index() {
+        let results = serde_json::json!({ "results": [
+            { "url": "https://hosted.example/", "title": "Rust Tokio tutorial hosted" },
+        ]});
+        let call =
+            serde_json::json!({ "result": { "content": [{ "text": results.to_string() }] } });
+        let mock = web()
+            .on("bing.com", blocked(ChallengeKind::HCaptcha))
+            .on("duckduckgo.com", reply(429, ""))
+            .on("mcp.parallel.ai", reply(200, &call.to_string()));
+        let mut config = with_brave();
+        engine(&config, &mock).search(&query()).await.unwrap();
+        assert_eq!(mock.count("parallel"), 0);
+
+        config.parallel_search = true;
+        let cache = memory_cache();
+        let meta = MetaSearchEngine::with_engines(&config, mock.shared())
+            .cache(cache.clone())
+            .build();
+        let r = meta.search(&query()).await.unwrap();
+        assert_eq!(r.engines_used, ["wikipedia", "brave", "parallel"]);
+        assert!(r.results.iter().any(|h| h.url.contains("hosted.example")));
+        while cache.search_pages("tokio", 9).await.unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(cache.search_pages("hosted", 9).await.unwrap().is_empty());
     }
 
     #[tokio::test]

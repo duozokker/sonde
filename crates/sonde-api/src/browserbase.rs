@@ -1,12 +1,15 @@
 //! Browserbase v1 sessions, plus Sonde's `act`.
 
-use crate::{ApiResult, ApiState, SessionMeta, auth::api_token, error::ApiJson};
+use crate::{
+    ApiResult, ApiState, SessionMeta, SessionTimes, auth::api_token, error::ApiJson, lock,
+    unknown::Unknown,
+};
 use axum::{
     Json,
     extract::{Path, RawQuery, State},
     http::StatusCode,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sonde_proto::{
@@ -15,13 +18,47 @@ use sonde_proto::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::Instant,
 };
+use tokio::sync::broadcast::error::RecvError;
 
 /// Browserbase's limit, in characters of JSON.
 const MAX_USER_METADATA: usize = 512;
 /// More sessions than this are only remembered while they run.
 const REMEMBERED_SESSIONS: usize = 256;
+const REMEMBERED_TIMES: usize = 1024;
+/// Between the clock that `expiresAt` was read from and the timer that ends the session.
+const EXPIRY_SLACK: TimeDelta = TimeDelta::seconds(1);
+
+const NO_EXTENSIONS: &str = "Browser extensions cannot be loaded. Drop it.";
+const NO_RECORDINGS: &str = "Sessions are not recorded. Drop it, or watch the live view.";
+const SESSION_FIXES: &[(&str, &str)] = &[
+    ("extensionId", NO_EXTENSIONS),
+    ("stagehand", NO_EXTENSIONS),
+    (
+        "proxySettings",
+        "Certificates cannot be added. Use a proxy that does not intercept TLS.",
+    ),
+    ("region", "The browser runs on the server itself. Drop it."),
+    ("labels", "Use `userMetadata`."),
+];
+const SETTINGS_FIXES: &[(&str, &str)] = &[
+    (
+        "allowedDomains",
+        "Navigation is not restricted to domains. Restrict it in the agent, or drop this.",
+    ),
+    ("extensionId", NO_EXTENSIONS),
+    ("recordSession", NO_RECORDINGS),
+    ("logSession", NO_RECORDINGS),
+    (
+        "solveCaptchas",
+        "Use POST /v1/sessions/{id}/takeover to let a human solve them.",
+    ),
+    ("verified", "Use `advancedStealth`."),
+    ("os", "The browser runs on Linux. Drop it."),
+    ("size", "Only `regular` exists. Drop it."),
+];
 
 /// A proxy URL, or `{server, username, password}` with an optional Browserbase `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +89,8 @@ pub struct ProxyParts {
     /// Not supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_id: Option<String>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 impl ProxySpec {
@@ -61,6 +100,7 @@ impl ProxySpec {
             Self::Url(url) => return ProxyConfig::parse(url.expose()).map(Some),
             Self::Parts(parts) => parts,
         };
+        parts.unknown.refuse(&[])?;
         if parts.domain_pattern.is_some() {
             return Err(
                 SondeError::invalid("`domainPattern` is not supported for proxies").with_fix(
@@ -125,9 +165,11 @@ pub enum Proxies {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserContext {
     pub id: String,
-    /// Browserbase's default is `false`: use the context, but save nothing to it. A
-    /// profile is always saved here, so only `true` is accepted.
+    /// A profile is always saved here. `false` is refused; without a value, which means
+    /// `false` to Browserbase, the session is created with a warning.
     pub persist: Option<bool>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,13 +178,17 @@ pub struct BrowserSettings {
     pub context: Option<BrowserContext>,
     pub viewport: Option<Viewport>,
     pub advanced_stealth: Option<bool>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// Browserbase's create body; Sonde's native `snake_case` names work too.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrowserbaseCreateSession {
+    #[serde(alias = "project_id")]
     pub project_id: Option<String>,
+    #[serde(alias = "browser_settings")]
     pub browser_settings: Option<BrowserSettings>,
     /// Seconds.
     #[serde(alias = "timeout_secs")]
@@ -157,25 +203,49 @@ pub struct BrowserbaseCreateSession {
     pub stealth: Option<bool>,
     #[serde(alias = "user_agent")]
     pub user_agent: Option<String>,
+    #[serde(alias = "user_metadata")]
     pub user_metadata: Option<Value>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 impl BrowserbaseCreateSession {
+    fn warnings(&self) -> Vec<String> {
+        let context = self
+            .browser_settings
+            .as_ref()
+            .and_then(|s| s.context.as_ref());
+        context
+            .filter(|c| c.persist.is_none())
+            .map(|_| {
+                "Changes to the context are saved, unlike Browserbase's default. Set \
+                 browserSettings.context.persist to true to confirm."
+                    .into()
+            })
+            .into_iter()
+            .collect()
+    }
+
     pub fn to_create_request(&self, config: &SondeConfig) -> SondeResult<CreateSessionRequest> {
         let mut out = CreateSessionRequest::default();
         let settings = self.browser_settings.clone().unwrap_or_default();
-        if settings
-            .context
-            .as_ref()
-            .is_some_and(|c| c.persist != Some(true))
-        {
-            return Err(SondeError::invalid(
-                "a context without `persist: true` is not supported: changes are always saved",
-            )
-            .with_fix(
-                "Set browserSettings.context.persist to true, or drop the context for a \
-                 temporary profile.",
-            ));
+        self.unknown.refuse(SESSION_FIXES)?;
+        settings
+            .unknown
+            .without_value("size", "regular")
+            .without_value("os", "linux")
+            .refuse(SETTINGS_FIXES)?;
+        if let Some(context) = &settings.context {
+            context.unknown.refuse(&[])?;
+            if context.persist == Some(false) {
+                return Err(SondeError::invalid(
+                    "a context with `persist: false` is not supported: changes are always saved",
+                )
+                .with_fix(
+                    "Set browserSettings.context.persist to true, or drop the context for a \
+                     temporary profile.",
+                ));
+            }
         }
         if let Some(metadata) = &self.user_metadata
             && metadata.to_string().chars().count() > MAX_USER_METADATA
@@ -207,6 +277,7 @@ impl BrowserbaseCreateSession {
     }
 }
 
+/// Whether an ended session ran out of time is decided in [`session`].
 pub const fn status_name(state: SessionState) -> &'static str {
     match state {
         SessionState::Starting => "PENDING",
@@ -236,6 +307,9 @@ pub struct BrowserbaseSession {
     pub created_at: DateTime<Utc>,
     #[serde(rename = "updatedAt")]
     pub updated_at: DateTime<Utc>,
+    /// Left out if the session ended before the gateway began to watch.
+    #[serde(rename = "endedAt", default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
     #[serde(rename = "expiresAt")]
@@ -244,15 +318,45 @@ pub struct BrowserbaseSession {
     pub context_id: Option<String>,
     #[serde(rename = "userMetadata")]
     pub user_metadata: Option<Value>,
+    /// `null` with a proxy: its traffic is not measured.
     #[serde(rename = "proxyBytes")]
-    pub proxy_bytes: u64,
+    pub proxy_bytes: Option<u64>,
     pub region: String,
 }
 
-fn session(info: SessionInfo, meta: Option<SessionMeta>) -> BrowserbaseSession {
+/// What only the answer to a create request has.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserbaseCreated {
+    #[serde(flatten)]
+    pub session: BrowserbaseSession,
+    /// The key in `connectUrl`; `null` if the server has no `api_token`.
+    pub signing_key: Option<Sensitive>,
+    /// Always `null`: there is no WebDriver endpoint.
+    pub selenium_remote_url: Option<String>,
+    /// Sonde extension.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn session(
+    info: SessionInfo,
+    meta: Option<SessionMeta>,
+    times: Option<SessionTimes>,
+) -> BrowserbaseSession {
     let meta = meta.unwrap_or_default();
+    let times = times.unwrap_or_default();
+    let timed_out = info.state == SessionState::Closed
+        && !times.released
+        && times
+            .ended
+            .is_some_and(|ended| ended + EXPIRY_SLACK >= info.expires_at);
     BrowserbaseSession {
-        status: status_name(info.state).into(),
+        status: if timed_out {
+            "TIMED_OUT".into()
+        } else {
+            status_name(info.state).into()
+        },
         project_id: meta.project_id.unwrap_or_else(|| "sonde".into()),
         keep_alive: meta.keep_alive,
         connect_url: match &meta.signing_key {
@@ -261,22 +365,96 @@ fn session(info: SessionInfo, meta: Option<SessionMeta>) -> BrowserbaseSession {
         },
         live_view_url: info.live_view_url.clone(),
         created_at: info.created_at,
-        updated_at: info.created_at,
+        updated_at: times.updated.unwrap_or(info.created_at),
+        ended_at: times.ended.filter(|_| info.state.is_terminal()),
         started_at: info.created_at,
         expires_at: info.expires_at,
         context_id: info.profile_id.clone(),
         user_metadata: meta.user_metadata,
-        proxy_bytes: 0,
+        proxy_bytes: (!info.has_proxy).then_some(0),
         region: "local".into(),
         info,
     }
 }
 
+fn note(times: &mut HashMap<String, SessionTimes>, info: &SessionInfo) {
+    let now = Utc::now();
+    let entry = times.entry(info.id.clone()).or_default();
+    entry.updated = Some(now);
+    if info.state.is_terminal() {
+        entry.ended.get_or_insert(now);
+    }
+    if times.len() > REMEMBERED_TIMES {
+        let ended = times.iter().filter(|(_, t)| t.ended.is_some());
+        let oldest = ended.min_by_key(|(_, t)| t.ended).map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            times.remove(&id);
+        }
+    }
+}
+
+/// The pool knows a session's state but not since when, so write down when it changes.
+fn watch(state: &ApiState) {
+    if state.watching.swap(true, Relaxed) {
+        return;
+    }
+    let mut events = state.runtime().browser().subscribe();
+    let times = Arc::clone(&state.times);
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(info) => note(&mut lock(&times), &info),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct CreateContext {
+    project_id: Option<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+/// Browserbase's fields for uploading a profile are left out: that is not possible here.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextCreated {
+    id: String,
+    project_id: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+/// A context is a persistent profile. Its directory appears with the first session that
+/// uses it, so making one only takes a name nobody else has.
+pub(crate) async fn create_context(
+    ApiJson(body): ApiJson<CreateContext>,
+) -> ApiResult<(StatusCode, Json<ContextCreated>)> {
+    body.unknown.refuse(&[(
+        "name",
+        "Contexts have an id only. Keep the name on your side.",
+    )])?;
+    let now = Utc::now();
+    let created = ContextCreated {
+        id: format!("ctx_{}", hex::encode(rand::random::<[u8; 16]>())),
+        project_id: body.project_id.unwrap_or_else(|| "sonde".into()),
+        created_at: now,
+        updated_at: now,
+    };
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
 pub(crate) async fn create(
     State(state): State<ApiState>,
     ApiJson(body): ApiJson<BrowserbaseCreateSession>,
-) -> ApiResult<(StatusCode, Json<BrowserbaseSession>)> {
+) -> ApiResult<(StatusCode, Json<BrowserbaseCreated>)> {
     let request = body.to_create_request(state.config())?;
+    let warnings = body.warnings();
+    watch(&state);
     let before = Instant::now();
     let keep_alive = request.keep_alive;
     let info = state.runtime().browser().create(request).await?;
@@ -299,7 +477,13 @@ pub(crate) async fn create(
     {
         forget_ended(&mut state.sessions(), &all, before);
     }
-    Ok((StatusCode::CREATED, Json(session(info, Some(meta)))))
+    let created = BrowserbaseCreated {
+        signing_key: meta.signing_key.clone(),
+        selenium_remote_url: None,
+        warnings,
+        session: session(info, Some(meta), None),
+    };
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 /// Drop what is known about sessions the pool has forgotten, and about the oldest ended
@@ -348,15 +532,18 @@ pub(crate) async fn list(
     let status = param("status");
     let q = param("q");
     let wanted = q.as_deref().map(metadata_query).transpose()?;
+    watch(&state);
     let before = Instant::now();
     let all = state.runtime().browser().list().await?;
+    let times = lock(&state.times).clone();
     let mut meta = state.sessions();
     forget_ended(&mut meta, &all, before);
     let out = all
         .into_iter()
         .map(|info| {
             let m = meta.get(&info.id).cloned();
-            session(info, m)
+            let t = times.get(&info.id).copied();
+            session(info, m, t)
         })
         .filter(|s| status.as_ref().is_none_or(|want| *want == s.status))
         .filter(|s| {
@@ -371,13 +558,15 @@ pub(crate) async fn list(
 
 fn with_meta(state: &ApiState, info: SessionInfo) -> Json<BrowserbaseSession> {
     let meta = state.sessions().get(&info.id).cloned();
-    Json(session(info, meta))
+    let times = lock(&state.times).get(&info.id).copied();
+    Json(session(info, meta, times))
 }
 
 pub(crate) async fn get(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<BrowserbaseSession>> {
+    watch(&state);
     let info = state.runtime().browser().get(&id).await?;
     Ok(with_meta(&state, info))
 }
@@ -439,7 +628,15 @@ pub(crate) async fn release(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<BrowserbaseSession>> {
-    let info = state.runtime().browser().close(&id).await?;
+    watch(&state);
+    let pool = state.runtime().browser();
+    let had_ended = pool.get(&id).await?.state.is_terminal();
+    let info = pool.close(&id).await?;
+    if !had_ended {
+        let mut times = lock(&state.times);
+        note(&mut times, &info);
+        times.entry(id).or_default().released = true;
+    }
     Ok(with_meta(&state, info))
 }
 
@@ -455,7 +652,7 @@ pub(crate) async fn act(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sonde_proto::mock::MockRuntime;
+    use sonde_proto::{SondeRuntime, mock::MockRuntime};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -471,16 +668,83 @@ mod tests {
             let (_, Json(made)) = made.expect("create");
             // The first one keeps running.
             if i > 0 {
-                let id = Path(made.info.id.clone());
+                let id = Path(made.session.info.id.clone());
                 let _ = release(State(state.clone()), id).await.expect("release");
             }
-            ids.push(made.info.id);
+            ids.push(made.session.info.id);
         }
         let sessions = state.sessions();
         assert_eq!(sessions.len(), REMEMBERED_SESSIONS);
         assert!(sessions.contains_key(&ids[0]), "still running");
         assert!(!sessions.contains_key(&ids[1]), "the oldest that ended");
         assert!(sessions.contains_key(ids.last().expect("id")));
+    }
+
+    #[tokio::test]
+    async fn sessions_report_when_and_why_they_ended() {
+        let runtime = Arc::new(MockRuntime::default());
+        let state = ApiState::new(runtime.clone());
+        let start = |secs| {
+            let body = BrowserbaseCreateSession {
+                timeout: Some(secs),
+                ..BrowserbaseCreateSession::default()
+            };
+            create(State(state.clone()), ApiJson(body))
+        };
+        let read = |id: &str| get(State(state.clone()), Path(id.to_owned()));
+        let (_, Json(expiring)) = start(0).await.expect("create");
+        let (_, Json(closed)) = start(600).await.expect("create");
+        let (_, Json(released)) = start(0).await.expect("create");
+        let id = |made: &BrowserbaseCreated| made.session.info.id.clone();
+        let running = read(&id(&closed)).await.expect("get");
+        assert_eq!(
+            (running.ended_at, running.status.as_str()),
+            (None, "RUNNING")
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // What the pool does when the time is up, and when another client closes it.
+        for made in [&expiring, &closed] {
+            runtime.browser().close(&id(made)).await.expect("close");
+        }
+        let _ = release(State(state.clone()), Path(id(&released))).await;
+        tokio::task::yield_now().await;
+        for (made, status) in [
+            (&expiring, "TIMED_OUT"),
+            (&closed, "COMPLETED"),
+            (&released, "COMPLETED"),
+        ] {
+            let now = read(&id(made)).await.expect("get");
+            assert_eq!(now.status, status);
+            assert!(now.updated_at > now.created_at);
+            assert!(now.ended_at.is_some_and(|ended| ended <= now.updated_at));
+        }
+        // Releasing a session that ran out of time does not rewrite what happened.
+        let late = release(State(state.clone()), Path(id(&expiring))).await;
+        assert_eq!(late.expect("release").status, "TIMED_OUT");
+    }
+
+    #[test]
+    fn times_are_bounded_and_running_sessions_kept() {
+        let mut times = HashMap::new();
+        let mut info = SessionInfo {
+            id: "running".into(),
+            state: SessionState::Ready,
+            cdp_ws_url: String::new(),
+            live_view_url: String::new(),
+            created_at: Utc::now(),
+            expires_at: Utc::now(),
+            profile_id: None,
+            has_proxy: false,
+        };
+        note(&mut times, &info);
+        info.state = SessionState::Closed;
+        for i in 0..REMEMBERED_TIMES + 10 {
+            info.id = format!("ended{i}");
+            note(&mut times, &info);
+        }
+        assert_eq!(times.len(), REMEMBERED_TIMES);
+        assert!(times.contains_key("running"));
     }
 
     #[test]

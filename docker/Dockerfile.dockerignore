@@ -8,7 +8,6 @@
 !crates
 !skills
 !docker/healthcheck.sh
-!docker/browser-entrypoint.sh
 **/target
 **/.env
 **/.env.*

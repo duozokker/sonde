@@ -44,9 +44,6 @@ USER root
 RUN --mount=type=cache,sharing=locked,target=/var/lib/apt/lists --mount=type=cache,sharing=locked,target=/var/cache/apt \
     apt-get update \
  && apt-get install -y --no-install-recommends \
-      chromium xvfb fonts-liberation fonts-noto-color-emoji fonts-noto-core
-COPY docker/browser-entrypoint.sh /usr/local/bin/sonde-browser-entrypoint
-ENV SONDE_CHROMIUM_PATH=/usr/bin/chromium DISPLAY=:99
+      chromium xvfb fonts-liberation fonts-noto-color-emoji fonts-noto-core fonts-noto-cjk
+ENV SONDE_CHROMIUM_PATH=/usr/bin/chromium SONDE_BROWSER_DISPLAY=xvfb
 USER sonde
-ENTRYPOINT ["tini", "-g", "--", "sonde-browser-entrypoint"]
-CMD ["serve"]

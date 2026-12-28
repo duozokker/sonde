@@ -1,6 +1,7 @@
 //! The one scrape path: fetch, escalate to Chromium if needed, extract.
 
 use crate::{
+    elements::{self, Wanted},
     politeness::{Slot, Slots},
     urls::{is_hash_route, is_web},
 };
@@ -36,6 +37,35 @@ pub(crate) struct Scraped {
     pub links: Vec<PageLink>,
     pub final_url: Url,
     pub retry_after: Option<Duration>,
+    pub validators: Validators,
+}
+
+/// What a server gave us to ask whether a page is still the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    fn of(got: &FetchResponse) -> Self {
+        let header = |name| got.headers.get(name).map(str::to_owned);
+        Self {
+            etag: header("etag"),
+            last_modified: header("last-modified"),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+}
+
+/// A page as an earlier crawl got it, to be used again if the server says so.
+pub(crate) struct Known {
+    pub validators: Validators,
+    pub response: ScrapeResponse,
+    pub links: Vec<String>,
 }
 
 impl Pipeline {
@@ -43,6 +73,7 @@ impl Pipeline {
     /// and check the target and an explicit proxy before they connect.
     pub fn check(&self, url: &Url, options: &ScrapeOptions) -> SondeResult<()> {
         self.check_url(url)?;
+        elements::check(&options.attributes)?;
         if options.render == RenderMode::Always && self.browser.is_none() {
             return Err(SondeError::new(
                 ErrorCode::NotConfigured,
@@ -80,6 +111,7 @@ impl Pipeline {
         &self,
         req: ScrapeRequest,
         discover_links: bool,
+        known: Option<Known>,
         slot: Slot,
     ) -> SondeResult<Scraped> {
         let started = Instant::now();
@@ -94,12 +126,31 @@ impl Pipeline {
             fetch.profile = options.profile;
             fetch.proxy = options.proxy.clone();
             fetch.timeout_ms = options.timeout_ms;
+            if let Some(known) = &known {
+                let Validators {
+                    etag,
+                    last_modified,
+                } = &known.validators;
+                for (name, value) in [
+                    ("If-None-Match", etag),
+                    ("If-Modified-Since", last_modified),
+                ] {
+                    if let Some(value) = value {
+                        fetch.headers.push(name, value);
+                    }
+                }
+            }
             let got = timeout(
                 budget.saturating_add(FETCH_GRACE),
                 self.fetcher.fetch(fetch),
             )
             .await
             .map_err(|_| SondeError::timeout("fetch", options.timeout_ms))??;
+            if got.status == 304
+                && let Some(known) = known
+            {
+                return Ok(known.again(got.final_url, started));
+            }
 
             let remaining = budget.saturating_sub(started.elapsed());
             let route = is_hash_route(&url) && got.challenge.kind != ChallengeKind::RateLimited;
@@ -146,11 +197,18 @@ impl Pipeline {
             .get("retry-after")
             .and_then(|v| parse_retry_after(v, Utc::now()))
             .map(|pause| pause.min(MAX_RETRY_AFTER));
+        // A rendered page is more than the document they stand for.
+        let validators = if rendered {
+            Validators::default()
+        } else {
+            Validators::of(&got)
+        };
         let status = got.status;
         let challenge = got.challenge.clone();
         let final_url = got.final_url.clone();
+        let wanted = Wanted::new(&options);
         let (page, links) = self
-            .extract(url, got, options.extract, discover_links, slot)
+            .extract(url, got, options.extract, wanted, discover_links, slot)
             .await?;
 
         Ok(Scraped {
@@ -164,6 +222,7 @@ impl Pipeline {
             links,
             final_url,
             retry_after,
+            validators,
         })
     }
 
@@ -233,6 +292,7 @@ impl Pipeline {
         url: Url,
         got: FetchResponse,
         mut options: ExtractOptions,
+        wanted: Wanted,
         discover_links: bool,
         slot: Slot,
     ) -> SondeResult<(ExtractedPage, Vec<PageLink>)> {
@@ -255,6 +315,9 @@ impl Pipeline {
             // Extraction goes on when the caller gives up, and so does its claim on a slot.
             let _slot = slot;
             let mut page = extractor.extract(&request)?;
+            if !wanted.is_empty() {
+                elements::fill(&mut page, &wanted, &*extractor, &request)?;
+            }
             let mut links = Vec::new();
             if add_links {
                 links = std::mem::take(&mut page.links);
@@ -267,6 +330,27 @@ impl Pipeline {
         })
         .await
         .map_err(|_| SondeError::new(ErrorCode::ExtractFailed, "extractor crashed"))?
+    }
+}
+
+impl Known {
+    fn again(self, final_url: Url, started: Instant) -> Scraped {
+        let mut response = self.response;
+        response.elapsed_ms = millis(started.elapsed());
+        Scraped {
+            response,
+            links: self
+                .links
+                .into_iter()
+                .map(|url| PageLink {
+                    url,
+                    text: String::new(),
+                })
+                .collect(),
+            final_url,
+            retry_after: None,
+            validators: self.validators,
+        }
     }
 }
 

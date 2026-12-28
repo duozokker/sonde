@@ -15,6 +15,8 @@
 //! `exclude_tags` select: `sonde-crawl` follows them without a second pass.
 
 mod charset;
+mod document;
+mod office;
 mod page;
 mod prepass;
 mod sitemap;
@@ -33,6 +35,7 @@ use sonde_proto::{
 };
 use url::Url;
 
+pub use document::{MAX_DOCUMENT_BYTES, MAX_PDF_PAGES, WORKER_ARGUMENT, run_worker, use_worker};
 pub use sitemap::MAX_SITEMAP_ENTRIES;
 
 /// Larger documents are refused with `payload_too_large`.
@@ -61,6 +64,7 @@ impl Default for DefaultExtractor {
                 ul_bullet_spacing: 1,
                 ol_number_spacing: 1,
                 pad_table_cells: false,
+                bare_pre_as_code_block: true,
                 nesting_depth_limit: NestingDepthLimit::Omit(192),
                 ..Options::default()
             })
@@ -82,7 +86,9 @@ fn unsupported(what: &str) -> SondeError {
         ErrorCode::ExtractFailed,
         format!("cannot extract text from {what}"),
     )
-    .with_fix("Extraction handles HTML and text documents; download binary files directly.")
+    .with_fix(
+        "Extraction handles HTML, text, PDF, DOCX, XLSX and PPTX; download other files directly.",
+    )
 }
 
 /// Decides how to treat the decoded document, refusing binary ones.
@@ -214,8 +220,45 @@ fn outermost<'a>(doc: &'a Document, matcher: &Matcher) -> Vec<NodeRef<'a>> {
         .collect()
 }
 
+fn converted(req: &ExtractRequest, kind: document::Kind) -> SondeResult<ExtractedPage> {
+    let got = document::convert(kind, &req.body)?;
+    let wants = |f| req.options.formats.contains(&f);
+    let mut out = ExtractedPage {
+        url: req.url.to_string(),
+        final_url: req.final_url.to_string(),
+        title: got.title,
+        word_count: count_words(&got.markdown),
+        charset: "utf-8".into(),
+        ..ExtractedPage::default()
+    };
+    if wants(ExtractFormat::Metadata) {
+        let mut add = |name: &str, value: String| out.metadata.insert(name.into(), value);
+        add("document_type", kind.name().into());
+        if let Some(pages) = got.pages {
+            add("pages", pages.to_string());
+        }
+        if !got.pages_needing_ocr.is_empty() {
+            let pages: Vec<_> = got.pages_needing_ocr.iter().map(u32::to_string).collect();
+            add("pages_needing_ocr", pages.join(","));
+        }
+        if got.truncated {
+            add("truncated", "true".into());
+        }
+    }
+    if wants(ExtractFormat::Text) {
+        out.text = Some(got.markdown.clone());
+    }
+    if wants(ExtractFormat::Markdown) {
+        out.markdown = Some(got.markdown);
+    }
+    Ok(out)
+}
+
 impl DefaultExtractor {
     fn run(&self, req: &ExtractRequest) -> SondeResult<ExtractedPage> {
+        if let Some(kind) = document::Kind::of(&req.body) {
+            return converted(req, kind);
+        }
         if req.body.len() > MAX_HTML_BYTES {
             return Err(SondeError::new(
                 ErrorCode::PayloadTooLarge,
@@ -302,7 +345,7 @@ impl DefaultExtractor {
             return Ok(());
         }
 
-        page::resolve_urls(&doc, &base);
+        page::normalize(&doc, &base);
         let main_only = options.only_main_content && include.is_none();
         let article = if main_only {
             page::strip_boilerplate(&doc);
@@ -320,6 +363,12 @@ impl DefaultExtractor {
             (None, None) if main_only => page::fallback_root(&doc).into_iter().collect(),
             (None, None) => doc.body().into_iter().collect(),
         };
+
+        if main_only {
+            for root in &roots {
+                page::strip_extras(root, head.looks_like_article);
+            }
+        }
 
         let plain = roots
             .iter()
