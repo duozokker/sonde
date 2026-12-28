@@ -21,7 +21,8 @@ def wanted: {
 | ($got | map(.published_date | select(.))) as $times
 | [
     if $expect[:1] == "!" then # `!login_required`: the honest answer is a refusal
-        ($a.challenge.kind // $a.error.code // "nothing") as $why
+        (if $a.status == 404 then "not_found"
+            else $a.challenge.kind // $a.error.code // "nothing" end) as $why
         | select($why | test($expect[1:]) | not) | "said \($why)"
     else
         (select($all == [] and ($a.page.markdown // "") == "")

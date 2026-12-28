@@ -25,8 +25,8 @@ refused the direct request, or where the last column says so.
 | Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |
 | Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
 | Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.2 s | Page data |
-| Bluesky | profile, post | 20 posts, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
-| Mastodon | profile, any server | 20 posts | 3 of 3 | 3 of 3 | 1.0 s | Public API |
+| Bluesky | profile, post | 20 posts, or as many as `--max-items` says, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
+| Mastodon | profile, any server | 20 posts, or as many as `--max-items` says | 3 of 3 | 3 of 3 | 1.0 s | Public API |
 | Telegram | public channel, post | 20 posts with views | 3 of 3 | 3 of 3 | 0.2 s | Web preview |
 | Hacker News | post | Text and up to 200 comments | 3 of 3 | 3 of 3 | 2.7 s | Public API |
 | GitHub | any | The page as Markdown | 3 of 3 | 3 of 3 | 0.7 s | Normal |

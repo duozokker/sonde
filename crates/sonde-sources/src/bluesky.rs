@@ -1,6 +1,6 @@
 //! Bluesky profiles, posts with replies, and post search, from its public API.
 
-use crate::embedded::{headline, host, path};
+use crate::embedded::{headline, host, path, reposted};
 use crate::web::{api as json, fields, since, text as str_at, with_query as link};
 use serde_json::Value;
 use sonde_proto::{
@@ -81,6 +81,44 @@ fn profile(p: &Value) -> SondeResult<Record> {
     })
 }
 
+fn listed(item: &Value) -> Option<Record> {
+    let found = post(&item["post"])?;
+    let by = str_at(item, "/reason/by/handle");
+    if by.is_empty() {
+        // Without a reason, or pinned.
+        return Some(found);
+    }
+    let home = format!("https://bsky.app/profile/{by}");
+    Some(reposted(found, by, &home, &item["reason"]["indexedAt"]))
+}
+
+/// What an account posted and reposted, newest first, and whether a page of it is missing.
+async fn feed(who: &str, wanted: usize, http: &dyn Fetcher) -> SondeResult<(Vec<Record>, bool)> {
+    let mut out = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let count = (wanted - out.len()).clamp(1, 100).to_string();
+        let mut query = vec![
+            ("actor", who),
+            ("limit", &count),
+            ("filter", "posts_no_replies"),
+        ];
+        query.extend((!cursor.is_empty()).then_some(("cursor", cursor.as_str())));
+        let url = link(&format!("{API}app.bsky.feed.getAuthorFeed"), &query)?;
+        let page = match json(http, url).await {
+            Ok(page) => page,
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => return Ok((out, true)),
+        };
+        let posts = page["feed"].as_array().into_iter().flatten();
+        out.extend(posts.filter_map(listed));
+        str_at(&page, "/cursor").clone_into(&mut cursor);
+        if cursor.is_empty() || out.len() >= wanted {
+            return Ok((out, false));
+        }
+    }
+}
+
 fn thread(answer: &Value) -> Vec<Record> {
     let replies = answer.pointer("/thread/replies").and_then(Value::as_array);
     let all = answer
@@ -104,7 +142,8 @@ impl Source for Bluesky {
         &[SearchTopic::Post]
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let limit = req.max_results.clamp(1, 100).to_string();
+        // Some are left out below.
+        let limit = (req.max_results + 10).min(100).to_string();
         let mut query = vec![
             ("q", req.query.as_str()),
             ("sort", "top"),
@@ -115,7 +154,7 @@ impl Source for Bluesky {
         query.extend(since.as_deref().map(|time| ("since", time)));
         let found = json(http, link(SEARCH, &query)?).await?;
         let posts = found["posts"].as_array().into_iter().flatten();
-        Ok(posts.filter_map(post).collect())
+        Ok(posts.filter_map(post).take(req.max_results).collect())
     }
     fn reads(&self, url: &Url) -> bool {
         host(url) == "bsky.app"
@@ -124,7 +163,7 @@ impl Source for Bluesky {
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let call = |method: &str, query: &[(&str, &str)]| link(&format!("{API}{method}"), query);
@@ -138,19 +177,13 @@ impl Source for Bluesky {
             }
             ["profile", who] => {
                 let about = call("app.bsky.actor.getProfile", &[("actor", who)])?;
-                let feed = call(
-                    "app.bsky.feed.getAuthorFeed",
-                    &[
-                        ("actor", who),
-                        ("limit", "20"),
-                        ("filter", "posts_no_replies"),
-                    ],
-                )?;
-                let (about, feed) = futures_util::try_join!(json(http, about), json(http, feed))?;
-                let posts = feed["feed"].as_array().into_iter().flatten();
-                let mut out = vec![profile(&about)?];
-                out.extend(posts.filter_map(|p| post(&p["post"])));
-                Ok(out)
+                let feed = feed(who, limit.unwrap_or(20), http);
+                let (about, (posts, cut)) = futures_util::try_join!(json(http, about), feed)?;
+                let about = Record {
+                    cut,
+                    ..profile(&about)?
+                };
+                Ok(std::iter::once(about).chain(posts).collect())
             }
             _ => Err(SondeError::invalid("not a profile or post")),
         }
@@ -169,6 +202,22 @@ mod tests {
             "record": { "text": "Hello\nworld", "createdAt": "2026-12-01T10:00:00Z" },
             "likeCount": 3, "replyCount": 1, "repostCount": 0
         })
+    }
+
+    #[test]
+    fn a_repost_belongs_to_who_passed_it_on() {
+        let item = json!({ "post": sample("ada.example", ""),
+            "reason": { "by": { "handle": "bob.example" }, "indexedAt": "2026-12-05T10:00:00Z" } });
+        let got = listed(&item).unwrap();
+        assert_eq!(got.title, "bob.example: Hello");
+        assert_eq!(got.published_date.as_deref(), Some("2026-12-05T10:00:00Z"));
+        assert_eq!(got.fields["original_author"], "ada.example");
+        assert_eq!(
+            got.fields["author_url"],
+            "https://bsky.app/profile/bob.example"
+        );
+        let pinned = json!({ "post": sample("ada.example", ""), "reason": { "$type": "pin" } });
+        assert!(!listed(&pinned).unwrap().fields.contains_key("kind"));
     }
 
     #[test]
