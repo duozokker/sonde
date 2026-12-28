@@ -17,6 +17,9 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A keyword, for SEO | `sonde search "heat pump" --suggest --rank-of example.com` | Longer keywords, questions people ask, and the domain's place on Google |
 | One URL, also a PDF, Word, Excel or PowerPoint file | `sonde scrape https://example.com` | Clean Markdown |
 | A company site, looking for contact details | `sonde scrape https://example.com/impressum --format contacts` | Emails, phone numbers and profiles |
+| A trade and a town | `sonde search "tax firms" --topic company --location Mannheim --max 1000` | Every firm that registers and directories know, with address, phone and website |
+| A company's website or name | `sonde search example.de --topic company` | Name, address, register number, managers, VAT id, and who confirmed it |
+| Jobs, places, products or ads | `sonde search "electrician" --topic job --location Bonn`, also `place`, `product`, `ad` | Results with typed fields |
 | A site, what is it built with? | `sonde scrape https://example.com --format tech` | CMS, shop, analytics, booking, chat, mail and hosting, each with its proof |
 | Many sites, which ones use a product? | `sonde scrape --signal "Acme=acme*,portal.acme.com" - < sites.txt` | Yes with page and proof, no, or unclear. Unclear is not a no |
 | A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript |
@@ -27,6 +30,8 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A page that needs clicks or a login | `sonde session create`, then `sonde session act <id> …` | A live browser that keeps its state |
 
 `sonde <command> --help` lists the flags. Map first and crawl only the paths you need. Scrape falls back to Chromium by itself when a page needs it, so open a session only to interact. Sessions live in the server: start `sonde serve` and set `SONDE_URL=http://127.0.0.1:7317`, or use MCP. Over MCP, large output arrives as `{ file, bytes, preview }`: read the parts of `file` you need. Close each session you opened.
+
+For "which firms in X use Y": list them with `--topic company`, pass their websites to `--signal`, then look up only the hits. Say how many were unclear and how many had no website.
 
 ### When a platform refuses
 
