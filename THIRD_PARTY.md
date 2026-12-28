@@ -8,6 +8,7 @@ Logic ported to Rust from other projects. Crates.io dependencies carry their own
 | [google-maps-scraper](https://github.com/gosom/google-maps-scraper) | MIT, 2023 Georgios Komninos | Google Maps list request and the positions of the fields in its answer |
 | [google-ads-transparency-mcp](https://github.com/block-town/google-ads-transparency-mcp) | MIT, 2025 Sam Town | Ads Transparency Center requests, field numbers and reading of text ads |
 | [youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api) | MIT, 2018 Jonas Depoix | Asking YouTube's player as the Android app for the list of captions |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense | Asking X as a visitor: guest token, the public token of its web app, and where a post has its parts |
 | [extruct](https://github.com/scrapinghub/extruct) | BSD-3-Clause, Scrapinghub | Rules that turn microdata into properties |
 | [german-impressum-extractor](https://github.com/Liohtml/german-impressum-extractor) | MIT, Copyright 2026 Lionel Machire | Labels and patterns for register number, court, VAT number and managers of an imprint |
 | [handelsregister-cli](https://github.com/DespotB/handelsregister-cli) | MIT, Copyright 2026 Despot Bitschnau | Search form flow and result rows of handelsregister.de |

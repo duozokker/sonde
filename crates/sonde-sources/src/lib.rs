@@ -22,11 +22,11 @@ mod linkedin_jobs;
 pub mod logo;
 mod mastodon;
 mod names;
-mod oembed;
 mod openstreetmap;
 mod page;
 mod person;
 mod place;
+mod reddit;
 mod shopify;
 pub mod signals;
 mod smtp;
@@ -37,6 +37,7 @@ mod threads;
 mod tiktok;
 mod trustpilot;
 mod web;
+mod x;
 mod youtube;
 
 pub use email::email;
@@ -81,8 +82,8 @@ impl Sources {
             Box::new(hackernews::HackerNews),
             Box::new(instagram::Instagram),
             Box::new(linkedin::LinkedIn),
-            Box::new(oembed::Reddit),
-            Box::new(oembed::X),
+            Box::new(reddit::Reddit),
+            Box::new(x::X::default()),
             Box::new(telegram::Telegram),
             Box::new(threads::Threads),
             Box::new(tiktok::TikTok),
