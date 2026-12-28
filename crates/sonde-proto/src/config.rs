@@ -23,9 +23,9 @@ pub struct SondeConfig {
     pub warm_pool_size: usize,
     /// For all traffic without a proxy of its own.
     pub default_proxy: Option<ProxyConfig>,
-    /// Only for pages that turned a direct request away. Suits proxies billed by traffic.
-    /// Unused while `default_proxy` is set.
-    pub fallback_proxy: Option<ProxyConfig>,
+    /// Only for pages that turned a direct request away. Suits proxies billed by traffic. A site
+    /// that turns one away as well is asked through the next. Unused while `default_proxy` is set.
+    pub fallback_proxies: Vec<ProxyConfig>,
     pub searxng_url: Option<Url>,
     pub brave_api_key: Option<Secret>,
     pub serper_api_key: Option<Secret>,
@@ -56,7 +56,7 @@ impl Default for SondeConfig {
             max_sessions: 10,
             warm_pool_size: 1,
             default_proxy: None,
-            fallback_proxy: None,
+            fallback_proxies: Vec::new(),
             searxng_url: None,
             brave_api_key: None,
             serper_api_key: None,
@@ -180,6 +180,12 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// Several of them, separated by commas.
+    pub fn parse_list(text: &str) -> SondeResult<Vec<Self>> {
+        let list = text.split(',').map(str::trim);
+        list.filter(|p| !p.is_empty()).map(Self::parse).collect()
+    }
+
     /// Parse a proxy URL. Errors never repeat the input.
     pub fn parse(input: &str) -> SondeResult<Self> {
         let bad = |why: &str| {

@@ -7,7 +7,7 @@ Sonde runs without any of these. All are environment variables.
 | `SONDE_API_TOKEN` | Required unless the server listens on loopback only |
 | `SONDE_BIND_ADDR`, `SONDE_PUBLIC_URL` | Listen address, and the origin that links are made from |
 | `SONDE_DATA_DIR` | Profiles, crawls and caches. Default `~/.local/share/sonde` |
-| `SONDE_FALLBACK_PROXY` | `http://` or `socks5://` proxy for pages that refuse a direct request. Also turns on Startpage as a search engine, asked only when the free ones fall short. Suits residential proxies billed by traffic |
+| `SONDE_FALLBACK_PROXY` | `http://` or `socks5://` proxy for pages that refuse a direct request. With several, separated by commas, a site that refuses one is asked through the next, three at most for one page. Browsers use the first. Also turns on Startpage as a search engine, asked only when the free ones fall short. Suits residential proxies billed by traffic |
 | `SONDE_DEFAULT_PROXY` | The same for all traffic, always |
 | `SONDE_BRAVE_API_KEY`, `SONDE_SERPER_API_KEY`, `SONDE_SEARXNG_URL` | More search engines |
 | `SONDE_PARALLEL_SEARCH` | `1` also asks Parallel's hosted search when the other engines come up short. Sends those queries to a third party; read its terms first |

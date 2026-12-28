@@ -123,7 +123,7 @@ impl CrawlerBuilder {
         self
     }
 
-    /// Tell whether `SondeConfig::fallback_proxy` is set for the browser. Pages that turn
+    /// Tell whether `SondeConfig::fallback_proxies` is set for the browser. Pages that turn
     /// a direct render away are then rendered through it. Default false.
     pub fn fallback_proxy(mut self, available: bool) -> Self {
         self.pipeline.fallback_proxy = available;

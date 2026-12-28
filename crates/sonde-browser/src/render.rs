@@ -492,7 +492,7 @@ fn response_headers(headers: &Value) -> HeaderList {
 impl Inner {
     fn render_route(&self, req: &RenderRequest) -> ProxyRoute {
         let config = &self.config;
-        let fallback = config.fallback_proxy.as_ref().filter(|_| req.via_fallback);
+        let fallback = config.fallback_proxies.first().filter(|_| req.via_fallback);
         ProxyRoute::select(
             req.proxy.as_ref(),
             config.default_proxy.as_ref().or(fallback),

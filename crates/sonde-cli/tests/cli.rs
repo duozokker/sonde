@@ -613,7 +613,7 @@ fn flags_beat_environment_and_empty_means_unset() {
                 "SONDE_DEFAULT_PROXY" | "SONDE_PUBLIC_URL" | "SONDE_URL" => "",
                 "SONDE_DATA_DIR" => "/data",
                 "SONDE_MAX_SESSIONS" => "3",
-                "SONDE_FALLBACK_PROXY" => "http://f:8",
+                "SONDE_FALLBACK_PROXY" => "http://f:8, http://g:7",
                 _ => return None,
             }
             .to_owned(),
@@ -648,7 +648,8 @@ fn flags_beat_environment_and_empty_means_unset() {
     assert_eq!(c.bind_addr.port(), 1);
     assert_eq!(c.api_token.unwrap().expose(), "flag");
     assert_eq!(c.default_proxy.unwrap().port, 9);
-    assert_eq!(c.fallback_proxy.unwrap().port, 8);
+    let ports: Vec<_> = c.fallback_proxies.iter().map(|p| p.port).collect();
+    assert_eq!(ports, [8, 7]);
     assert_eq!(c.chromium_path.unwrap(), Path::new("/c"));
 
     let none: sonde_cli::EnvLookup = Arc::new(|_| None);

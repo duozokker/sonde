@@ -568,7 +568,7 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     ]);
     let fetcher = WreqFetcher::new(guard, None)
         .unwrap()
-        .with_fallback_proxy(Some(config));
+        .with_fallback_proxies([config]);
     let port = direct.addr.port();
     let get = |host: &str, path: &str| {
         FetchRequest::new(Url::parse(&format!("http://{host}:{port}{path}")).unwrap())
@@ -607,6 +607,37 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
     open.via_fallback = true;
     assert_eq!(fetch(open).await.body, "via proxy");
     assert_eq!(direct.seen().len(), asked, "goes to the proxy at once");
+}
+
+#[tokio::test]
+async fn a_blocked_fallback_proxy_gives_way_to_the_next() {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let blocked = Server::start(tunnel_to(|_| Reply::new(403, "no"))).await;
+    let open = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let proxies = [&blocked, &open]
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let guard = TestGuard::with(&[("wall.test", wall.addr), ("form.test", wall.addr)]);
+    let fetcher = WreqFetcher::new(guard, None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |host: &str| {
+        let url = format!("http://{host}:{}/", wall.addr.port());
+        FetchRequest::new(Url::parse(&url).unwrap())
+    };
+    for _ in 0..2 {
+        assert_eq!(fetcher.fetch(ask("wall.test")).await.unwrap().body, "in");
+    }
+    assert_eq!(wall.seen().len(), 1);
+    let tried = blocked.seen().len();
+    fetcher.fetch(ask("wall.test")).await.unwrap();
+    assert_eq!(blocked.seen().len(), tried, "the one that works is kept");
+
+    let mut form = ask("form.test");
+    (form.method, form.via_fallback) = (HttpMethod::Post, true);
+    fetcher.fetch(form).await.unwrap();
+    let all = [blocked.seen(), open.seen()].concat();
+    let sent = all.iter().filter(|seen| seen.method == "POST").count();
+    assert_eq!(sent, 1, "a form is never sent twice");
 }
 
 #[tokio::test]

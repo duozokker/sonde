@@ -49,7 +49,7 @@ impl Engine {
         let extractor: Arc<dyn Extractor> = Arc::new(DefaultExtractor::default());
         let proxy = LocalEgressProxy::new(egress.clone())
             .with_trusted_proxies(config.default_proxy.clone())
-            .with_trusted_proxies(config.fallback_proxy.clone());
+            .with_trusted_proxies(config.fallback_proxies.clone());
         let pool = Arc::new(
             ChromiumBrowserPool::start(config.clone(), egress.clone(), Arc::new(proxy))
                 .await?
@@ -64,7 +64,7 @@ impl Engine {
         let search = Arc::new(Sources::new(fetcher.clone(), Arc::new(web)));
         let crawler = DefaultCrawler::builder(fetcher.clone(), extractor.clone())
             .browser(browser.clone())
-            .fallback_proxy(config.fallback_proxy.is_some())
+            .fallback_proxy(!config.fallback_proxies.is_empty())
             .egress(egress.clone())
             .sources(search.clone())
             .data_dir(&config.data_dir)

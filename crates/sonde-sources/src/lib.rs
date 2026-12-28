@@ -59,7 +59,8 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The sites of the sources of posts, by source, and what the address of a single post there
-/// contains. Where a source cannot search its site itself, web search looks for these.
+/// contains. Where a source cannot search its site itself, web search looks for these. With a
+/// path it looks below that only, instead of at jobs and profiles too.
 const SITES: [(&str, &[&str], &[&str]); 12] = [
     ("bluesky", &["bsky.app"], &["/post/"]),
     (
@@ -69,13 +70,17 @@ const SITES: [(&str, &[&str], &[&str]); 12] = [
     ),
     ("hackernews", &["news.ycombinator.com"], &["/item"]),
     ("instagram", &["instagram.com"], &["/p/", "/reel/"]),
-    ("linkedin", &["linkedin.com"], &["/posts/", "/feed/update/"]),
+    (
+        "linkedin",
+        &["linkedin.com/posts"],
+        &["/posts/", "/feed/update/"],
+    ),
     ("mastodon", &["mastodon.social"], &["/@"]),
     ("reddit", &["reddit.com"], &["/comments/"]),
     ("telegram", &["t.me"], &["/"]),
     ("threads", &["threads.com", "threads.net"], &["/post/"]),
     ("tiktok", &["tiktok.com"], &["/video/"]),
-    ("x", &["x.com", "twitter.com"], &["/status/"]),
+    ("x", &["x.com/*/status", "twitter.com"], &["/status/"]),
     (
         "youtube",
         &["youtube.com", "youtu.be"],
@@ -259,7 +264,11 @@ impl Sources {
         let (_, sites, marks) = site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
         let mut ask = SearchRequest::new(&req.query);
         ask.max_results = SearchTopic::General.max_results();
-        ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
+        if sites[0].contains('/') {
+            ask.query += &format!(" site:{}", sites[0]);
+        } else {
+            ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
+        }
         ask.exclude_domains.clone_from(&req.exclude_domains);
         ask.time_range = req.time_range;
         let found = self.web.search(&ask).await?;
@@ -303,6 +312,10 @@ type Site = (
 
 fn site_of(source: &dyn Source) -> Option<Site> {
     SITES.into_iter().find(|(name, ..)| *name == source.name())
+}
+
+fn host_of(site: &str) -> &str {
+    site.split('/').next().unwrap_or_default()
 }
 
 /// `host` is one of the domains, or below one.
@@ -364,7 +377,7 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
         return named && answers;
     }
     let sites = site_of(source).map_or(&[][..], |(_, sites, _)| sites);
-    let asked = |domains: &[String]| sites.iter().any(|s| is_at(s, domains));
+    let asked = |domains: &[String]| sites.iter().any(|s| is_at(host_of(s), domains));
     let here = match req.include_domains[..] {
         [] => answers || !req.engines.is_empty(),
         _ => asked(&req.include_domains),

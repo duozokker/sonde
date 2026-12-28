@@ -188,7 +188,7 @@ impl SearchEngine for Web {
         "web"
     }
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
-        assert_eq!(req.include_domains, ["x.com", "twitter.com"]);
+        assert!(req.query.ends_with(" site:x.com/*/status"), "{}", req.query);
         let hit = |url: &&str| SearchHit {
             url: (*url).to_owned(),
             snippet: "snippet".into(),

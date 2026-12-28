@@ -138,7 +138,7 @@ pub struct FetchRequest {
     pub body: Option<Sensitive>,
     #[serde(default)]
     pub profile: BrowserProfile,
-    /// Falls back to `SondeConfig::default_proxy`, or to `fallback_proxy` once blocked.
+    /// Falls back to `SondeConfig::default_proxy`, or to `fallback_proxies` once blocked.
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// Whole request, redirects and solving included.
@@ -151,10 +151,10 @@ pub struct FetchRequest {
     #[serde(default = "default_max_redirects")]
     pub max_redirects: u8,
     /// A `POST` that only asks, as many APIs want it. Like a `GET`, it may be sent again
-    /// through `fallback_proxy`; a form never is.
+    /// through `fallback_proxies`; a form never is.
     #[serde(skip)]
     pub only_asks: bool,
-    /// Go through `SondeConfig::fallback_proxy` at once, for sites that refuse in a way
+    /// Go through `SondeConfig::fallback_proxies` at once, for sites that refuse in a way
     /// nobody can recognise in general. Without one, or with a proxy of its own, the
     /// request goes its normal way.
     #[serde(skip)]

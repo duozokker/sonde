@@ -466,9 +466,9 @@ impl Cli {
             .or_else(|| secret_var("SONDE_DEFAULT_PROXY"))
             .map(|p| ProxyConfig::parse(p.expose()))
             .transpose()?;
-        c.fallback_proxy = secret_var("SONDE_FALLBACK_PROXY")
-            .map(|p| ProxyConfig::parse(p.expose()))
-            .transpose()?;
+        if let Some(list) = secret_var("SONDE_FALLBACK_PROXY") {
+            c.fallback_proxies = ProxyConfig::parse_list(list.expose())?;
+        }
         c.chromium_path = serve
             .and_then(|s| s.chromium.clone())
             .or_else(|| var(env, "SONDE_CHROMIUM_PATH").map(PathBuf::from));

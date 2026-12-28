@@ -383,7 +383,7 @@ impl MetaSearchEngine {
                 Arc::new(ArxivEngine::new(f())),
                 EngineProfile::site(Specialist, "arxiv.org"),
             );
-        if config.default_proxy.is_some() || config.fallback_proxy.is_some() {
+        if config.default_proxy.is_some() || !config.fallback_proxies.is_empty() {
             b = b.engine(
                 Arc::new(StartpageHtmlEngine::new(f())),
                 EngineProfile {
@@ -895,10 +895,11 @@ impl MetaSearchEngine {
 
 /// Hash of everything that decides how engines are reached.
 fn setup(config: &SondeConfig) -> String {
-    let proxy = |p: &Option<ProxyConfig>| p.as_ref().map(ProxyConfig::expose_url);
+    let proxies = config.default_proxy.iter().chain(&config.fallback_proxies);
+    let proxies: Vec<_> = proxies.map(ProxyConfig::expose_url).collect();
     let key = |k: &Option<Secret>| k.as_ref().map(|k| k.expose().to_owned());
     SearchCache::key(&(
-        [proxy(&config.default_proxy), proxy(&config.fallback_proxy)],
+        (config.default_proxy.is_some(), proxies),
         [key(&config.brave_api_key), key(&config.serper_api_key)],
         &config.searxng_url,
     ))
@@ -1837,7 +1838,7 @@ mod tests {
 
     fn all_engines(mock: &MockFetcher) -> MetaSearchEngine {
         let config = SondeConfig {
-            fallback_proxy: Some(ProxyConfig::parse("http://127.0.0.1:9").unwrap()),
+            fallback_proxies: vec![ProxyConfig::parse("http://127.0.0.1:9").unwrap()],
             ..SondeConfig::default()
         };
         MetaSearchEngine::with_engines(&config, mock.shared()).build()
