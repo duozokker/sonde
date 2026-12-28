@@ -29,7 +29,15 @@ impl Region {
     }
 }
 
-pub(super) async fn region(http: &dyn Fetcher, place: &Place) -> SondeResult<Region> {
+/// Overpass answers two requests at a time, so the sources of a search share this one.
+pub(super) async fn region<'a>(http: &dyn Fetcher, place: &'a Place) -> SondeResult<&'a Region> {
+    place
+        .region
+        .get_or_try_init(|| load_region(http, place))
+        .await
+}
+
+async fn load_region(http: &dyn Fetcher, place: &Place) -> SondeResult<Region> {
     let Some(area) = place.area else {
         return Ok(Region::default());
     };

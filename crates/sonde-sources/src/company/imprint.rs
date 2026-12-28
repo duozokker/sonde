@@ -94,8 +94,21 @@ fn vat(text: &str) -> Option<String> {
     })
 }
 
-/// "Amtsgericht Musterstadt HRB 123", the first on the page: later ones belong to partners.
-fn register(text: &str) -> Option<String> {
+/// The section of the German register that a legal form belongs to.
+fn section(form: &str) -> &'static str {
+    match form {
+        f if f.contains("KGaA") => "HRB",
+        f if ["KG", "OHG", "K."].iter().any(|k| f.contains(k)) => "HRA",
+        f if f.contains("mbB") || f.starts_with("Part") => "PR",
+        "eG" => "GnR",
+        "e.V." => "VR",
+        _ => "HRB",
+    }
+}
+
+/// "Amtsgericht Musterstadt HRB 123", the first in the right section: the others belong to
+/// partners.
+fn register(text: &str, form: &str) -> Option<String> {
     let court = |at: usize| {
         let start = text[..at]
             .char_indices()
@@ -114,10 +127,14 @@ fn register(text: &str) -> Option<String> {
             .and_then(|m| m.as_str().split(" HR").next())
             .map(|court| court.trim().to_owned())
     };
-    if let Some(c) = REGISTER.captures(text) {
+    let kind = |c: &regex::Captures| c[1].replace(' ', "").replace("GenReg", "GnR");
+    let fits = REGISTER
+        .captures_iter(text)
+        .find(|c| kind(c) == section(form));
+    if let Some(c) = fits.or_else(|| REGISTER.captures(text)) {
         let number = format!(
             "{} {}",
-            c[1].replace(' ', "").replace("GenReg", "GnR"),
+            kind(&c),
             // "61 755", but "6089 B" keeps its letter.
             if c[2].ends_with(|l: char| l.is_ascii_digit()) {
                 c[2].replace(' ', "")
@@ -317,9 +334,10 @@ pub(super) fn parse(html: &str, page: &Url) -> Option<Record> {
         },
         (country, _) => country,
     };
+    let form = legal_form(&name).unwrap_or_default();
     let register = match &vat_id {
         Some(uid) if country == "CH" => Some(uid.clone()),
-        _ => register(&after).or_else(|| register(&text)),
+        _ => register(&after, form).or_else(|| register(&text, form)),
     };
     let origin = page.origin().ascii_serialization();
     let mut record = company(
@@ -505,6 +523,7 @@ mod tests {
 <p>AG Mannheim, HRA 1234</p><p>IBAN: DE56 6539 0120 0010 0000 03</p><p>USt-IdNr.: DE 136 695 976</p>",
         );
         assert_eq!(got.title, "Muster & Söhne GmbH & Co. KG");
+        assert_eq!(got.fields["register"], "Amtsgericht Mannheim HRA 1234");
         let f = &got.fields;
         assert_eq!(f["legal_form"], "GmbH & Co. KG");
         assert_eq!(

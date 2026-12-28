@@ -1,14 +1,14 @@
 //! Where a place is, by OpenStreetMap's Nominatim. Every source of a search asks for the
 //! same place, so the answer is kept.
 
-use super::{Value, api, json, link, str_at};
+use super::{Value, api, json, link, openstreetmap::Region, str_at};
 use sonde_proto::{Fetcher, SondeResult};
 use std::sync::{Arc, LazyLock};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 const KEPT: usize = 64;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub(super) struct Place {
     /// ISO 3166-1 alpha-2, lowercase.
     pub country: String,
@@ -17,6 +17,8 @@ pub(super) struct Place {
     pub is_country: bool,
     /// Overpass area.
     pub area: Option<u64>,
+    /// Filled by `openstreetmap::region`.
+    pub region: OnceCell<Region>,
 }
 
 type Known = Mutex<Vec<(String, Arc<Place>)>>;
@@ -58,5 +60,6 @@ fn parse(found: &Value) -> Option<Place> {
         area: id
             .filter(|_| str_at(hit, "/osm_type") == "relation")
             .map(|id| id + 3_600_000_000),
+        region: OnceCell::new(),
     })
 }
