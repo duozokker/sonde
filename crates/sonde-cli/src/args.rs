@@ -186,6 +186,10 @@ pub struct ScrapeArgs {
     /// Accept a stored copy up to this many seconds old, and store the page.
     #[arg(long, value_name = "SECONDS")]
     pub max_age: Option<u64>,
+    /// How many posts, comments or reviews to list from a profile, post or place on a large
+    /// platform.
+    #[arg(long, value_name = "COUNT")]
+    pub max_items: Option<usize>,
 }
 
 #[derive(Debug, Args)]

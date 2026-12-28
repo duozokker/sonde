@@ -104,7 +104,12 @@ impl Source for Shopify {
     fn reads(&self, url: &Url) -> bool {
         url.path().ends_with("/products.json")
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         ask(http, url, url, "/products").await
     }
 }

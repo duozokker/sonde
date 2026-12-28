@@ -56,7 +56,12 @@ impl Source for X {
     fn reads(&self, url: &Url) -> bool {
         status(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let post = status(url).ok_or_else(|| SondeError::invalid("not a post"))?;
         let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
         let answer = json(http, link("https://publish.x.com/oembed", &query)?).await?;
@@ -97,7 +102,12 @@ impl Source for Reddit {
         matches!(host(url), "reddit.com" | "old.reddit.com")
             && matches!(path(url)[..], ["r" | "user", _, "comments", _, ..])
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let post = format!("https://www.reddit.com{}", url.path());
         let answer = json(
             http,

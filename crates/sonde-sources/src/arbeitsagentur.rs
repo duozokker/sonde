@@ -100,7 +100,12 @@ impl Source for Arbeitsagentur {
     fn reads(&self, url: &Url) -> bool {
         url.as_str().starts_with(PAGE)
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let id = url.path_segments().and_then(|mut s| s.next_back());
         Ok(vec![details(http, id.unwrap_or_default()).await?])
     }

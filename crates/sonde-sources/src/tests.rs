@@ -18,7 +18,7 @@ impl Source for Fixed {
     fn reads(&self, url: &Url) -> bool {
         url.host_str() == Some(self.0)
     }
-    async fn read(&self, _: &Url, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(&self, _: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         self.1.clone().map_err(|code| SondeError::new(code, "down"))
     }
 }
@@ -141,9 +141,19 @@ async fn a_failed_or_unknown_site_falls_back_to_the_page() {
     let url = |host: &str| Url::parse(&format!("https://{host}/1")).unwrap();
     let ok = Fixed("a.example", Ok(vec![record("x", ("author", "Kim"))]));
     let s = sources(vec![ok, Fixed("b.example", Err(ErrorCode::UpstreamFailed))]);
-    assert!(s.read(&url("a.example")).await.is_some());
-    assert!(s.read(&url("b.example")).await.is_none());
-    assert!(s.read(&url("c.example")).await.is_none());
+    assert!(s.read(&url("a.example"), None).await.is_some());
+    assert!(s.read(&url("b.example"), None).await.is_none());
+    assert!(s.read(&url("c.example"), None).await.is_none());
+}
+
+#[tokio::test]
+async fn a_limit_counts_what_the_page_lists() {
+    let list = ["page", "1", "2", "3"].map(|u| record(u, ("author", "Kim")));
+    let s = sources(vec![Fixed("a.example", Ok(list.to_vec()))]);
+    let url = Url::parse("https://a.example/").unwrap();
+    for (limit, want) in [(None, 4), (Some(2), 3), (Some(0), 1), (Some(usize::MAX), 4)] {
+        assert_eq!(s.read(&url, limit).await.unwrap().1.len(), want);
+    }
 }
 
 proptest! {

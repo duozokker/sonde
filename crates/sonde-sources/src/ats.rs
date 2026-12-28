@@ -432,7 +432,12 @@ impl Source for Ats {
         board(url.as_str()).is_some()
     }
     /// One job when the address names it, else the whole list in short.
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let Some((system, name)) = board(url.as_str()) else {
             return Ok(Vec::new());
         };

@@ -373,7 +373,9 @@ fn page_value(got: &ScrapeResponse, formats: &[ExtractFormat]) -> Value {
         v["records"] = page
             .records
             .iter()
-            .map(|r| json!({ "url": r.url, "title": r.title, "fields": r.fields }))
+            .map(|r| {
+                json!({ "url": r.url, "title": r.title, "published_date": r.published_date, "fields": r.fields })
+            })
             .collect();
     }
     if !page.tech.is_empty() {

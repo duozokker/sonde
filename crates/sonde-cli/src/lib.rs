@@ -330,6 +330,7 @@ async fn dispatch(
                 req.options.timeout_ms = 15_000;
             }
             req.options.max_age_ms = a.max_age.map(|s| s.saturating_mul(1000));
+            req.options.max_items = a.max_items;
             req.options.proxy = proxy(a.proxy)?;
             if a.js {
                 req.options.render = RenderMode::Always;

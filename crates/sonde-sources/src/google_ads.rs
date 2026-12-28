@@ -184,7 +184,12 @@ impl Source for GoogleAds {
     fn reads(&self, url: &Url) -> bool {
         url.as_str().starts_with(&format!("{SITE}/advertiser/AR"))
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
         let mut req = SearchRequest::new("");
         req.max_results = 100;

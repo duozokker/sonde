@@ -181,7 +181,12 @@ impl Source for LinkedIn {
     fn reads(&self, url: &Url) -> bool {
         reads(url)
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let found = records(&page(http, url.clone()).await?, url);
         if found.is_empty() {
             return Err(SondeError::new(

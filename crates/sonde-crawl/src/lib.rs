@@ -461,6 +461,8 @@ fn section(record: &Record, level: &str) -> String {
     let known = record
         .fields
         .iter()
+        // Long addresses that only a program needs, which reads the fields.
+        .filter(|(k, _)| *k != "media")
         .map(|(k, v)| format!("{k}: {}", plain(v)));
     let known: Vec<_> = [record.url.clone()]
         .into_iter()
@@ -483,7 +485,11 @@ fn from_records(
         .iter()
         .zip(level)
         .map(|(r, level)| section(r, level));
-    let markdown = sections.collect::<Vec<_>>().join("\n\n");
+    let mut markdown = sections.collect::<Vec<_>>().join("\n\n");
+    let all = req.options.max_items.is_some_and(|n| records.len() > n);
+    if !all && records.iter().any(|r| r.cut) {
+        markdown += "\n\nThe platform has more, but shows visitors without an account only this.";
+    }
     ScrapeResponse {
         page: ExtractedPage {
             url: req.url.to_string(),
@@ -530,7 +536,9 @@ impl Crawler for DefaultCrawler {
                     .with_fix("Retry later, or raise timeout_ms.")
             })?;
         let known = match &inner.sources {
-            Some(sources) if reads_site(&req) => sources.read(&req.url).await,
+            Some(sources) if reads_site(&req) => {
+                sources.read(&req.url, req.options.max_items).await
+            }
             _ => None,
         };
         let response = match known {

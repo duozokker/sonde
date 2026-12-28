@@ -127,7 +127,12 @@ impl Source for Mastodon {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let api = |rest: &str| url.join("/api/v1/").and_then(|u| u.join(rest));
         match target(url) {
             Some(Target::Post(id)) => {

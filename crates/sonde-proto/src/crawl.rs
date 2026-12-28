@@ -55,6 +55,10 @@ pub struct ScrapeOptions {
     /// then no error but `unclear`, with status 0 if it never answered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<Signal>,
+    /// How many posts, comments or reviews to list from a page of a large platform. `None`
+    /// takes what comes with the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
 }
 
 impl Default for ScrapeOptions {
@@ -75,6 +79,7 @@ impl Default for ScrapeOptions {
             contacts: false,
             tech: false,
             signals: Vec::new(),
+            max_items: None,
         }
     }
 }

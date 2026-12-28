@@ -23,9 +23,17 @@ use serde_json::{Map, Value};
 /// - place: `address`, `postal_code`, `city`, `country`, `phone`, `email`,
 ///   `website`, `lat`, `lon`, `rating`, `reviews`, `category`, `specialty` (of a
 ///   practice), `hours`
-/// - post: `author`, `author_url`, `likes`, `comments`, `shares`, `views`, `age` for a time
-///   only given as `2 days ago`, `transcript` with the language of the one in `text`
-/// - profile on a platform, with the topic `general`: `handle`, `followers`, `posts`, `website`
+/// - post: `author`, `author_url`, `handle`, `likes`, `comments`, `shares`, `views`, `age` for
+///   a time only given as `2 days ago`, `transcript` with the language of the one in `text`,
+///   `kind` (`post`, `video`, `reel`, `short`, `thread`, `reply`, `repost`), `media` (a list of
+///   `{type, url}` with `image`, `video`, `audio` or `link`), `lang`, `community`, `duration_s`,
+///   `original_author` of a repost
+/// - comment and review, with the topic `post`: `parent_url` (what it is about), `author`,
+///   `likes`, `replies`; a review also `rating` and `owner_reply`
+/// - profile on a platform, with the topic `general`: `kind` (`person`, `company`, `account`,
+///   `channel`, `community`), `handle`, `headline`, `company`, `industry`, `location`,
+///   `website`, `followers`, `following`, `posts`, `likes`, `views`, `employees`, `category`,
+///   `verified`, `joined`; what it says about itself is the `text`
 /// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`,
 ///   `offers` (how many shops)
 /// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
@@ -43,7 +51,8 @@ pub struct Record {
     /// ISO 8601.
     pub published_date: Option<String>,
     pub fields: Map<String, Value>,
-    /// The source has more than it could list. Set on any record of the list.
+    /// The source has more than it could list. Set on any record of the list; a search then
+    /// names the source, and a scrape says so below the text.
     #[serde(skip)]
     pub cut: bool,
 }
@@ -69,7 +78,14 @@ pub trait Source: Send + Sync {
     }
     /// What the page is about, first the page itself, then e.g. its comments. An error
     /// sends the scrape down the normal path.
-    async fn read(&self, _url: &Url, _http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    /// `limit` is how many posts, comments or reviews are wanted besides the page itself;
+    /// `None` takes what the first answer holds.
+    async fn read(
+        &self,
+        _url: &Url,
+        _limit: Option<usize>,
+        _http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         Err(SondeError::internal("this source does not read pages"))
     }
     /// The same from the page's own HTML, asked when `read` failed and the page was loaded,

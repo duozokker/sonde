@@ -123,7 +123,12 @@ impl Source for Instagram {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let embed = |path: String| web::url(&format!("https://www.instagram.com/{path}"));
         match target(url) {
             Some(Target::Profile(name)) => {

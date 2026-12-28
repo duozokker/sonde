@@ -108,7 +108,12 @@ impl Source for HackerNews {
     fn reads(&self, url: &Url) -> bool {
         id(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let id = id(url).ok_or_else(|| SondeError::invalid("not an item"))?;
         Ok(thread(
             &json(http, web::url(&format!("{API}items/{id}"))?).await?,

@@ -117,7 +117,12 @@ impl Source for GoogleMaps {
     fn reads(&self, url: &Url) -> bool {
         is_shared(url) || number(url).is_some() || shown(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let landed = if is_shared(url) {
             http.fetch(FetchRequest::new(url.clone())).await?.final_url
         } else {

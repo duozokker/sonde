@@ -107,7 +107,12 @@ impl Source for Threads {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let (name, code) = target(url).ok_or_else(|| SondeError::invalid("not a profile"))?;
         let data = json_after(&page(http, url.clone()).await?, "data-sjs>");
         if let Some(code) = code {

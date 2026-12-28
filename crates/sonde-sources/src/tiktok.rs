@@ -85,7 +85,12 @@ impl Source for TikTok {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let Some((name, None)) = target(url) else {
             return Err(crate::embedded::upstream("videos need a browser"));
         };

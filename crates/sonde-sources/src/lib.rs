@@ -95,12 +95,20 @@ impl Sources {
         Self { list, http, web }
     }
 
-    /// The name of the source and what it found. `None` when no source knows the site or
-    /// the one that does failed.
-    pub async fn read(&self, url: &Url) -> Option<(&'static str, Vec<Record>)> {
+    /// The name of the source and what it found: the page, then at most `limit` of what it
+    /// lists. `None` when no source knows the site or the one that does failed.
+    pub async fn read(
+        &self,
+        url: &Url,
+        limit: Option<usize>,
+    ) -> Option<(&'static str, Vec<Record>)> {
         let source = self.list.iter().find(|s| s.reads(url))?;
-        match timeout(PATIENCE, source.read(url, &*self.http)).await {
-            Ok(Ok(records)) if !records.is_empty() => Some((source.name(), records)),
+        match timeout(PATIENCE, source.read(url, limit, &*self.http)).await {
+            Ok(Ok(mut records)) if !records.is_empty() => {
+                // The page itself comes first and does not count.
+                records.truncate(limit.map_or(usize::MAX, |n| n.saturating_add(1)));
+                Some((source.name(), records))
+            }
             Ok(Err(e)) => {
                 tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
                 None

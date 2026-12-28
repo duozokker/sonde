@@ -118,7 +118,12 @@ impl Source for Bluesky {
         host(url) == "bsky.app"
             && matches!(path(url)[..], ["profile", _] | ["profile", _, "post", _])
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let call = |method: &str, query: &[(&str, &str)]| link(&format!("{API}{method}"), query);
         match path(url)[..] {
             ["profile", who, "post", id] => {

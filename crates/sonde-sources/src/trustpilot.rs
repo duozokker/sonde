@@ -68,7 +68,7 @@ impl Source for Trustpilot {
         let host = url.host_str().unwrap_or_default();
         host.ends_with("trustpilot.com") && matches!(path(url)[..], ["review", _])
     }
-    async fn read(&self, _: &Url, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(&self, _: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         Err(crate::embedded::upstream("reviews need a browser"))
     }
     fn parse(&self, url: &Url, html: &str) -> Vec<Record> {

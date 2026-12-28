@@ -119,7 +119,12 @@ impl Source for Telegram {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let (name, id) = target(url).ok_or_else(|| SondeError::invalid("not a channel"))?;
         if let Some(id) = id {
             let url = link(&format!("https://t.me/{name}/{id}"), &[("embed", "1")])?;
