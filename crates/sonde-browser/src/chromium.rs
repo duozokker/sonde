@@ -67,7 +67,8 @@ fn is_executable(p: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// `configured`, then `SONDE_CHROMIUM_PATH`, then `PATH`, then Playwright's newest build.
+/// `configured`, then `SONDE_CHROMIUM_PATH`, then `PATH`, then Playwright's newest build,
+/// then on macOS the installed applications.
 /// An explicit path that does not work is an error, never a reason to pick another browser.
 pub fn discover_chromium(configured: Option<&Path>) -> SondeResult<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
@@ -76,9 +77,39 @@ pub fn discover_chromium(configured: Option<&Path>) -> SondeResult<PathBuf> {
         .or_else(|| env("SONDE_CHROMIUM_PATH").map(PathBuf::from));
     let playwright = env("PLAYWRIGHT_BROWSERS_PATH")
         .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|h| Path::new(&h).join(".cache/ms-playwright")));
-    discover_in(explicit, env("PATH"), playwright.as_deref())
+        .or_else(|| env("HOME").map(|h| Path::new(&h).join(PLAYWRIGHT_CACHE)));
+    let explicitly = explicit.is_some();
+    discover_in(explicit, env("PATH"), playwright.as_deref()).or_else(|e| {
+        // Applications on macOS are not on the PATH.
+        MAC_APPS
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| cfg!(target_os = "macos") && !explicitly && is_executable(p))
+            .ok_or(e)
+    })
 }
+
+const PLAYWRIGHT_CACHE: &str = if cfg!(target_os = "macos") {
+    "Library/Caches/ms-playwright"
+} else {
+    ".cache/ms-playwright"
+};
+
+const MAC_APPS: [&str; 2] = [
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+];
+
+/// Where Playwright's archives keep the executable.
+const PLAYWRIGHT_BUILDS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    ]
+} else {
+    &["chrome-linux64/chrome", "chrome-linux/chrome"]
+};
 
 fn discover_in(
     explicit: Option<PathBuf>,
@@ -126,7 +157,7 @@ fn discover_in(
                 .strip_prefix("chromium-")?
                 .parse()
                 .ok()?;
-            ["chrome-linux64/chrome", "chrome-linux/chrome"]
+            PLAYWRIGHT_BUILDS
                 .iter()
                 .map(|rel| e.path().join(rel))
                 .find(|p| is_executable(p))
@@ -140,7 +171,14 @@ fn discover_in(
         .ok_or_else(|| unavailable("no Chromium found", FIX))
 }
 
+/// Only Linux keeps shared memory in a file system of limited size.
+#[cfg(not(target_os = "linux"))]
+fn shared_memory_is_small() -> bool {
+    false
+}
+
 /// Chromium needs about this much shared memory; Docker's default is 64 MB.
+#[cfg(target_os = "linux")]
 fn shared_memory_is_small() -> bool {
     let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the path is NUL-terminated and `s` is only read after statvfs succeeded.
@@ -234,8 +272,13 @@ impl Flags<'_> {
             add(&format!("--user-agent={ua}"));
         } else if spec.stealth && self.headless {
             // Chrome's reduced user agent, minus the "Headless".
+            let system = if cfg!(target_os = "macos") {
+                "Macintosh; Intel Mac OS X 10_15_7"
+            } else {
+                "X11; Linux x86_64"
+            };
             add(&format!(
-                "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+                "--user-agent=Mozilla/5.0 ({system}) AppleWebKit/537.36 \
                  (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
                 self.major
             ));
@@ -357,29 +400,51 @@ impl Drop for Reaper {
 /// Kill Chromium processes that a killed server left behind in `root` or below it.
 /// Call only while holding the lock on `root`: every match is an orphan then.
 pub(crate) fn reap_orphans(root: &Path) -> usize {
+    let mut killed = 0;
+    for pid in processes_using(root) {
+        // SAFETY: plain syscall on a pid whose command line was just checked.
+        killed += usize::from(unsafe { libc::kill(pid, libc::SIGKILL) } == 0);
+    }
+    killed
+}
+
+#[cfg(target_os = "linux")]
+fn processes_using(root: &Path) -> Vec<libc::pid_t> {
     let mut needle = b"--user-data-dir=".to_vec();
     needle.extend_from_slice(root.as_os_str().as_bytes());
     let inside = |arg: &[u8]| {
         let rest = arg.strip_prefix(needle.as_slice());
         rest.is_some_and(|r| r.is_empty() || r.starts_with(b"/"))
     };
-    let mut killed = 0;
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<libc::pid_t>().ok())
-        else {
-            continue;
-        };
-        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        if pid > 1 && cmdline.split(|b| *b == 0).any(inside) {
-            // SAFETY: plain syscall on a pid whose command line was just checked.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            killed += 1;
-        }
-    }
-    killed
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+        (pid > 1 && cmdline.split(|b| *b == 0).any(inside)).then_some(pid)
+    })
+    .collect()
+}
+
+/// Without `/proc`, `ps` knows. It joins the arguments with spaces.
+#[cfg(not(target_os = "linux"))]
+fn processes_using(root: &Path) -> Vec<libc::pid_t> {
+    let mut needle = b" --user-data-dir=".to_vec();
+    needle.extend_from_slice(root.as_os_str().as_bytes());
+    let Ok(ps) = std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    ps.stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let end = line.windows(needle.len()).position(|w| w == needle)? + needle.len();
+            matches!(line.get(end), None | Some(b'/' | b' ')).then_some(())?;
+            let pid = std::str::from_utf8(line).ok()?.split_whitespace().next()?;
+            pid.parse().ok().filter(|pid| *pid > 1)
+        })
+        .collect()
 }
 
 /// Starts real Chromium processes.
@@ -446,6 +511,8 @@ impl RealChromiumBackend {
         match self.display {
             DisplayMode::Headless => Ok(None),
             DisplayMode::Auto => Ok(inherited),
+            // macOS has one screen and no DISPLAY.
+            DisplayMode::Headed if cfg!(target_os = "macos") => Ok(Some(OsString::new())),
             DisplayMode::Headed => inherited
                 .map(Some)
                 .ok_or_else(|| unavailable("DISPLAY is not set", "Set DISPLAY, or use xvfb.")),
@@ -709,13 +776,11 @@ mod tests {
         let none = discover_in(None, None, Some(&pw)).unwrap_err();
         assert_eq!(none.code, ErrorCode::BrowserUnavailable);
 
-        make("pw/chromium-999/chrome-linux64/chrome", 0o755);
-        let newest = make("pw/chromium-1260/chrome-linux64/chrome", 0o755);
-        make("pw/chromium-2000/chrome-linux64/chrome", 0o644); // incomplete install
-        make(
-            "pw/chromium_headless_shell-3000/chrome-linux64/chrome",
-            0o755,
-        );
+        let build = PLAYWRIGHT_BUILDS[0];
+        make(&format!("pw/chromium-999/{build}"), 0o755);
+        let newest = make(&format!("pw/chromium-1260/{build}"), 0o755);
+        make(&format!("pw/chromium-2000/{build}"), 0o644); // incomplete install
+        make(&format!("pw/chromium_headless_shell-3000/{build}"), 0o755);
         assert_eq!(discover_in(None, None, Some(&pw)).unwrap(), newest);
 
         let chrome = make("bin/google-chrome", 0o755);
@@ -742,9 +807,12 @@ mod tests {
     }
 
     fn alive(pid: libc::pid_t) -> bool {
-        // A zombie still answers kill(0), so ask /proc.
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim().starts_with('Z'))
+        // A zombie still answers kill(0), so ask for its state.
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        !matches!(ps.stdout.trim_ascii().first(), None | Some(b'Z'))
     }
 
     /// A shell leading a group with a child that ignores SIGTERM.
