@@ -120,8 +120,8 @@ maps        reviews    20 https://www.google.com/maps/place/?q=place_id:ChIJiQny
 maps        reviews    20 https://maps.app.goo.gl/2nWdWPR2gTpXpxqx6           .
 trustpilot  profile    0  https://www.trustpilot.com/review/www.amazon.com    rating: [1-5]
 trustpilot  profile    0  https://de.trustpilot.com/review/zalando.de         rating: [1-5]
-trustpilot  reviews    20 https://www.trustpilot.com/review/github.com        .
-trustpilot  reviews    20 https://de.trustpilot.com/review/zalando.de         .
+trustpilot  reviews    20 https://www.trustpilot.com/review/github.com?sort=recency  .
+trustpilot  reviews    20 https://de.trustpilot.com/review/zalando.de?sort=recency  .
 kununu      page       0  https://www.kununu.com/de/sap                       kununu Score von
 kununu      page       0  https://www.kununu.com/de/bmwgroup                  kununu Score von
 xing        page       0  https://www.xing.com/pages/sap                      employees|Mitarbeiter

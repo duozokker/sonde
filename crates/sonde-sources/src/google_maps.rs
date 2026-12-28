@@ -178,7 +178,10 @@ fn link(id: u64) -> String {
 }
 
 fn with_reviews(mut place: Record, list: SondeResult<(Vec<Record>, bool)>) -> Vec<Record> {
-    let (mut list, more) = list.unwrap_or_else(|_| (Vec::new(), true));
+    let (mut list, more) = list.unwrap_or_else(|e| {
+        place.text += &format!("\n\nThe reviews did not load, ask again: {}.", e.message);
+        (Vec::new(), false)
+    });
     place.cut = more;
     list.insert(0, place);
     list
@@ -222,8 +225,15 @@ async fn reviews(
             "https://www.google.com/httpservice/web/PrivateLocalSearchUiDataService/GetLocalBoqProxy",
             &query,
         )?;
-        let got = web::page(http, url).await?;
-        let (list, more) = review_list(&String::from_utf8_lossy(&got.body), place)?;
+        let ask = || async {
+            let got = web::page(http, url.clone()).await?;
+            review_list(&String::from_utf8_lossy(&got.body), place)
+        };
+        // Google drops one now and then.
+        let (list, more) = match ask().await {
+            Ok(got) => got,
+            Err(_) => ask().await?,
+        };
         found.extend(list);
         if more.is_null() {
             return Ok((found, false));
