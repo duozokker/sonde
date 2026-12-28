@@ -11,6 +11,7 @@ use sonde_proto::{
 };
 use std::sync::LazyLock;
 
+const PER_PAGE: usize = 50;
 const SITE: &str = "https://firmen.wko.at";
 
 pub(super) struct Wko;
@@ -83,7 +84,12 @@ impl Source for Wko {
         url.path_segments_mut()
             .map_err(|()| SondeError::internal("no path"))?
             .extend([&*what.to_lowercase(), &*place.name.to_lowercase(), ""]);
-        Ok(parse(&body(http, FetchRequest::new(url)).await?))
+        let mut found = parse(&body(http, FetchRequest::new(url)).await?);
+        // Its further pages load by script.
+        if found.len() >= PER_PAGE {
+            super::mark_cut(&mut found);
+        }
+        Ok(found)
     }
 }
 

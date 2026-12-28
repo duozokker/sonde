@@ -85,6 +85,7 @@ impl Source for DasOertliche {
             let region = openstreetmap::region(http, &place).await?;
             let pages = stream::iter(region.postcodes.clone()).map(|code| load(code, 1));
             let pages = pages.buffered(4).map_ok(|mut found| {
+                let full = found.len() >= PER_PAGE;
                 found.retain(|r| {
                     region.has(
                         r.fields
@@ -93,6 +94,9 @@ impl Source for DasOertliche {
                             .unwrap_or_default(),
                     )
                 });
+                if full {
+                    super::mark_cut(&mut found);
+                }
                 found
             });
             return gather(pages, first, req.max_results).await;

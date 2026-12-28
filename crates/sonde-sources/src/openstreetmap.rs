@@ -106,6 +106,7 @@ fn record(kind: &str, id: &Value, tags: &Value, lat: &Value, lon: &Value) -> Rec
             ("specialty", tag(&["healthcare:speciality"])),
             ("hours", tag(&["opening_hours"])),
         ]),
+        ..Record::default()
     }
 }
 

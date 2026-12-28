@@ -159,3 +159,25 @@ proptest! {
         prop_assert_eq!(got, urls);
     }
 }
+
+#[tokio::test]
+async fn a_list_cut_short_says_so() {
+    let mut part = record("x", ("city", "Bonn"));
+    part.cut = true;
+    let list = vec![Fixed("a", Ok(vec![part]))];
+    let sources = sources(list);
+    let found = sources.search(&company()).await.unwrap();
+    assert_eq!(found.results.len(), 1);
+    assert_eq!(found.engines_failed[0].engine, "a");
+    // As many as asked for: nothing is missing.
+    let mut one = company();
+    one.max_results = 1;
+    assert!(
+        sources
+            .search(&one)
+            .await
+            .unwrap()
+            .engines_failed
+            .is_empty()
+    );
+}

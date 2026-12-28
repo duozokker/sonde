@@ -273,6 +273,12 @@ async fn search(rt: &dyn SondeRuntime, args: Args) -> SondeResult<ToolOutput> {
         body.push_str(
             "No results. Try fewer or different words, or drop the domain and time filters.\n",
         );
+    } else if !req.topic.is_web() && !found.engines_failed.is_empty() {
+        body.push_str("Sources that failed or listed only a part:");
+        for f in &found.engines_failed {
+            let _ = write!(body, " {} ({});", f.engine, f.error.message);
+        }
+        body.push('\n');
     }
     let mut value = json!({ "query": req.query, "results": results });
     if !found.engines_failed.is_empty() {

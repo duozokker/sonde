@@ -17,6 +17,7 @@ const SEARCH: &str = "https://www.handelsregister.de/rp_web/erweitertesuche/welc
 const HOUR: Duration = Duration::from_secs(3600);
 /// Its terms of use allow no more.
 const PER_HOUR: usize = 60;
+const PER_PAGE: usize = 100;
 
 #[derive(Default)]
 pub(super) struct Handelsregister {
@@ -134,11 +135,14 @@ impl Source for Handelsregister {
             ("form:schlagwoerter", &*what),
             ("form:schlagwortOptionen", "1"),
             ("form:ort", &*seat),
-            ("form:ergebnisseProSeite_input", "100"),
+            ("form:ergebnisseProSeite_input", &*PER_PAGE.to_string()),
             ("form:btnSuche", ""),
             ("javax.faces.ViewState", &*state),
         ];
         let mut found = parse(&body(http, form(search, fields)).await?);
+        if found.len() >= PER_PAGE {
+            super::mark_cut(&mut found);
+        }
         found.sort_by_key(|r| (!names(&what, &r.title), r.title.len()));
         Ok(found)
     }

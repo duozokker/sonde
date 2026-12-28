@@ -90,6 +90,13 @@ impl Sources {
         for (name, answer) in join_all(asked).await {
             match answer {
                 Ok(records) => {
+                    if records.len() < req.max_results && records.iter().any(|r| r.cut) {
+                        response.engines_failed.push(EngineFailure {
+                            engine: name.to_owned(),
+                            error: SondeError::new(ErrorCode::Timeout, "listed only a part")
+                                .with_fix("Ask for smaller areas, e.g. one postal code at a time."),
+                        });
+                    }
                     response.engines_used.push(name.to_owned());
                     lists.push((name, records));
                 }

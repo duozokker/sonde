@@ -35,6 +35,9 @@ pub struct Record {
     /// ISO 8601.
     pub published_date: Option<String>,
     pub fields: Map<String, Value>,
+    /// The source has more than it could list. Set on any record of the list.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 /// Uses only the given `Fetcher`: it brings the SSRF guard, TLS fingerprint and proxies.

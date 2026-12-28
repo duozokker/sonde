@@ -53,6 +53,7 @@ fn record(job: &Value) -> Record {
             ("salary", salary.into()),
             ("apply_url", job["externeURL"].clone()),
         ]),
+        ..Record::default()
     }
 }
 

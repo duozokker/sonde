@@ -136,12 +136,19 @@ async fn gather(
             Ok(Some(Err(e))) if found.is_empty() => return Err(e),
             Ok(None) => break,
             _ => {
-                tracing::warn!(found = found.len(), "a list of companies is incomplete");
+                mark_cut(&mut found);
                 break;
             }
         }
     }
     Ok(found)
+}
+
+/// Says that the source knows more than these.
+fn mark_cut(found: &mut [Record]) {
+    if let Some(last) = found.last_mut() {
+        last.cut = true;
+    }
 }
 
 /// "Not found" is an answer: this source knows nothing.
