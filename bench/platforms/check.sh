@@ -26,7 +26,7 @@ one() { # platform cell number target expected
     answer=$("${SONDE_BIN:-sonde}" "${ask[@]}" --json 2>/dev/null </dev/null || true)
     jq -rn --arg platform "$platform" --arg cell "$cell" --argjson n "$n" --arg site "$site" \
         --arg target "$target" --arg expect "$expect" --argjson start "$start" \
-        --arg answer "${answer:-null}" -f check.jq >"$out/$BASHPID.tsv"
+        --rawfile answer <(printf %s "${answer:-null}") -f check.jq >"$out/$BASHPID.tsv"
 }
 export -f one
 

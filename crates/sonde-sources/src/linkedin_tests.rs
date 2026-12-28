@@ -1,0 +1,257 @@
+use super::*;
+use proptest::prelude::*;
+use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList};
+use std::sync::Mutex;
+
+const COMPANY: &str = include_str!("../fixtures/linkedin_company.html");
+const POST: &str = include_str!("../fixtures/linkedin_post.html");
+
+#[test]
+fn a_company_and_its_posts() {
+    let got = records(COMPANY);
+    assert_eq!(got.len(), 4);
+    let said = &got[0].fields;
+    assert_eq!(
+        (got[0].title.as_str(), &said["kind"]),
+        ("Example", &json!("company"))
+    );
+    assert_eq!(got[0].url, "https://www.linkedin.com/company/example");
+    assert_eq!(
+        (&said["city"], &said["location"]),
+        (&json!("Munich"), &json!("Munich"))
+    );
+    assert_eq!(said["industry"], "Automation Machinery Manufacturing");
+    assert_eq!(
+        (&said["employees"], &said["followers"]),
+        (&json!(283_719), &json!(9_697_168))
+    );
+
+    assert_eq!(got[1].text, "An invented post\n\nwith #tags & two lines.");
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-26T13:00:01Z")
+    );
+    assert_eq!(
+        (&got[1].fields["likes"], &got[1].fields["comments"]),
+        (&json!(136), &json!(27))
+    );
+    assert_eq!(
+        got[1].fields["media"],
+        json!([{ "type": "image", "url": "https://media.licdn.com/dms/image/v2/a/1?e=2&v=beta" }])
+    );
+    assert_eq!(
+        got[2].text,
+        "Look at this.\n\n> Partner GmbH: We make\n> parts."
+    );
+    assert_eq!(
+        (&got[2].fields["kind"], &got[2].fields["comments"]),
+        (&json!("repost"), &json!(0))
+    );
+    assert_eq!(got[2].fields["original_author"], "Partner GmbH");
+    assert_eq!(
+        (&got[3].fields["author"], &got[3].fields["original_author"]),
+        (&json!("Example"), &json!("Ada Example"))
+    );
+    assert_eq!(
+        got[3].fields["media"][0]["url"],
+        "https://www.linkedin.com/pulse/how-we-work-example-abcd"
+    );
+}
+
+#[test]
+fn a_person_and_what_they_shared() {
+    let got = records(include_str!("../fixtures/linkedin_person.html"));
+    let said = &got[0].fields;
+    assert_eq!(
+        (&said["role"], &said["company"]),
+        (&json!("Co-chair"), &json!("Example Foundation"))
+    );
+    assert_eq!(said["headline"], "Co-chair of the Example Foundation");
+    assert!(
+        got[0].text.contains("- Example University 1973–1975"),
+        "{}",
+        got[0].text
+    );
+    assert!(got[0].cut);
+    // Not the post they only liked.
+    let kinds: Vec<_> = got[1..]
+        .iter()
+        .map(|r| r.fields["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["post", "article", "repost"]);
+    assert_eq!(got[1].text, "First line\n\nand & second.");
+    assert_eq!(
+        (&got[1].fields["likes"], &got[1].fields["comments"]),
+        (&json!(8404), &json!(7))
+    );
+    assert_eq!(got[3].fields["original_author"], "example");
+}
+
+#[test]
+fn a_post_and_its_comments() {
+    let (data, card) = POST.split_once("<article").unwrap();
+    for html in [POST.to_owned(), data.to_owned()] {
+        let got = records(&html);
+        assert_eq!((got.len(), got[0].cut), (3, true));
+        assert_eq!(got[0].text, "An invented post.");
+        assert_eq!(
+            got[0].published_date.as_deref(),
+            Some("2026-12-26T13:00:01Z")
+        );
+        assert_eq!(
+            (&got[0].fields["likes"], &got[0].fields["duration_s"]),
+            (&json!(138), &json!(93))
+        );
+        assert_eq!(got[1].fields["parent_url"], got[0].url);
+        assert_eq!(
+            (&got[1].fields["author"], &got[1].fields["likes"]),
+            (&json!("Ada Example"), &json!(2))
+        );
+    }
+    assert!(card.contains("comment__author"));
+    let got = records(POST);
+    assert_eq!(
+        got[0].fields["media"][0]["url"],
+        "https://dms.licdn.com/a/720"
+    );
+    assert_eq!(got[1].fields["handle"], "ada-example");
+    assert!(!got[2].fields.contains_key("handle"));
+}
+
+#[test]
+fn addresses() {
+    let to = |url: &str| target(&Url::parse(url).unwrap());
+    let post = |kind: &str| Some(Target::Post(format!("urn:li:{kind}:7542574946422579201")));
+    assert_eq!(
+        to("https://www.linkedin.com/posts/a_top-10-activity-7542574946422579201-EVE-"),
+        post("activity")
+    );
+    assert_eq!(
+        to("https://de.linkedin.com/feed/update/urn:li:share:7542574946422579201/"),
+        post("share")
+    );
+    assert_eq!(
+        to("https://linkedin.com/feed/update/urn%3Ali%3AugcPost%3A7542574946422579201"),
+        post("ugcPost")
+    );
+    let company = Some(Target::Organization("school".into(), "x".into()));
+    assert_eq!(
+        to("https://www.linkedin.com/school/x/posts/?feedView=all"),
+        company
+    );
+    assert_eq!(
+        to("https://www.linkedin.com/in/x/recent-activity/all/"),
+        Some(Target::Person("x".into()))
+    );
+    for other in [
+        "https://www.linkedin.com/feed/",
+        "https://www.linkedin.com/company/x/jobs",
+        "https://linkedin.example/in/x",
+    ] {
+        assert_eq!(to(other), None, "{other}");
+    }
+}
+
+/// Answers with the company page, one further page of posts, then refuses.
+struct Site(Mutex<Vec<String>>);
+
+impl Site {
+    fn answer(url: Url, status: u16, body: String) -> SondeResult<FetchResponse> {
+        Ok(FetchResponse {
+            final_url: url,
+            status,
+            headers: HeaderList::default(),
+            body: body.into(),
+            truncated: false,
+            redirects: Vec::new(),
+            challenge: ChallengeVerdict::default(),
+            elapsed_ms: 0,
+        })
+    }
+}
+
+#[async_trait]
+impl Fetcher for Site {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        self.0.lock().unwrap().push(req.url.to_string());
+        let start = req.url.query_pairs().find(|(k, _)| k == "paginationStart");
+        let (status, body) = match start.as_ref().map(|(_, v)| &**v) {
+            None => (200, COMPANY.to_owned()),
+            Some("10") => (200, COMPANY.replace("754", "753")),
+            Some(_) => (400, String::new()),
+        };
+        Site::answer(req.url, status, body)
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test]
+async fn more_posts_come_page_by_page() {
+    let site = Site(Mutex::default());
+    let url = Url::parse("https://www.linkedin.com/company/example").unwrap();
+    let first = LinkedIn.read(&url, None, &site).await.unwrap();
+    assert_eq!((first.len(), first[0].cut), (4, false));
+    assert_eq!(
+        *site.0.lock().unwrap(),
+        ["https://www.linkedin.com/organization-guest/company/example"]
+    );
+    let all = LinkedIn.read(&url, Some(20), &site).await.unwrap();
+    assert_eq!((all.len(), all[0].cut), (7, true));
+    let asked = site.0.lock().unwrap()[2].clone();
+    assert!(
+        asked.ends_with("/feedUpdates/1?paginationToken=0-1-a&paginationStart=10"),
+        "{asked}"
+    );
+}
+
+/// The app without data where the post should be, or, the second time, the post.
+struct App(Mutex<u8>, u8);
+
+#[async_trait]
+impl Fetcher for App {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let (data, shown) = POST.split_once("<article").unwrap();
+        let body = if req.url.path().starts_with("/embed") {
+            format!("<article{shown}")
+        } else {
+            let mut asked = self.0.lock().unwrap();
+            *asked += 1;
+            let data = if *asked == self.1 { data } else { "" };
+            format!("<div id=\"app\"></div>{data}")
+        };
+        Site::answer(req.url, 200, body)
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test]
+async fn a_post_without_data_is_asked_for_again() {
+    let url = "https://www.linkedin.com/feed/update/urn:li:activity:7542574946422579201";
+    let url = Url::parse(url).unwrap();
+    let first = LinkedIn.read(&url, None, &App(Mutex::default(), 1)).await;
+    let first = first.unwrap();
+    let second = LinkedIn.read(&url, None, &App(Mutex::default(), 2)).await;
+    assert_eq!(second.unwrap(), first);
+    let never = LinkedIn.read(&url, None, &App(Mutex::default(), 9)).await;
+    let never = never.unwrap();
+    assert_eq!((never.len(), never[0].cut), (1, true));
+    assert_eq!(never[0].text, first[0].text);
+    assert_eq!(
+        never[0].published_date.as_deref(),
+        Some("2026-12-26T13:00:01Z")
+    );
+}
+
+proptest! {
+    #[test]
+    fn a_page_cut_anywhere_is_survived(at in 0usize..6000, from in 0usize..200) {
+        for html in [COMPANY, POST] {
+            let cut: String = html.chars().skip(from).take(at).collect();
+            records(&cut);
+        }
+    }
+}

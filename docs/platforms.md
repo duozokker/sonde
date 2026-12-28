@@ -9,13 +9,13 @@ refused the direct request, or where the last column says so.
 
 | Platform | Page | You get | Right, no proxy | Right, with proxy | Median | Route |
 |---|---|---|---|---|---|---|
-| YouTube | video, short | Description, chapters, views, likes, transcript | 2 of 3 | 3 of 3 | 0.9 s | Page data. The transcript needs the proxy |
-| YouTube | channel | Description, subscribers, last 30 videos | 3 of 3 | 3 of 3 | 0.8 s | Page data |
+| YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
+| YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date. No counts, no replies | 3 of 3 | 3 of 3 | 0.2 s | Official embed endpoint |
 | X | profile | A few posts, no follower count | 3 of 3 | 3 of 3 | 7.4 s | Chromium |
-| LinkedIn | company | Address, size, industry, website, followers, up to 10 posts | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
-| LinkedIn | person | Role, employers, education, followers | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
-| LinkedIn | post | Text, author, date, likes, number of comments | 3 of 3 | 3 of 3 | 0.7 s | Page data |
+| LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
+| LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
+| LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
 | Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts, 11 s for 50 | Public JSON of its pages |
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
 | Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
@@ -39,8 +39,11 @@ refused the direct request, or where the last column says so.
 | Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
-compared with what the page or another reader shows. Three pages per row, as for the others, are
-few, and platforms change without notice. Measure again with
+compared with what the page or another reader shows. YouTube and LinkedIn were read twice too and
+compared with yt-dlp and LinkedIn's embed pages; the table has the second round. In the first a
+stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the day, and 2 of 10 people
+were refused after many reads. Three pages per row, as for the others, are few, and platforms
+change without notice. Measure again with
 `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`, which asks for profile, posts, post,
 comments, search, transcript and reviews of each platform in about a minute. The pages are in
 [bench/platforms/pages.txt](../bench/platforms/pages.txt).
@@ -62,7 +65,7 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Age as "2 years ago", no exact date |
+| YouTube | 12 of 12 | Exact time, likes, comments and description of every hit with the proxy, else the day. `time_range` holds |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
 | Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
