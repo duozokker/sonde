@@ -107,7 +107,12 @@ impl Source for LinkedInJobs {
     fn reads(&self, url: &Url) -> bool {
         job_id(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let id = job_id(url).unwrap_or_default();
         let page = web::page(http, web::url(&format!("{GUEST}/jobPosting/{id}"))?).await?;
         let job = posting(&String::from_utf8_lossy(&page.body), id);

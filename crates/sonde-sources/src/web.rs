@@ -135,6 +135,11 @@ pub(crate) fn days(range: TimeRange) -> u32 {
     }
 }
 
+/// The first day of the range.
+pub(crate) fn since(range: TimeRange) -> Option<String> {
+    day(Utc::now().timestamp() - i64::from(days(range)) * 86_400)
+}
+
 /// `2026-01-31` for a Unix time in seconds.
 pub(crate) fn day(seconds: i64) -> Option<String> {
     let time: DateTime<Utc> = DateTime::from_timestamp(seconds, 0)?;

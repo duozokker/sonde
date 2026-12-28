@@ -3,7 +3,9 @@
 
 use crate::web::{self, between, markdown, plain};
 use serde_json::{Deserializer, Value};
-use sonde_proto::{DateTime, ErrorCode, FetchRequest, Fetcher, SondeError, SondeResult, Url, Utc};
+use sonde_proto::{
+    DateTime, ErrorCode, FetchRequest, Fetcher, Record, SondeError, SondeResult, Url, Utc,
+};
 
 pub(crate) async fn send(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<String> {
     let got = web::good(http.fetch(req).await?)?;
@@ -120,6 +122,20 @@ pub(crate) fn unix(value: &Value) -> Option<String> {
 }
 
 /// First line of a post, short enough for a title.
+/// A post that `author` passed on at `time`, which is when it entered their list.
+pub(crate) fn reposted(mut post: Record, author: &str, home: &str, time: &Value) -> Record {
+    let original = post.fields.remove("author").unwrap_or_default();
+    post.title = format!("{author}: {}", headline(&post.text));
+    post.published_date = time.as_str().map(str::to_owned);
+    post.fields.extend(crate::web::fields([
+        ("kind", "repost".into()),
+        ("author", author.into()),
+        ("author_url", home.into()),
+        ("original_author", original),
+    ]));
+    post
+}
+
 pub(crate) fn headline(text: &str) -> String {
     let line = text
         .lines()

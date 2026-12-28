@@ -28,7 +28,7 @@ async fn world(max_sessions: usize, warm_pool_size: usize) -> World {
         data_dir: data.path().to_owned(),
         max_sessions,
         warm_pool_size,
-        fallback_proxy: Some("http://93.184.215.14:8080".parse().unwrap()),
+        fallback_proxies: vec!["http://93.184.215.14:8080".parse().unwrap()],
         ..SondeConfig::default()
     };
     let backend = MockCdpBackend::new();

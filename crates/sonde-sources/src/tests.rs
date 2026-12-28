@@ -18,7 +18,7 @@ impl Source for Fixed {
     fn reads(&self, url: &Url) -> bool {
         url.host_str() == Some(self.0)
     }
-    async fn read(&self, _: &Url, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(&self, _: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         self.1.clone().map_err(|code| SondeError::new(code, "down"))
     }
 }
@@ -141,12 +141,175 @@ async fn a_failed_or_unknown_site_falls_back_to_the_page() {
     let url = |host: &str| Url::parse(&format!("https://{host}/1")).unwrap();
     let ok = Fixed("a.example", Ok(vec![record("x", ("author", "Kim"))]));
     let s = sources(vec![ok, Fixed("b.example", Err(ErrorCode::UpstreamFailed))]);
-    assert!(s.read(&url("a.example")).await.is_some());
-    assert!(s.read(&url("b.example")).await.is_none());
-    assert!(s.read(&url("c.example")).await.is_none());
+    assert!(s.read(&url("a.example"), None).await.is_some());
+    assert!(s.read(&url("b.example"), None).await.is_none());
+    assert!(s.read(&url("c.example"), None).await.is_none());
+}
+
+#[tokio::test]
+async fn a_limit_counts_what_the_page_lists() {
+    let list = ["page", "1", "2", "3"].map(|u| record(u, ("author", "Kim")));
+    let s = sources(vec![Fixed("a.example", Ok(list.to_vec()))]);
+    let url = Url::parse("https://a.example/").unwrap();
+    for (limit, want) in [(None, 4), (Some(2), 3), (Some(0), 1), (Some(usize::MAX), 4)] {
+        assert_eq!(s.read(&url, limit).await.unwrap().1.len(), want);
+    }
+}
+
+/// Knows posts at `x.com/<name>/status/<id>`; only the first can be read, the second is gone.
+struct Closed;
+
+#[async_trait]
+impl Source for Closed {
+    fn name(&self) -> &'static str {
+        "x"
+    }
+    fn reads(&self, url: &Url) -> bool {
+        url.host_str() == Some("x.com")
+    }
+    async fn read(&self, url: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        match url.path() {
+            "/a/status/1" => Ok(vec![Record {
+                topic: SearchTopic::Post,
+                published_date: Some("2020-01-01T10:00:00Z".into()),
+                ..record(url.as_str(), ("author", "Kim"))
+            }]),
+            "/a/status/2" => Err(SondeError::not_found("post", "2")),
+            _ => Err(SondeError::new(ErrorCode::UpstreamFailed, "down")),
+        }
+    }
+}
+
+struct Web(Vec<&'static str>);
+
+#[async_trait]
+impl SearchEngine for Web {
+    fn name(&self) -> &str {
+        "web"
+    }
+    async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        assert!(req.query.ends_with(" site:x.com/*/status"), "{}", req.query);
+        let hit = |url: &&str| SearchHit {
+            url: (*url).to_owned(),
+            snippet: "snippet".into(),
+            ..SearchHit::default()
+        };
+        Ok(SearchResponse {
+            results: self.0.iter().map(hit).collect(),
+            engines_failed: vec![EngineFailure {
+                engine: "other".into(),
+                error: SondeError::new(ErrorCode::Forbidden, "blocked"),
+            }],
+            ..SearchResponse::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn posts_of_a_site_without_search_come_from_the_web() {
+    let mut s = sources(Vec::new());
+    s.list = vec![Box::new(Closed)];
+    s.web = Arc::new(Web(vec![
+        "https://x.com/a",
+        "https://x.com/a/status/2",
+        "https://x.com/a/status/1",
+        "https://x.com/a/status/3",
+        "https://other.example/a/status/1",
+    ]));
+    let mut req = SearchRequest::new("example");
+    req.topic = SearchTopic::Post;
+    assert_eq!(
+        s.search(&req).await.unwrap_err().code,
+        ErrorCode::NotConfigured
+    );
+    req.include_domains = vec!["www.X.com".into()];
+    let found = s.search(&req).await.unwrap();
+    let urls: Vec<_> = found.results.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        ["https://x.com/a/status/1", "https://x.com/a/status/3"]
+    );
+    assert_eq!(found.results[0].fields["author"], "Kim");
+    assert_eq!(found.results[1].snippet, "snippet");
+    // Never without saying that there is more.
+    assert_eq!(found.engines_failed[0].engine, "x");
+    // The old name of a site finds what is under the new one.
+    req.include_domains = vec!["twitter.com".into()];
+    assert_eq!(s.search(&req).await.unwrap().results.len(), 2);
+    req.time_range = Some(sonde_proto::TimeRange::Year);
+    assert_eq!(s.search(&req).await.unwrap().results.len(), 1);
+    s.web = Arc::new(Web(Vec::new()));
+    assert_eq!(s.search(&req).await.unwrap_err().code, ErrorCode::Forbidden);
+}
+
+#[test]
+fn only_the_sites_asked_for_are_asked() {
+    let all = sources(Vec::new());
+    let all = Sources::new(all.http, all.web);
+    let asked = |include: &[&str], exclude: &[&str]| {
+        let own = |l: &[&str]| l.iter().map(|d| (*d).to_owned()).collect();
+        let mut req = SearchRequest::new("example");
+        req.topic = SearchTopic::Post;
+        (req.include_domains, req.exclude_domains) = (own(include), own(exclude));
+        let asked = all.list.iter().filter(|s| wanted(s.as_ref(), &req));
+        asked.map(|s| s.name()).collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&["linkedin.com"], &[]), ["linkedin"]);
+    assert_eq!(
+        asked(&["twitter.com", "youtube.com"], &[]),
+        ["x", "youtube"]
+    );
+    assert_eq!(asked(&["x.com"], &["x.com"]), [""; 0]);
+    let open = asked(&[], &["youtube.com"]);
+    assert!(open.contains(&"bluesky") && !open.contains(&"youtube"));
+    // Every site has a source that reads it.
+    for (name, ..) in SITES {
+        assert!(all.list.iter().any(|s| s.name() == name), "{name}");
+    }
+}
+
+#[test]
+fn the_town_is_no_part_of_the_trade() {
+    let ask = |query: &str, town: Option<&str>| {
+        let mut req = SearchRequest::new(query);
+        req.topic = SearchTopic::Company;
+        req.location = town.map(str::to_owned);
+        let got = town_apart(&req);
+        (got.query, got.location.unwrap_or_default())
+    };
+    let is = |a: (String, String), b: (&str, &str)| assert_eq!((&*a.0, &*a.1), b);
+    is(ask("plumber bonn", Some("Bonn")), ("plumber", "Bonn"));
+    is(ask("plumber in Bonn", Some("Bonn")), ("plumber", "Bonn"));
+    is(
+        ask("plumber in Bad Homburg", None),
+        ("plumber", "Bad Homburg"),
+    );
+    is(ask("Bonn", Some("Bonn")), ("Bonn", "Bonn"));
+    is(
+        ask("Made in Germany GmbH", Some("Bonn")),
+        ("Made in Germany GmbH", "Bonn"),
+    );
+    is(
+        ask("Made in Germany GmbH", None),
+        ("Made in Germany GmbH", ""),
+    );
+    is(
+        ask("Plumbers Bonn GmbH", Some("Bonn")),
+        ("Plumbers Bonn GmbH", "Bonn"),
+    );
+    is(ask("example.de", None), ("example.de", ""));
+    is(ask("plumber in", None), ("plumber in", ""));
 }
 
 proptest! {
+    #[test]
+    fn any_question_survives(query in "(in|bonn|[a-z ,.]){0,6}", town in proptest::option::of("[a-z ]{0,8}")) {
+        let mut req = SearchRequest::new(&query);
+        req.topic = SearchTopic::Place;
+        req.location = town;
+        prop_assert!(query.trim().is_empty() || !town_apart(&req).query.trim().is_empty());
+    }
+
     #[test]
     fn merging_keeps_every_url_once(lists in prop::collection::vec(prop::collection::vec("[a-e]", 0..6), 0..5)) {
         let mut urls: Vec<_> = lists.iter().flatten().cloned().collect();

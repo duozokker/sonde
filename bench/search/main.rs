@@ -77,9 +77,9 @@ fn fetcher(config: &SondeConfig) -> SondeResult<Arc<dyn Fetcher>> {
 async fn record(queries: &[Query], file: &Path, only: &[String]) -> Result<(), Box<dyn Error>> {
     let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     let config = SondeConfig {
-        fallback_proxy: var("SONDE_FALLBACK_PROXY")
-            .map(|p| ProxyConfig::parse(&p))
-            .transpose()?,
+        fallback_proxies: ProxyConfig::parse_list(
+            &var("SONDE_FALLBACK_PROXY").unwrap_or_default(),
+        )?,
         searxng_url: var("SONDE_SEARXNG_URL")
             .map(|u| Url::parse(&u))
             .transpose()?,
@@ -232,7 +232,7 @@ async fn replay(queries: &[Query], file: &Path, verbose: bool) -> Result<(), Box
     let recording: Recording = serde_json::from_slice(&raw)?;
     // Every engine there is, for its profile; none of them is asked.
     let config = SondeConfig {
-        fallback_proxy: Some(ProxyConfig::parse("http://127.0.0.1:9")?),
+        fallback_proxies: vec![ProxyConfig::parse("http://127.0.0.1:9")?],
         searxng_url: Some(Url::parse("http://127.0.0.1:9")?),
         brave_api_key: Some("none".into()),
         serper_api_key: Some("none".into()),

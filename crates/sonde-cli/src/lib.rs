@@ -310,6 +310,7 @@ async fn dispatch(
             req.max_results = a.max;
             req.search_depth = a.depth.into();
             req.topic = a.topic;
+            req.time_range = a.time_range;
             req.location = a.location;
             req.include_suggestions = a.suggest;
             req.rank_of = a.rank_of;
@@ -330,6 +331,7 @@ async fn dispatch(
                 req.options.timeout_ms = 15_000;
             }
             req.options.max_age_ms = a.max_age.map(|s| s.saturating_mul(1000));
+            req.options.max_items = a.max_items;
             req.options.proxy = proxy(a.proxy)?;
             if a.js {
                 req.options.render = RenderMode::Always;

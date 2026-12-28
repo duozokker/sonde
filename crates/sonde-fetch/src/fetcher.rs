@@ -15,8 +15,9 @@ use sonde_proto::{
 };
 use std::{
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use wreq::{
@@ -32,6 +33,8 @@ const MAX_IDLE_PER_HOST: usize = 32;
 /// How long a host that refused a direct request is asked through the fallback proxy.
 const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
+/// How many fallback proxies one request tries. The next request goes on from there.
+const MAX_PROXIES: usize = 3;
 /// Redirect bodies up to this size are read so the connection can be reused.
 const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
@@ -40,37 +43,56 @@ const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
 /// needs one of eight.
 struct Clients {
     resolver: Option<PinnedResolver>,
-    chrome: OnceLock<Client>,
-    firefox: OnceLock<Client>,
-    safari: OnceLock<Client>,
-    raw: OnceLock<Client>,
+    chrome: Slot,
+    firefox: Slot,
+    safari: Slot,
+    raw: Slot,
 }
+
+/// A client, and how many were thrown away before it.
+type Slot = Mutex<(u64, Option<Client>)>;
 
 impl Clients {
     fn new(resolver: Option<PinnedResolver>) -> Self {
         Self {
             resolver,
-            chrome: OnceLock::new(),
-            firefox: OnceLock::new(),
-            safari: OnceLock::new(),
-            raw: OnceLock::new(),
+            chrome: Slot::default(),
+            firefox: Slot::default(),
+            safari: Slot::default(),
+            raw: Slot::default(),
         }
     }
 
-    fn get(&self, profile: BrowserProfile) -> SondeResult<&Client> {
+    fn slot(&self, profile: BrowserProfile) -> MutexGuard<'_, (u64, Option<Client>)> {
         let slot = match profile {
             BrowserProfile::Chrome149 => &self.chrome,
             BrowserProfile::Firefox151 => &self.firefox,
             BrowserProfile::Safari26 => &self.safari,
             BrowserProfile::Raw => &self.raw,
         };
-        if let Some(client) = slot.get() {
-            return Ok(client);
+        slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, profile: BrowserProfile) -> SondeResult<Client> {
+        let mut slot = self.slot(profile);
+        if let Some(client) = &slot.1 {
+            return Ok(client.clone());
         }
         let built = client(profile, self.resolver.as_ref())
             .map_err(|_| SondeError::internal("could not initialise the HTTP client"))?;
-        // Of two racing first requests, one client wins and serves both.
-        Ok(slot.get_or_init(|| built))
+        Ok(slot.1.insert(built).clone())
+    }
+
+    fn age(&self, profile: BrowserProfile) -> u64 {
+        self.slot(profile).0
+    }
+
+    /// Start over with new connections, unless somebody did since `age`.
+    fn renew(&self, profile: BrowserProfile, age: u64) {
+        let mut slot = self.slot(profile);
+        if slot.0 == age {
+            *slot = (age + 1, None);
+        }
     }
 }
 
@@ -134,15 +156,26 @@ pub(crate) fn operator_client() -> SondeResult<Client> {
 pub struct WreqFetcher {
     guard: Arc<dyn EgressGuard>,
     default_proxy: Option<ProxyConfig>,
-    fallback_proxy: Option<ProxyConfig>,
-    /// Hosts that turned a direct request away, and when.
-    walled: Mutex<HashMap<String, Instant>>,
+    fallback_proxies: Vec<ProxyConfig>,
+    walled: Mutex<HashMap<String, Wall>>,
+    spread: RandomState,
     redirect_cookies: bool,
     resolver: PinnedResolver,
     guarded: Clients,
     operator: Clients,
     /// Our own way to proxies on internal addresses, see [`Self::checked_route`].
     checked: tokio::sync::Mutex<Vec<CheckedRoute>>,
+}
+
+/// What is known about the way to a host.
+#[derive(Clone)]
+struct Wall {
+    /// When it turned a direct request away.
+    since: Option<Instant>,
+    /// The fallback proxy to ask it through.
+    proxy: usize,
+    /// Those it did not let in, the latest last.
+    refused: Vec<(usize, Instant)>,
 }
 
 struct CheckedRoute {
@@ -164,8 +197,9 @@ impl WreqFetcher {
             operator: Clients::new(None),
             guard,
             default_proxy,
-            fallback_proxy: None,
+            fallback_proxies: Vec::new(),
             walled: Mutex::default(),
+            spread: RandomState::new(),
             redirect_cookies: false,
             resolver,
             checked: tokio::sync::Mutex::default(),
@@ -174,14 +208,14 @@ impl WreqFetcher {
 
     pub fn from_config(config: &SondeConfig, guard: Arc<dyn EgressGuard>) -> SondeResult<Self> {
         let new = Self::new(guard, config.default_proxy.clone())?;
-        Ok(new.with_fallback_proxy(config.fallback_proxy.clone()))
+        Ok(new.with_fallback_proxies(config.fallback_proxies.clone()))
     }
 
-    /// Repeat a `GET` through `proxy` when the site turned the direct request away, and
-    /// go there first for ten minutes. Without effect next to a default proxy.
+    /// Repeat a `GET` through one of `proxies` when the site turned the direct request away,
+    /// and go there first for ten minutes. Without effect next to a default proxy.
     #[must_use]
-    pub fn with_fallback_proxy(mut self, proxy: Option<ProxyConfig>) -> Self {
-        self.fallback_proxy = proxy;
+    pub fn with_fallback_proxies(mut self, proxies: impl IntoIterator<Item = ProxyConfig>) -> Self {
+        self.fallback_proxies = proxies.into_iter().collect();
         self
     }
 
@@ -201,45 +235,97 @@ impl WreqFetcher {
             && (req.only_asks
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
-        let Some(fallback) = self.fallback_proxy.as_ref().filter(|_| eligible) else {
+        if self.fallback_proxies.is_empty() || !eligible {
             return self.run(req, default).await;
-        };
-        let host = req.url.host_str().unwrap_or_default().to_owned();
-        if req.via_fallback || self.is_walled(&host) {
-            return self.run(req, Some(fallback)).await;
+        }
+        let host = req.url.host_str().unwrap_or_default();
+        let known = self.wall(host);
+        if req.via_fallback || known.since.is_some_and(|t| t.elapsed() < WALL_MEMORY) {
+            return self.run_fallbacks(&req, known.proxy).await;
         }
         let direct = self.run(req.clone(), None).await?;
-        // Hosting companies refuse addresses they dislike without a word about it.
-        let refused = |r: &FetchResponse| r.challenge.is_wall() || matches!(r.status, 403 | 503);
         if !refused(&direct) {
             return Ok(direct);
         }
-        match self.run(req, Some(fallback)).await {
+        match self.run_fallbacks(&req, known.proxy).await {
             Ok(mut got) if !refused(&got) => {
-                self.remember_wall(host);
+                self.update(host, |wall| wall.since = Some(Instant::now()));
                 got.elapsed_ms += direct.elapsed_ms;
                 Ok(got)
             }
             Ok(_) => Ok(direct),
             Err(e) => {
-                tracing::warn!(code = %e.code, "the fallback proxy did not help");
+                tracing::warn!(code = %e.code, "no fallback proxy helped");
                 Ok(direct)
             }
         }
     }
 
-    fn is_walled(&self, host: &str) -> bool {
-        let walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
-        walled.get(host).is_some_and(|t| t.elapsed() < WALL_MEMORY)
+    /// Through the proxy that worked last, then through the others until one is let in.
+    async fn run_fallbacks(&self, req: &FetchRequest, first: usize) -> SondeResult<FetchResponse> {
+        let all = &self.fallback_proxies;
+        // A form must not be sent twice.
+        let harmless = req.only_asks || matches!(req.method, HttpMethod::Get | HttpMethod::Head);
+        let tries = if harmless { MAX_PROXIES } else { 1 };
+        let host = req.url.host_str().unwrap_or_default();
+        let mut proxy = first;
+        let mut answer = Err(SondeError::internal("no fallback proxy"));
+        for _ in 0..tries.min(all.len()) {
+            let got = self.run(req.clone(), all.get(proxy)).await;
+            if got.as_ref().is_ok_and(|got| !refused(got)) {
+                return got;
+            }
+            // A refusal says more than a proxy that is down.
+            if got.is_ok() || answer.is_err() {
+                answer = got;
+            }
+            proxy = self.after(host, proxy);
+        }
+        answer
     }
 
-    fn remember_wall(&self, host: String) {
+    /// Every host starts at a proxy of its own, and at another one after a restart: those that
+    /// come first in the list would be worn out while the rest is never used.
+    fn unknown(&self, host: &str) -> Wall {
+        let all = self.fallback_proxies.len().max(1);
+        Wall {
+            since: None,
+            proxy: self.spread.hash_one(host) as usize % all,
+            refused: Vec::new(),
+        }
+    }
+
+    /// The next proxy for a host that did not let this one in. Those it refused lately come
+    /// last.
+    fn after(&self, host: &str, refused: usize) -> usize {
+        let all = self.fallback_proxies.len();
+        self.update(host, |wall| {
+            let old = |(p, t): &(usize, Instant)| *p != refused && t.elapsed() < WALL_MEMORY;
+            wall.refused.retain(old);
+            wall.refused.push((refused, Instant::now()));
+            let mut others = (1..all).map(|step| (refused + step) % all);
+            let free = others.find(|p| wall.refused.iter().all(|(r, _)| r != p));
+            wall.proxy = free.unwrap_or(wall.refused[0].0);
+        });
+        self.wall(host).proxy
+    }
+
+    fn wall(&self, host: &str) -> Wall {
+        let walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
+        walled
+            .get(host)
+            .cloned()
+            .unwrap_or_else(|| self.unknown(host))
+    }
+
+    fn update(&self, host: &str, change: impl FnOnce(&mut Wall)) {
         let mut walled = self.walled.lock().unwrap_or_else(PoisonError::into_inner);
         if walled.len() >= MAX_WALLED {
-            walled.retain(|_, t| t.elapsed() < WALL_MEMORY);
+            walled.retain(|_, w| w.since.is_some_and(|t| t.elapsed() < WALL_MEMORY));
         }
         if walled.len() < MAX_WALLED {
-            walled.insert(host, Instant::now());
+            let wall = walled.entry(host.to_owned());
+            change(wall.or_insert_with(|| self.unknown(host)));
         }
     }
 
@@ -293,7 +379,7 @@ impl WreqFetcher {
                 &self.guarded
             };
             let response = send(
-                clients.get(req.profile)?,
+                &clients.get(req.profile)?,
                 &url,
                 &method,
                 &headers,
@@ -408,10 +494,21 @@ impl WreqFetcher {
 #[async_trait]
 impl Fetcher for WreqFetcher {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-        let ms = req.timeout_ms;
+        let (ms, profile) = (req.timeout_ms, req.profile);
+        let proxied = req.proxy.is_some()
+            || self.default_proxy.is_some()
+            || !self.fallback_proxies.is_empty();
+        let age = self.guarded.age(profile);
+        let host = req.url.host_str().unwrap_or_default().to_owned();
         tokio::time::timeout(Duration::from_millis(ms), self.fetch_any_way(req))
             .await
             .unwrap_or_else(|_| {
+                // A tunnel can die without a word, and HTTP/2 would send every further
+                // request into it.
+                if proxied {
+                    self.guarded.renew(profile, age);
+                    self.after(&host, self.wall(&host).proxy);
+                }
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
             })
     }
@@ -419,6 +516,11 @@ impl Fetcher for WreqFetcher {
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         challenge::classify(status, headers, body)
     }
+}
+
+/// Hosting companies refuse addresses they dislike without a word about it.
+fn refused(answer: &FetchResponse) -> bool {
+    answer.challenge.is_wall() || matches!(answer.status, 403 | 503)
 }
 
 async fn send(
@@ -607,6 +709,20 @@ mod tests {
         assert_eq!(target(304, "/z"), None);
         assert_eq!(target(302, "http://[bad"), None);
         assert_eq!(redirect_target(302, &HeaderMap::new(), &base), None);
+    }
+
+    #[test]
+    fn clients_are_renewed_once_per_dead_connection() {
+        let clients = Clients::new(None);
+        let raw = BrowserProfile::Raw;
+        clients.get(raw).unwrap();
+        let age = clients.age(raw);
+        // Two requests that waited on the same connection.
+        clients.renew(raw, age);
+        assert!(clients.slot(raw).1.is_none());
+        clients.get(raw).unwrap();
+        clients.renew(raw, age);
+        assert!(clients.slot(raw).1.is_some());
     }
 
     #[test]

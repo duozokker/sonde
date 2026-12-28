@@ -9,35 +9,55 @@ refused the direct request, or where the last column says so.
 
 | Platform | Page | You get | Right, no proxy | Right, with proxy | Median | Route |
 |---|---|---|---|---|---|---|
-| YouTube | video, short | Description, chapters, views, likes, transcript | 2 of 3 | 3 of 3 | 0.9 s | Page data. The transcript needs the proxy |
-| YouTube | channel | Description, subscribers, last 30 videos | 3 of 3 | 3 of 3 | 0.8 s | Page data |
-| X | post | Text, author, date. No counts, no replies | 3 of 3 | 3 of 3 | 0.2 s | Official embed endpoint |
-| X | profile | A few posts, no follower count | 3 of 3 | 3 of 3 | 7.4 s | Chromium |
-| LinkedIn | company | Address, size, industry, website, followers, up to 10 posts | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
-| LinkedIn | person | Role, employers, education, followers | 0 of 3 | 3 of 3 | 0.9 s | Page data, needs the proxy |
-| LinkedIn | post | Text, author, date, likes, number of comments | 3 of 3 | 3 of 3 | 0.7 s | Page data |
-| Instagram | profile | Followers, 6 posts with counts. No biography | 3 of 3 | 3 of 3 | 0.7 s | Embed page |
-| Instagram | post | Caption, likes, number of comments | 3 of 3 | 3 of 3 | 0.5 s | Embed page |
-| TikTok | profile | Biography, followers, about 10 videos with views | 3 of 3 | 3 of 3 | 0.6 s | Embed page |
-| TikTok | video | Caption, views, likes, comments, shares. No transcript | 3 of 3 | 3 of 3 | 11.6 s | Chromium |
+| YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
+| YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
+| X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
+| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others | 15 of 15 | not needed | 1.3 s | The same |
+| LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
+| LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
+| LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
+| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts, 11 s for 50 | Public JSON of its pages |
+| Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
+| Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
+| TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
+| TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.7 s | Page data |
+| TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |
-| Threads | profile | Biography, followers, about 5 posts | 3 of 3 | 3 of 3 | 1.2 s | Page data |
-| Threads | post | Text, likes, number of replies | 3 of 3 | 3 of 3 | 1.0 s | Page data |
-| Bluesky | profile, post | 20 posts, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
-| Mastodon | profile, any server | 20 posts | 3 of 3 | 3 of 3 | 1.0 s | Public API |
+| Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
+| Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.2 s | Page data |
+| Bluesky | profile, post | 20 posts, or as many as `--max-items` says, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
+| Mastodon | profile, any server | 20 posts, or as many as `--max-items` says | 3 of 3 | 3 of 3 | 1.0 s | Public API |
 | Telegram | public channel, post | 20 posts with views | 3 of 3 | 3 of 3 | 0.2 s | Web preview |
 | Hacker News | post | Text and up to 200 comments | 3 of 3 | 3 of 3 | 2.7 s | Public API |
 | GitHub | any | The page as Markdown | 3 of 3 | 3 of 3 | 0.7 s | Normal |
-| Google Maps | place, search, shared link | Address, phone, website, hours, rating. No review texts | 3 of 3 | 3 of 3 | 0.5 s | List request |
-| Trustpilot | company | Rating, 20 reviews without the names of their authors | 3 of 3 | 3 of 3 | 7.1 s | Chromium |
+| Google Maps | place, search, shared link | Address, phone, website, hours, rating | 4 of 4 | 4 of 4 | 0.8 s | List request |
+| Google Maps | reviews, with `--max-items` | Text in its own language, rating, exact time, author, photos, the owner's reply | 4 of 4 | 4 of 4 | 4.4 s | The list on Google's search page, which takes 4 s for 1 review or 50 |
+| Trustpilot | company | Rating, 20 reviews | 3 of 3 | 3 of 3 | 7.1 s | Chromium |
 | Kununu | company | Score, number of reviews, the page as Markdown | 0 of 3 | 3 of 3 | 11.2 s | Chromium, mostly needs the proxy |
 | XING | company | The page as Markdown | 3 of 3 | 3 of 3 | 0.6 s | Normal |
-| Reddit | post | **Title and author only** | 3 of 3 | 3 of 3 | 0.1 s | Official embed endpoint |
-| Reddit | subreddit, comments | Nothing: Reddit refuses servers and the proxy | 0 of 3 | 0 of 3 | | |
+| Reddit | post | **Title and author.** Text, date, counts and comments when the archive Arctic Shift answers; it was down that day | 11 of 11 | not needed | 0.3 s | Official embed endpoint, archive |
+| Reddit | subreddit | Posts with counts and sometimes members, from an archive: each record names it and says how old its counts are. While Arctic Shift is down, 3 to 25 posts of the last front page the Internet Archive copied, hours to 16 months old. About three communities a minute | 11 of 11, first round 10 | not needed | 4.3 s | Archives. Reddit itself refuses servers and the proxy |
 
-Three pages per row are few, and platforms change without notice. Measure again with
-`SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`; the pages are in
-[bench/platforms/pages.txt](../bench/platforms/pages.txt).
+Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
+compared with what the page or another reader shows. YouTube and LinkedIn were read twice too
+and compared with yt-dlp and LinkedIn's embed pages; the table has the second round. In the
+first a stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the day, and 2 of 10
+people were refused after many reads. X and Reddit were read twice as well, the second time half
+an hour later. X profiles were compared with the page in a browser, posts and replies with the
+embed text, archived Reddit posts with what Reddit says of them now: 31 of 33 are the same, 2
+were deleted since. Three pages per row, as for the others, are few, and platforms change
+without notice. Measure again with `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`,
+which asks for profile, posts, post, comments, search, transcript and reviews of each platform
+in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platforms/pages.txt).
+
+## Reviews
+
+`sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that
+Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
+`sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
+`https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
+4 s. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
+needs Chromium, because a script challenge guards everything else.
 
 ## Search posts
 
@@ -47,12 +67,22 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Age as "2 years ago", no exact date |
+| YouTube | 12 of 12 | Exact time, likes, comments and description of every hit with the proxy, else the day. `time_range` holds |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
+| Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
+| TikTok | 6 of 6 | About 10 popular videos of one hashtag: the words of the query joined to one tag. Seldom recent |
 | Threads | 2 of 12 | Shows visitors results only for popular topics |
 
-X, LinkedIn, Instagram, TikTok, Facebook and Reddit show no search results without a login.
+`--include-domain x.com` asks only that platform, `--exclude-domain` leaves one out, and
+`--time-range month` drops what is older.
+
+Instagram and TikTok were tested later, with 6 queries. X, LinkedIn, Facebook and Reddit show
+visitors no search. When you name one of them, or one that finds nothing itself, Sonde asks web
+search for its posts and then reads each from the platform, so they come back with text and author
+like any other. Such a list is never complete, favours older and popular posts, and the answer says
+so. It depends on the search engines: a server they block finds little without a proxy or a search
+key.
 
 ## When only a login helps
 
@@ -61,8 +91,10 @@ Sonde says so instead of returning the login form: the scrape has the challenge
 signed in, or hand a session to a person who signs in. `refused` means that the site turns
 away the address of the server.
 
-Needs a login: X replies and search, LinkedIn search for people, private profiles
-everywhere, Instagram comments, Facebook groups and older posts.
+Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
+private profiles everywhere, some public Threads profiles, the texts of TikTok comments, the
+latest posts of an Instagram hashtag, Facebook groups and older posts. TikTok lists the latest
+videos of a hashtag only after a captcha.
 
 ## Terms and personal data
 

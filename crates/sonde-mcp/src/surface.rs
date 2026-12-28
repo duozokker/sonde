@@ -61,7 +61,7 @@ must `return` a JSON value. Only the `sonde` object is available: no fetch, file
 API (all async; options are the trailing object):
 sonde.search(query, {max_results, search_depth, topic, location, time_range, include_domains, exclude_domains, include_raw_content, include_suggestions, rank_of}) -> {results:[{title,url,snippet,score,fields}],suggestions,questions,rank}; topic company, person, job, place, post, product or ad asks registers and platforms and fills fields
 sonde.email('erika@example.de' or 'Erika Mustermann@example.de') -> same shape; asks the mail server without sending, fields.email_status is valid, invalid, accept_all or unknown
-sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms, tech, signals:[{name, look_for}]}) -> {url,title,status,markdown,tech,signals:[{name,answer,url,snippet}]}; answer is yes, no or unclear
+sonde.scrape(url, {formats, only_main_content, include_tags, exclude_tags, render, wait_ms, timeout_ms, max_items, tech, signals:[{name, look_for}]}) -> {url,title,status,markdown,records:[{url,title,fields}],tech,signals:[{name,answer,url,snippet}]}; answer is yes, no or unclear
 sonde.map(url, {search, limit, include_subdomains}) -> {links:[{url,title}]}
 sonde.crawl(url, {limit, max_depth, include_paths, exclude_paths, wait_ms}), or sonde.crawl({urls, tech, signals}) for a list of sites -> {job_id,state,pages,next_cursor}; while there is a next_cursor, get more pages with sonde.crawl({job_id, cursor: next_cursor})
 sonde.session.create({profile_id, timeout_secs, keep_alive}) -> {session_id}; .list() -> {sessions}; .act(session_id, {action, ref, text, url, ...}) -> {url,title,text,changes,elements:[{ref,role,name,value}]}; .close(session_id)
@@ -182,6 +182,7 @@ fn scrape_schema() -> Value {
             "render": one_of(&["auto", "never", "always"], "Browser rendering. Default auto."),
             "wait_ms": int(0, 30_000, "Extra settle time after load when rendering."),
             "timeout_ms": int(1_000, 120_000, "Default 30000."),
+            "max_items": int(0, 200, "How many posts, comments or reviews to list from a profile, post or place on a large platform."),
             "tech": boolean("List what the site is built with and runs on: CMS, shop, analytics, booking, chat, mail, hosting."),
             "signals": signals(),
             "solve_challenges": boolean("Solve a captcha in the browser. Needs a configured solver; costs money. Set timeout_ms to 120000."),

@@ -257,7 +257,7 @@ pub struct RenderRequest {
     /// Spend a configured captcha key when a solvable challenge appears.
     #[serde(default)]
     pub solve_challenges: bool,
-    /// Use `SondeConfig::fallback_proxy` if one is set and `proxy` is not.
+    /// Use `SondeConfig::fallback_proxies` if one is set and `proxy` is not.
     #[serde(skip)]
     pub via_fallback: bool,
 }

@@ -1,7 +1,7 @@
 //! Mastodon profiles, posts with replies, and posts with a hashtag, from the public API
 //! that every server has.
 
-use crate::embedded::{headline, path, prose};
+use crate::embedded::{headline, path, prose, reposted};
 use crate::web::{api as json, fields, markdown, text as str_at, with_query as link};
 use serde_json::Value;
 use sonde_proto::{
@@ -9,6 +9,8 @@ use sonde_proto::{
 };
 
 pub(crate) struct Mastodon;
+
+const PER_PAGE: usize = 40;
 
 /// Other sites with addresses such as `/@name`.
 const OTHERS: [&str; 7] = [
@@ -99,14 +101,37 @@ fn profile(a: &Value) -> Record {
 
 fn posts(list: &Value) -> impl Iterator<Item = Record> + '_ {
     let list = list.as_array().into_iter().flatten();
-    // A boost holds the post of somebody else.
     list.filter_map(|p| {
-        post(if p["reblog"].is_object() {
-            &p["reblog"]
-        } else {
-            p
-        })
+        // A boost holds the post of somebody else.
+        if !p["reblog"].is_object() {
+            return post(p);
+        }
+        let by = &p["account"];
+        let (name, home) = (str_at(by, "/acct"), str_at(by, "/url"));
+        Some(reposted(post(&p["reblog"])?, name, home, &p["created_at"]))
     })
+}
+
+/// What an account posted and boosted, newest first, and whether a page of it is missing.
+async fn feed(url: &Url, wanted: usize, http: &dyn Fetcher) -> SondeResult<(Vec<Record>, bool)> {
+    let mut out = Vec::new();
+    let mut before = String::new();
+    loop {
+        let count = (wanted - out.len()).clamp(1, PER_PAGE).to_string();
+        let mut query = vec![("limit", count.as_str()), ("exclude_replies", "true")];
+        query.extend((!before.is_empty()).then_some(("max_id", before.as_str())));
+        let page = match json(http, link(url.as_str(), &query)?).await {
+            Ok(page) => page,
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => return Ok((out, true)),
+        };
+        out.extend(posts(&page));
+        let last = page.as_array().and_then(|p| p.last());
+        let Some(last) = last.filter(|_| out.len() < wanted) else {
+            return Ok((out, false));
+        };
+        str_at(last, "/id").clone_into(&mut before);
+    }
 }
 
 #[async_trait]
@@ -127,7 +152,12 @@ impl Source for Mastodon {
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        limit: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let api = |rest: &str| url.join("/api/v1/").and_then(|u| u.join(rest));
         match target(url) {
             Some(Target::Post(id)) => {
@@ -147,13 +177,13 @@ impl Source for Mastodon {
                 );
                 let account = account.await?;
                 let id = str_at(&account, "/id");
-                let recent = api(&format!(
-                    "accounts/{id}/statuses?limit=20&exclude_replies=true"
-                ))?;
-                let recent = json(http, recent).await?;
-                Ok(std::iter::once(profile(&account))
-                    .chain(posts(&recent))
-                    .collect())
+                let recent = api(&format!("accounts/{id}/statuses"))?;
+                let (posts, cut) = feed(&recent, limit.unwrap_or(20), http).await?;
+                let about = Record {
+                    cut,
+                    ..profile(&account)
+                };
+                Ok(std::iter::once(about).chain(posts).collect())
             }
             None => Err(SondeError::invalid("not a profile or post")),
         }
@@ -166,7 +196,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn boosts_show_the_original_and_private_posts_stay_out() {
+    fn boosts_name_the_original_and_private_posts_stay_out() {
         let one = |who: &str, visibility: &str| {
             json!({
                 "account": { "acct": who, "url": format!("https://social.example/@{who}") },
@@ -176,10 +206,13 @@ mod tests {
         };
         let mut boost = one("ada", "public");
         boost["reblog"] = one("bob@other.example", "public");
+        boost["created_at"] = "2026-12-05T10:00:00.000Z".into();
         let list = json!([boost, one("eve", "private")]);
         let got: Vec<_> = posts(&list).collect();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].title, "bob@other.example: Hello #world");
+        assert_eq!(got[0].title, "ada: Hello #world");
+        assert_eq!(got[0].fields["original_author"], "bob@other.example");
+        assert!(got[0].published_date.is_some());
         assert_eq!(got[0].fields["likes"], 2);
     }
 

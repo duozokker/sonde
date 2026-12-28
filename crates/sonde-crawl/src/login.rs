@@ -49,7 +49,9 @@ fn is_login(url: &Url) -> bool {
             let name = segment.split('.').next().unwrap_or_default();
             SEGMENTS.contains(&name)
         })
-    })
+    }) || url
+        .query_pairs()
+        .any(|pair| pair == ("mode".into(), "login".into()))
 }
 
 /// Whether a request for `asked` was sent on to a login.
@@ -117,6 +119,10 @@ mod tests {
             ("https://a.test/wiki", "https://sso.a.test/realms/x"),
             ("https://a.test/", "https://a.test/wp-login.php"),
             ("https://a.test/", "https://a.test/de/Sign_In.aspx"),
+            (
+                "https://x.com/hashtag/x",
+                "https://x.com/i/jf/onboarding/web?redirect_after_login=%2Fhashtag%2Fx&mode=login",
+            ),
         ] {
             assert!(sent(asked, landed), "{asked}");
         }

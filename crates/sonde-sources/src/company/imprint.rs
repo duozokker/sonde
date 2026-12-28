@@ -408,7 +408,12 @@ impl Source for Imprint {
     fn reads(&self, url: &Url) -> bool {
         imprint_score(url, "").is_some()
     }
-    async fn read(&self, url: &Url, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn read(
+        &self,
+        url: &Url,
+        _: Option<usize>,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
         let page = page::get(http, url.clone()).await?;
         let mut record =
             parse(&page).ok_or_else(|| SondeError::internal("no company on this page"))?;

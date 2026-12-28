@@ -146,7 +146,7 @@ fn default_proxy(config: &SondeConfig) -> SondeResult<ProxyConfig> {
     let proxy = config
         .default_proxy
         .as_ref()
-        .or(config.fallback_proxy.as_ref());
+        .or(config.fallback_proxies.first());
     proxy.cloned().ok_or_else(|| {
         SondeError::new(ErrorCode::NotConfigured, "no default proxy is configured")
             .with_fix("Set default_proxy, or pass a proxy of type `external`.")

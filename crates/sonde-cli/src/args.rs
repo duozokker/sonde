@@ -3,7 +3,7 @@
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sonde_proto::{
     ExtractFormat, McpClientMode, ProxyConfig, ScrapeOptions, SearchDepth, SearchTopic, Secret,
-    Signal, SondeConfig, SondeError, SondeResult, Url,
+    Signal, SondeConfig, SondeError, SondeResult, TimeRange, Url,
 };
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -152,6 +152,9 @@ pub struct SearchArgs {
     /// general, news, finance, company, person, job, place, post, product or ad.
     #[arg(long, default_value = "general", value_parser = topic)]
     pub topic: SearchTopic,
+    /// Nothing older: day, week, month or year.
+    #[arg(long, value_parser = time_range)]
+    pub time_range: Option<TimeRange>,
     /// Town, region or country.
     #[arg(long)]
     pub location: Option<String>,
@@ -186,6 +189,10 @@ pub struct ScrapeArgs {
     /// Accept a stored copy up to this many seconds old, and store the page.
     #[arg(long, value_name = "SECONDS")]
     pub max_age: Option<u64>,
+    /// How many posts, comments or reviews to list from a profile, post or place on a large
+    /// platform.
+    #[arg(long, value_name = "COUNT")]
+    pub max_items: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -352,6 +359,10 @@ pub enum AgentChoice {
     All,
 }
 
+fn time_range(text: &str) -> Result<TimeRange, String> {
+    serde_json::from_value(text.into()).map_err(|_| "use day, week, month or year".to_owned())
+}
+
 fn topic(name: &str) -> Result<SearchTopic, String> {
     serde_json::from_value(name.into()).map_err(|_| "unknown topic".into())
 }
@@ -455,9 +466,9 @@ impl Cli {
             .or_else(|| secret_var("SONDE_DEFAULT_PROXY"))
             .map(|p| ProxyConfig::parse(p.expose()))
             .transpose()?;
-        c.fallback_proxy = secret_var("SONDE_FALLBACK_PROXY")
-            .map(|p| ProxyConfig::parse(p.expose()))
-            .transpose()?;
+        if let Some(list) = secret_var("SONDE_FALLBACK_PROXY") {
+            c.fallback_proxies = ProxyConfig::parse_list(list.expose())?;
+        }
         c.chromium_path = serve
             .and_then(|s| s.chromium.clone())
             .or_else(|| var(env, "SONDE_CHROMIUM_PATH").map(PathBuf::from));
