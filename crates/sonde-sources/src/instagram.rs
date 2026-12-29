@@ -103,18 +103,23 @@ pub(crate) async fn graphql(
     req.headers
         .push("content-type", "application/x-www-form-urlencoded");
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
-    if let Ok(mut got) = web::json(http, req.clone()).await
-        && got["data"].is_object()
+    if let Ok(got) = web::json(http, req.clone()).await
+        && let Some(data) = told(got)
     {
-        return Ok(got["data"].take());
+        return Ok(data);
     }
     // An address that asked too much is told to log in, with a status that others use as well.
     req.via_fallback = true;
-    let mut got = web::json(http, req).await?;
-    match got["data"].take() {
-        data @ Value::Object(_) => Ok(data),
-        _ => Err(upstream("the site did not answer this query")),
-    }
+    let got = web::json(http, req).await?;
+    told(got).ok_or_else(|| upstream("the site did not answer this query"))
+}
+
+/// The data of an answer, unless it has only errors to show.
+fn told(mut answer: Value) -> Option<Value> {
+    let failed = answer["errors"].as_array().is_some_and(|e| !e.is_empty());
+    let data = answer["data"].take();
+    let all = data.as_object()?;
+    (!failed || all.values().any(|v| !v.is_null())).then_some(data)
 }
 
 /// The answer to a query as the page at `path` carries it for its own scripts, under `key`.
@@ -253,7 +258,13 @@ fn comment(item: &Value, post: &str) -> Record {
 async fn comments(http: &dyn Fetcher, id: &str, after: Value) -> SondeResult<Value> {
     let variables = json!({ "media_id": id, "first": 50, "after": after });
     let mut data = ask(http, COMMENTS, variables).await?;
-    Ok(data["xig_polaris_media"]["comments_connection"].take())
+    listed(data["xig_polaris_media"]["comments_connection"].take())
+}
+
+/// A list that is empty is one, a list that is not there is none.
+fn listed(list: Value) -> SondeResult<Value> {
+    let list = Some(list).filter(Value::is_object);
+    list.ok_or_else(|| upstream("the answer holds no list"))
 }
 
 /// The post, then its comments, newest first.
@@ -287,6 +298,7 @@ async fn thread(
             Ok(list) if started.elapsed() < PATIENCE => list,
             _ => {
                 out[0].cut = true;
+                lacks(&mut out[0], &["more comments"]);
                 break;
             }
         };
@@ -315,11 +327,12 @@ async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<
         };
         let variables = json!({ "username": name, "first": 12, "after": after,
             "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false });
-        let data = ask(http, TIMELINE, variables).await?;
-        let list = &data["xig_user_by_username"]["polaris_ordered_timeline_connection"];
-        let ids = nodes(list).map(|p| Ok(str_at(p, "/pk").to_owned()));
+        let mut data = ask(http, TIMELINE, variables).await?;
+        let user = &mut data["xig_user_by_username"];
+        let list = listed(user["polaris_ordered_timeline_connection"].take())?;
+        let ids = nodes(&list).map(|p| Ok(str_at(p, "/pk").to_owned()));
         let ids: Vec<SondeResult<String>> = ids.collect();
-        Ok(Some((stream::iter(ids), next(list))))
+        Ok(Some((stream::iter(ids), next(&list))))
     });
     let posts = pages
         .try_flatten()
@@ -398,8 +411,11 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
         .map_or(Value::Null, |e| e["posts_count"].clone());
     let mut few = embed.as_ref().and_then(embedded_profile);
     let less = few.as_mut().map(|few| few.remove(0));
-    let mut head = match user {
-        Ok(user) => account(&user, count).ok_or_else(|| SondeError::not_found("profile", name))?,
+    let head = user.and_then(|user| {
+        account(&user, count).ok_or_else(|| SondeError::not_found("profile", name))
+    });
+    let mut head = match head {
+        Ok(head) => head,
         Err(e) => {
             let mut head = less.ok_or(e)?;
             lacks(&mut head, &["biography", "following"]);
@@ -594,7 +610,11 @@ impl Source for Instagram {
                     Err(e) => {
                         let embed = format!("https://www.instagram.com/p/{code}/embed/captioned/");
                         let html = page(http, web::url(&embed)?).await?;
-                        Ok(vec![embedded_post(&html, code).ok_or(e)?])
+                        let mut post = embedded_post(&html, code).ok_or(e)?;
+                        if limit != Some(0) && post.fields.get("comments") != Some(&json!(0)) {
+                            lacks(&mut post, &["comments"]);
+                        }
+                        Ok(vec![post])
                     }
                 }
             }
@@ -684,6 +704,8 @@ mod tests {
     /// Instagram for an address whose queries are refused, all but those in `answered`.
     struct Site {
         answered: &'static [&'static str],
+        /// The answer to a refused query. Empty is a status 401.
+        refusal: &'static str,
         /// Whether the pages carry their data.
         pages: bool,
     }
@@ -705,7 +727,7 @@ mod tests {
                             { "node": { "pk": "1" } }, { "node": { "pk": "2" } }] } } } })
                     .to_string(),
                     Some(other) => panic!("{other}"),
-                    None => String::new(),
+                    None => self.refusal.to_owned(),
                 },
                 "/example/embed/" => include_str!("../fixtures/instagram_profile.html").to_owned(),
                 "/p/DhV6BgVjfta/embed/captioned/" => {
@@ -747,6 +769,7 @@ mod tests {
     async fn the_page_stands_in_for_a_refused_query() {
         let site = Site {
             answered: &[],
+            refusal: "",
             pages: true,
         };
         let got = read(&site, "example/").await;
@@ -769,6 +792,7 @@ mod tests {
     async fn an_answer_with_less_says_what_is_missing() {
         let site = Site {
             answered: &[],
+            refusal: "",
             pages: false,
         };
         let got = read(&site, "example/").await;
@@ -777,13 +801,39 @@ mod tests {
         assert_eq!(got[0].fields["missing"], missing);
         assert!(got[0].cut);
         let got = read(&site, "p/DhV6BgVjfta/").await;
-        assert_eq!(got[0].fields["missing"], json!(["time", "media"]));
+        let missing = json!(["time", "media", "comments"]);
+        assert_eq!(got[0].fields["missing"], missing);
+        let url = Url::parse("https://www.instagram.com/p/DhV6BgVjfta/").unwrap();
+        let alone = Instagram.read(&url, Some(0), &site).await.unwrap();
+        assert_eq!(alone[0].fields["missing"], json!(["time", "media"]));
+    }
+
+    #[tokio::test]
+    async fn errors_with_empty_data_are_a_refusal() {
+        for pages in [true, false] {
+            let site = Site {
+                answered: &[],
+                refusal: r#"{"data":{"xig_user_by_username":null},"errors":[{"message":"no"}]}"#,
+                pages,
+            };
+            let got = read(&site, "example/").await;
+            assert_eq!(got.len(), 2, "the post of the embed");
+            assert_eq!(got[0].text.is_empty(), !pages, "the page has a biography");
+            let missing = got[0].fields["missing"].as_array().unwrap();
+            assert!(missing.contains(&"older posts".into()));
+        }
+        // Part of an answer is one, and nobody by that name is no refusal.
+        let part = json!({ "data": { "a": 1, "b": null }, "errors": [{}] });
+        assert!(told(part).is_some());
+        assert!(told(json!({ "data": { "a": null } })).is_some());
+        assert!(listed(Value::Null).is_err() && listed(json!({ "edges": [] })).is_ok());
     }
 
     #[tokio::test]
     async fn posts_that_did_not_come_are_not_no_posts() {
         let site = Site {
             answered: &[TIMELINE],
+            refusal: "",
             pages: true,
         };
         let got = read(&site, "example/").await;
