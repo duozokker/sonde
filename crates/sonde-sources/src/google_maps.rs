@@ -209,7 +209,7 @@ async fn reviews(
     http: &dyn Fetcher,
 ) -> SondeResult<(Vec<Record>, bool)> {
     let mut found: Vec<Record> = Vec::new();
-    let mut seen = HashSet::new();
+    let (mut seen, mut marks) = (HashSet::new(), HashSet::new());
     let mut next = Value::Null;
     for _ in 0..REVIEW_PAGES {
         if found.len() >= wanted {
@@ -234,17 +234,25 @@ async fn reviews(
             review_list(&String::from_utf8_lossy(&got.body), place)
         };
         // Google drops one now and then.
-        let (mut list, more) = match ask().await {
-            Ok(got) => got,
-            Err(_) => ask().await?,
+        let got = match ask().await {
+            Err(_) => ask().await,
+            got => got,
         };
-        let before = found.len();
+        let (mut list, more) = match got {
+            // What is there already counts more than a page that fails.
+            Err(_) if !found.is_empty() => return Ok((found, true)),
+            got => got?,
+        };
         list.retain(|(id, _)| id.is_empty() || seen.insert(id.clone()));
         found.extend(list.into_iter().map(|(_, review)| review));
         // Without a mark Google starts again at the first review.
-        let Some(more) = more.filter(|_| found.len() > before) else {
+        let Some(more) = more else {
             return Ok((found, false));
         };
+        // One that was there already leads in a circle, not to the end.
+        if !marks.insert(more.clone()) {
+            return Ok((found, true));
+        }
         next = more.into();
     }
     Ok((found, true))
@@ -533,10 +541,9 @@ mod tests {
         assert!(review_list(")]}'\n[null,[]]", 1).unwrap().0.is_empty());
     }
 
-    /// Answers with one review each time, and the mark of a next page if there is one.
+    /// Pages with the id of one review and the mark of the next. After them it fails.
     struct Site {
-        ids: &'static [&'static str],
-        mark: &'static str,
+        pages: &'static [(&'static str, &'static str)],
         asked: AtomicUsize,
     }
 
@@ -546,12 +553,14 @@ mod tests {
             let mut review = vec![Value::Null; 28];
             review[1] = json!(5);
             review[2] = json!([null, null, "1791273245143"]);
-            review[5] = json!(self.ids[self.asked.fetch_add(1, Relaxed)]);
-            let list = json!([null, null, [review], null, null, null, self.mark]);
+            let page = self.pages.get(self.asked.fetch_add(1, Relaxed));
+            let (id, mark) = page.copied().unwrap_or_default();
+            review[5] = json!(id);
+            let list = json!([null, null, [review], null, null, null, mark]);
             let answer = json!([null, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]);
             Ok(FetchResponse {
                 final_url: req.url,
-                status: 200,
+                status: if page.is_some() { 200 } else { 500 },
                 headers: HeaderList::default(),
                 body: format!(")]}}'\n{answer}").into(),
                 truncated: false,
@@ -567,19 +576,27 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_of_reviews_ends_and_repeats_nothing() {
-        for (ids, mark, asked, found, more) in [
-            (&["a"][..], "", 1, 1, false),
-            (&["a", "a"], "next", 2, 1, false),
-            (&["a", "b", "c", "d"], "next", 4, 4, true),
+        for (pages, asked, found, more) in [
+            (&[("a", "")][..], 1, 1, false),
+            // A page of known ones may lie before new ones.
+            (&[("a", "1"), ("a", "2"), ("b", "")], 3, 2, false),
+            (&[("a", "1"), ("b", "1")], 2, 2, true),
+            (
+                &[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")],
+                4,
+                4,
+                true,
+            ),
+            // Asked twice for the second page, which never came.
+            (&[("a", "1")], 3, 1, true),
         ] {
             let site = Site {
-                ids,
-                mark,
+                pages,
                 asked: AtomicUsize::new(0),
             };
             let got = reviews(1, 2, 50, &site).await.unwrap();
-            assert_eq!((got.0.len(), got.1), (found, more), "{ids:?}");
-            assert_eq!(site.asked.load(Relaxed), asked, "{ids:?}");
+            assert_eq!((got.0.len(), got.1), (found, more), "{pages:?}");
+            assert_eq!(site.asked.load(Relaxed), asked, "{pages:?}");
         }
     }
 
