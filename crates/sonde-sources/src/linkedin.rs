@@ -87,6 +87,12 @@ fn handle(link: &str) -> Option<&str> {
     }
 }
 
+/// Whether both are the page of one account. A person and a company may share a name.
+fn same(a: &str, b: &str) -> bool {
+    let person = |link: &str| link.contains(".linkedin.com/in/");
+    handle(a) == handle(b) && person(a) == person(b)
+}
+
 fn is(value: &Value, kind: &str) -> bool {
     value["@type"] == kind
 }
@@ -162,7 +168,7 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
     let writer = by(own)?;
     let mut said = inside(own, "card__commentary\"", "</p>");
     let (name, home) = owner.unwrap_or((&writer.0, &writer.1));
-    let mut original = (handle(home) != handle(&writer.1)).then(|| writer.0.clone());
+    let mut original = (!same(home, &writer.1)).then(|| writer.0.clone());
     if let Some(shared) = shared {
         let (name, _) = by(shared).unwrap_or_default();
         let quoted = inside(shared, "feed-reshare-content__commentary\"", "</p>");
@@ -198,11 +204,19 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
 }
 
 fn cards(html: &str, owner: Option<(&str, &str)>) -> Vec<Record> {
+    let mut at = 0;
+    let parts = html.split("<article").map(|part| {
+        let start = at;
+        at += part.len() + "<article".len();
+        (start, part)
+    });
     // Only a whole card carries this, not a post quoted in one.
-    let marks = html.match_indices("data-id=\"main-feed-card\"");
-    let starts: Vec<_> = marks
-        .filter_map(|(at, _)| html[..at].rfind("<article"))
-        .collect();
+    let whole = |part: &str| {
+        let tag = part.split('>').next();
+        tag.is_some_and(|tag| tag.contains("data-id=\"main-feed-card\""))
+    };
+    let starts = parts.skip(1).filter(|(_, part)| whole(part));
+    let starts: Vec<_> = starts.map(|(at, _)| at - "<article".len()).collect();
     let ends = starts.iter().skip(1).copied().chain([html.len()]);
     let mut last = 0;
     let read = starts.iter().zip(ends).filter_map(|(&start, end)| {

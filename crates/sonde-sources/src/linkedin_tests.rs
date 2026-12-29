@@ -69,6 +69,32 @@ fn a_company_and_its_posts() {
 }
 
 #[test]
+fn a_person_with_the_name_of_the_company_is_someone_else() {
+    let shared = |by: &str| {
+        let card = format!(
+            "<article data-activity-urn=\"urn:li:activity:7540038229333368832\" \
+             data-id=\"main-feed-card\"><a href=\"https://de.linkedin.com/{by}?trk=x\" \
+             data-tracking-control-name=\"feed-actor-name\">Ada Example</a>\
+             <p data-test-id=\"main-feed-activity-card__commentary\">Hi</p></article>"
+        );
+        let home = "https://www.linkedin.com/company/example";
+        cards(&card, Some(("Example", home))).remove(0).fields
+    };
+    assert_eq!(shared("in/example")["original_author"], "Ada Example");
+    assert_eq!(shared("in/example")["kind"], "repost");
+    assert_eq!(shared("company/example")["kind"], "post");
+}
+
+#[test]
+fn marks_outside_of_a_card_cost_no_time() {
+    let marks = "data-id=\"main-feed-card\" ".repeat(200_000);
+    let started = std::time::Instant::now();
+    assert!(cards(&marks, None).is_empty());
+    assert!(cards(&format!("<article {marks}"), None).is_empty());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_person_and_what_they_shared() {
     let got = records(include_str!("../fixtures/linkedin_person.html"));
     let said = &got[0].fields;
