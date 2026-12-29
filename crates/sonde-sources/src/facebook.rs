@@ -11,6 +11,11 @@ use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchTopic, SondeError, SondeResult, Source, Url,
     async_trait,
 };
+use std::time::Duration;
+use tokio::time::timeout;
+
+/// A proxy that stalls must not cost the posts of the plugin.
+const PATIENCE: Duration = Duration::from_secs(15);
 
 pub(crate) struct Facebook;
 
@@ -202,7 +207,9 @@ fn add(out: &mut Vec<Record>, plugin: &Value, url: &Url) {
     let posts = plugin["timelinePosts"].as_array().into_iter().flatten();
     for new in posts.filter_map(|p| post(p, &author, url)) {
         let mut old = out.iter_mut();
-        match old.find(|old| old.published_date == new.published_date) {
+        let same =
+            |old: &Record| old.published_date == new.published_date && old.title == new.title;
+        match old.find(|old| same(old)) {
             Some(same) => same.fields.extend(new.fields),
             None => out.push(new),
         }
@@ -235,16 +242,19 @@ impl Source for Facebook {
             again.via_fallback = true;
             read_page(&send(http, again).await?, url)
         };
-        let (whole, plugin) = join!(whole, plugin(http, name));
-        let mut out = match (whole, &plugin) {
-            (Err(_), Ok(plugin)) => vec![account(plugin, url)],
+        let (whole, plugin) = join!(timeout(PATIENCE, whole), plugin(http, name));
+        let late = |_| Err(SondeError::timeout("page", PATIENCE.as_millis() as u64));
+        let mut out = match (whole.unwrap_or_else(late), &plugin) {
+            (Err(e), Ok(plugin)) if e.code != ErrorCode::NotFound => vec![account(plugin, url)],
             (whole, _) => whole?,
         };
         match &plugin {
             Ok(plugin) => add(&mut out, plugin, url),
             Err(e) => tracing::debug!(code = %e.code, "no plugin"),
         }
-        out[0].cut = limit.is_some_and(|n| n >= out.len());
+        // The plugin has five posts or more, unless the page has fewer.
+        let posts = out.len() - 1;
+        out[0].cut = posts >= 5 && limit > Some(posts);
         Ok(out)
     }
 }
@@ -252,6 +262,8 @@ impl Source for Facebook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonde_proto::mock::MockRuntime;
+    use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList, SondeRuntime};
 
     const PAGE: &str = include_str!("../fixtures/facebook.html");
 
@@ -312,5 +324,38 @@ mod tests {
         );
         assert_eq!(got.fields["followers"], 1_700_000);
         assert!(embedded("<script>{\"props\":{}}</script>").is_none());
+    }
+
+    /// The plugin always answers. The page has this status, or wants a login and its proxy stalls.
+    struct Site(MockRuntime, u16);
+
+    #[async_trait]
+    impl Fetcher for Site {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            if req.via_fallback {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            let plugin = req.url.path().starts_with("/plugins/");
+            let mut got = self.0.fetcher().fetch(req).await?;
+            got.status = if plugin { 200 } else { self.1 };
+            got.body = if plugin { PLUGIN } else { "Log in" }.into();
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_plugin_survives_a_stalled_proxy_and_hides_no_missing_page() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        let read = async |status| {
+            let site = Site(MockRuntime::default(), status);
+            Facebook.read(&url, Some(10), &site).await
+        };
+        let got = read(200).await.unwrap();
+        // Three posts are all there are, so nothing is cut.
+        assert_eq!((got.len(), got[0].cut), (4, false));
+        assert_eq!(read(404).await.unwrap_err().code, ErrorCode::NotFound);
     }
 }

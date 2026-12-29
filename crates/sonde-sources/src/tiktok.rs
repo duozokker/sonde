@@ -277,6 +277,7 @@ fn comment(video: &str, c: &Value) -> Record {
     let handle = str_at(c, "/user/unique_id");
     let name = str_at(c, "/user/nickname");
     let text = str_at(c, "/text");
+    let profile = (!handle.is_empty()).then(|| home(handle));
     Record {
         topic: SearchTopic::Post,
         title: format!("{name}: {}", headline(text)),
@@ -288,7 +289,7 @@ fn comment(video: &str, c: &Value) -> Record {
             ("parent_url", video.into()),
             ("author", name.into()),
             ("handle", handle.into()),
-            ("author_url", home(handle).into()),
+            ("author_url", profile.into()),
             ("likes", c["digg_count"].clone()),
             ("replies", c["reply_comment_total"].clone()),
         ]),
@@ -318,16 +319,15 @@ async fn comments(
             return Err(upstream("TikTok refuses the comments"));
         }
         cursor += 50;
-        // Somewhere in the middle TikTok says that this was all, or has an empty page. The next
-        // one goes on, so only two without any are the end.
-        match list["comments"].take() {
-            Value::Array(mut page) if !page.is_empty() => {
-                page.retain(|new| all.iter().all(|old| old["cid"] != new["cid"]));
-                all.append(&mut page);
-                empty = 0;
+        // Somewhere in the middle TikTok says that this was all, or has nothing new on a page. The
+        // next one goes on, so only two without any are the end.
+        let before = all.len();
+        for new in list["comments"].as_array_mut().into_iter().flatten() {
+            if new["cid"].is_string() && all.iter().all(|old| old["cid"] != new["cid"]) {
+                all.push(new.take());
             }
-            _ => empty += 1,
         }
+        empty = if all.len() > before { 0 } else { empty + 1 };
         if empty == 2 || list["total"].as_u64() <= Some(cursor) {
             break;
         }
@@ -581,7 +581,7 @@ mod tests {
                 }
                 true => {
                     let page = match query.rsplit('=').next() {
-                        Some("0") => vec![said("1"), said("2")],
+                        Some("0") => vec![said("1"), said("1"), said("2")],
                         Some("50") => Vec::new(),
                         _ => vec![said("2"), said("3")],
                     };
