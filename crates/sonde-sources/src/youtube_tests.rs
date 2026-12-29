@@ -288,12 +288,27 @@ async fn a_channel_and_its_videos() {
 }
 
 #[tokio::test]
-async fn hits_of_a_search_are_described_in_full() {
+async fn hits_of_a_search_are_described_in_full_and_their_comments_not_asked_for() {
     let req = SearchRequest::new("example");
     let got = YouTube.find(&req, &Site { proxy: true }).await.unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].text, LONG);
-    assert_eq!(got[0].fields["comments"], 9886);
+    assert!(!got[0].fields.contains_key("comments"));
+}
+
+#[test]
+fn only_the_front_page_leaves_the_address_of_a_brand() {
+    for (address, plain) in [
+        ("user/brand/custom", "user/brand"),
+        ("user/brand/custom/videos", "user/brand/videos"),
+        ("user/custombrand/custom", "user/custombrand"),
+        ("c/custom/custom/shorts", "c/custom/shorts"),
+        ("@custom/custom", "@custom"),
+        ("user/custom", "user/custom"),
+    ] {
+        let full = |path: &str| format!("https://www.youtube.com/{path}");
+        assert_eq!(plain_channel(&full(address)), full(plain));
+    }
 }
 
 #[test]
@@ -382,6 +397,13 @@ fn captions_are_in_the_language_of_the_video() {
         is("*ar", "en")
     );
     assert_eq!(picked(&[], &[], None, ""), None);
+    // The only automatic captions are of a dub, and nothing marks the original.
+    let said = "How we built the largest machine in the world, and what we learned from it \
+        after all these years of work.";
+    let dubbed = |audio| picked(&["*de", "en"], &[audio], None, said);
+    assert_eq!(dubbed("de-DE.10"), is("en", ""));
+    assert_eq!(dubbed("de.3"), is("en", ""));
+    assert_eq!(picked(&["*de"], &["de.10"], None, ""), is("*de", ""));
 }
 
 #[test]

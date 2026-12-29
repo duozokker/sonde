@@ -306,12 +306,18 @@ fn pick(player: &Value) -> Option<(&Value, Option<&str>)> {
     let audio = first(player, "audioTracks");
     // `en-US.4` is the original, `es.3` was dubbed by people and `ar.10` by a machine. Each
     // dub has automatic captions too, and the list is in the order of the alphabet.
-    let mut audios = find(audio, "audioTrackId").into_iter();
-    let original = audios.find_map(|id| id.as_str()?.strip_suffix(".4"));
+    let audios = find(audio, "audioTrackId").into_iter();
+    let audios: Vec<_> = audios.filter_map(|a| a.as_str()?.split_once('.')).collect();
+    let original = audios.iter().find(|a| a.1 == "4").map(|a| a.0);
+    let base = |code: &str| code.split('-').next().map(str::to_owned);
     let mut heard = tracks.iter().filter(|t| automatic(t)).map(code);
     let only = heard.next().filter(|_| heard.next().is_none());
-    let spoken = original.or(only);
-    let base = |code: &str| code.split('-').next().map(str::to_owned);
+    // The captions of a dub do not say what was spoken before it.
+    let dub = |code: &str| {
+        let mut dubs = audios.iter().filter(|a| matches!(a.1, "3" | "10"));
+        dubs.any(|a| base(a.0) == base(code))
+    };
+    let spoken = original.or(only.filter(|code| !dub(code)));
     let best = spoken.and_then(|spoken| {
         let same = tracks.iter().filter(|t| base(code(t)) == base(spoken));
         same.min_by_key(|t| (automatic(t), code(t) != spoken))
@@ -621,8 +627,8 @@ async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
     }
 }
 
-/// Exact times, likes, lengths and the number of comments for videos of a list.
-async fn complete(records: &mut [Record], http: &dyn Fetcher) {
+/// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
+async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
@@ -644,7 +650,12 @@ async fn complete(records: &mut [Record], http: &dyn Fetcher) {
                 let page = ask(http, "next", WATCH, about).await.unwrap_or_default();
                 (player, video(&id, &page).ok())
             };
-            let count = async { comments(&id, 0, http).await.unwrap_or_default().0 };
+            let count = async {
+                match counted {
+                    true => comments(&id, 0, http).await.unwrap_or_default().0,
+                    false => None,
+                }
+            };
             futures_util::join!(details, count)
         }
     };
@@ -680,6 +691,19 @@ fn tabs(data: &Value) -> (Option<&str>, Vec<(&str, &str)>) {
     (shown, all.into_iter().map(|t| (t.0, t.1)).collect())
 }
 
+/// Brands may have a front page of their own, `/user/NAME/custom`, below which are the tabs.
+/// The address without it.
+fn plain_channel(address: &str) -> String {
+    let mut parts: Vec<_> = address.split('/').collect();
+    // `https:`, nothing, the host, perhaps `user` or `c`, and the name.
+    let named = parts.get(3).is_some_and(|p| p.starts_with('@'));
+    let front = if named { 4 } else { 5 };
+    if parts.get(front) == Some(&"custom") {
+        parts.remove(front);
+    }
+    parts.join("/")
+}
+
 async fn read_channel(
     url: &Url,
     tab: &str,
@@ -698,10 +722,8 @@ async fn read_channel(
     }
     let resolve = |url: String| ask(http, "navigation/resolve_url", "", json!({ "url": url }));
     let mut found = resolve(address).await?;
-    // Brands may have a front page of their own, `/user/NAME/custom`, below which are the tabs.
     if let Some(to) = found.pointer("/endpoint/urlEndpoint/url") {
-        let to = to.as_str().unwrap_or_default().replace("/custom", "");
-        found = resolve(to).await?;
+        found = resolve(plain_channel(to.as_str().unwrap_or_default())).await?;
     }
     let found = &found["endpoint"]["browseEndpoint"];
     let id = str_at(found, "/browseId");
@@ -779,7 +801,7 @@ async fn read_channel(
     }
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, http).await;
+        complete(&mut videos, true, http).await;
     }
     out.extend(videos);
     Ok(out)
@@ -841,7 +863,7 @@ async fn read_list(
     };
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, http).await;
+        complete(&mut videos, true, http).await;
     }
     let head = Record {
         title: title.to_owned(),
@@ -881,7 +903,7 @@ impl Source for YouTube {
         let wanted = req.max_results.min(100);
         let (mut found, _) = all("search", &start, wanted, http).await?;
         found.truncate(wanted);
-        complete(&mut found, http).await;
+        complete(&mut found, false, http).await;
         // The filter is generous: "today" goes back two days.
         let since = req.time_range.and_then(|r| {
             let since = Utc::now().timestamp() - i64::from(web::days(r)) * 86_400;
