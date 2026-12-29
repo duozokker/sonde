@@ -166,8 +166,13 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
     if let Some(shared) = shared {
         let (name, _) = by(shared).unwrap_or_default();
         let quoted = inside(shared, "feed-reshare-content__commentary\"", "</p>");
-        said += &format!("\n\n> {name}: {}", quoted.trim().replace('\n', "\n> "));
-        original.get_or_insert(name);
+        let quoted = quoted.trim().replace('\n', "\n> ");
+        let quoted = format!("\n\n> {name}: {quoted}");
+        // With words of its own it is a post that quotes another.
+        if said.trim().is_empty() {
+            original.get_or_insert(name);
+        }
+        said += &quoted;
     }
     Some(Record {
         topic: SearchTopic::Post,
@@ -193,8 +198,27 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
 }
 
 fn cards(html: &str, owner: Option<(&str, &str)>) -> Vec<Record> {
-    let cards = html.split("main-feed-card__overlay-link").skip(1);
-    cards.filter_map(|c| card(c, owner)).collect()
+    // Only a whole card carries this, not a post quoted in one.
+    let marks = html.match_indices("data-id=\"main-feed-card\"");
+    let starts: Vec<_> = marks
+        .filter_map(|(at, _)| html[..at].rfind("<article"))
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([html.len()]);
+    let mut last = 0;
+    let read = starts.iter().zip(ends).filter_map(|(&start, end)| {
+        let (before, shown) = (&html[last..start], &html[start..end]);
+        last = start;
+        // The link lies over the card. Some posts that others wrote have none.
+        let before = before.rsplit("</article>").next();
+        let link = before.and_then(|b| b.split_once("main-feed-card__overlay-link"));
+        let link = link.and_then(|(_, link)| between(link, "href=\"", "\""));
+        let link = link.map(str::to_owned).or_else(|| {
+            let post = between(shown, "data-activity-urn=\"", "\"")?;
+            Some(format!("{SITE}/feed/update/{post}"))
+        })?;
+        card(&format!("href=\"{link}\" {shown}"), owner)
+    });
+    read.collect()
 }
 
 /// What a person wrote or shared. The page also lists what they liked, which is left out.

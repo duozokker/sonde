@@ -9,7 +9,7 @@ const POST: &str = include_str!("../fixtures/linkedin_post.html");
 #[test]
 fn a_company_and_its_posts() {
     let got = records(COMPANY);
-    assert_eq!(got.len(), 4);
+    assert_eq!(got.len(), 5);
     let said = &got[0].fields;
     assert_eq!(
         (got[0].title.as_str(), &said["kind"]),
@@ -45,9 +45,9 @@ fn a_company_and_its_posts() {
     );
     assert_eq!(
         (&got[2].fields["kind"], &got[2].fields["comments"]),
-        (&json!("repost"), &json!(0))
+        (&json!("post"), &json!(0))
     );
-    assert_eq!(got[2].fields["original_author"], "Partner GmbH");
+    assert!(!got[2].fields.contains_key("original_author"));
     assert_eq!(
         (&got[3].fields["author"], &got[3].fields["original_author"]),
         (&json!("Example"), &json!("Ada Example"))
@@ -55,6 +55,16 @@ fn a_company_and_its_posts() {
     assert_eq!(
         got[3].fields["media"][0]["url"],
         "https://www.linkedin.com/pulse/how-we-work-example-abcd"
+    );
+    // Passed on without a word and without a link of its own.
+    assert_eq!(
+        got[4].url,
+        "https://www.linkedin.com/feed/update/urn:li:activity:7540038229333368832"
+    );
+    assert_eq!(got[4].text, "> Partner GmbH: We make parts.");
+    assert_eq!(
+        (&got[4].fields["kind"], &got[4].fields["original_author"]),
+        (&json!("repost"), &json!("Partner GmbH"))
     );
 }
 
@@ -192,13 +202,13 @@ async fn more_posts_come_page_by_page() {
     let site = Site(Mutex::default());
     let url = Url::parse("https://www.linkedin.com/company/example").unwrap();
     let first = LinkedIn.read(&url, None, &site).await.unwrap();
-    assert_eq!((first.len(), first[0].cut), (4, false));
+    assert_eq!((first.len(), first[0].cut), (5, false));
     assert_eq!(
         *site.0.lock().unwrap(),
         ["https://www.linkedin.com/organization-guest/company/example"]
     );
     let all = LinkedIn.read(&url, Some(20), &site).await.unwrap();
-    assert_eq!((all.len(), all[0].cut), (7, true));
+    assert_eq!((all.len(), all[0].cut), (9, true));
     let asked = site.0.lock().unwrap()[2].clone();
     assert!(
         asked.ends_with("/feedUpdates/1?paginationToken=0-1-a&paginationStart=10"),
