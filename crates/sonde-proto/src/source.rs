@@ -37,6 +37,8 @@ use serde_json::{Map, Value};
 ///   `channel`, `community`), `handle`, `headline`, `company`, `industry`, `location`,
 ///   `website`, `followers`, `following`, `posts`, `likes`, `views`, `employees`, `category`,
 ///   `verified`, `joined`; what it says about itself is the `text`
+/// - profile and post: `missing`, a list of what the platform did not show and the answer
+///   therefore lacks, such as `replies to others`
 /// - product: `price`, `currency`, `availability`, `brand`, `gtin`, `seller`,
 ///   `offers` (how many shops)
 /// - ad: `advertiser`, `platform`, `first_seen`, `last_seen`, `days_shown`,
