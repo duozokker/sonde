@@ -87,6 +87,12 @@ fn handle(link: &str) -> Option<&str> {
     }
 }
 
+/// Whether both are the page of one account. A person and a company may share a name.
+fn same(a: &str, b: &str) -> bool {
+    let person = |link: &str| link.contains(".linkedin.com/in/");
+    handle(a) == handle(b) && person(a) == person(b)
+}
+
 fn is(value: &Value, kind: &str) -> bool {
     value["@type"] == kind
 }
@@ -162,12 +168,17 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
     let writer = by(own)?;
     let mut said = inside(own, "card__commentary\"", "</p>");
     let (name, home) = owner.unwrap_or((&writer.0, &writer.1));
-    let mut original = (handle(home) != handle(&writer.1)).then(|| writer.0.clone());
+    let mut original = (!same(home, &writer.1)).then(|| writer.0.clone());
     if let Some(shared) = shared {
         let (name, _) = by(shared).unwrap_or_default();
         let quoted = inside(shared, "feed-reshare-content__commentary\"", "</p>");
-        said += &format!("\n\n> {name}: {}", quoted.trim().replace('\n', "\n> "));
-        original.get_or_insert(name);
+        let quoted = quoted.trim().replace('\n', "\n> ");
+        let quoted = format!("\n\n> {name}: {quoted}");
+        // With words of its own it is a post that quotes another.
+        if said.trim().is_empty() {
+            original.get_or_insert(name);
+        }
+        said += &quoted;
     }
     Some(Record {
         topic: SearchTopic::Post,
@@ -193,8 +204,35 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
 }
 
 fn cards(html: &str, owner: Option<(&str, &str)>) -> Vec<Record> {
-    let cards = html.split("main-feed-card__overlay-link").skip(1);
-    cards.filter_map(|c| card(c, owner)).collect()
+    let mut at = 0;
+    let parts = html.split("<article").map(|part| {
+        let start = at;
+        at += part.len() + "<article".len();
+        (start, part)
+    });
+    // Only a whole card carries this, not a post quoted in one.
+    let whole = |part: &str| {
+        let tag = part.split('>').next();
+        tag.is_some_and(|tag| tag.contains("data-id=\"main-feed-card\""))
+    };
+    let starts = parts.skip(1).filter(|(_, part)| whole(part));
+    let starts: Vec<_> = starts.map(|(at, _)| at - "<article".len()).collect();
+    let ends = starts.iter().skip(1).copied().chain([html.len()]);
+    let mut last = 0;
+    let read = starts.iter().zip(ends).filter_map(|(&start, end)| {
+        let (before, shown) = (&html[last..start], &html[start..end]);
+        last = start;
+        // The link lies over the card. Some posts that others wrote have none.
+        let before = before.rsplit("</article>").next();
+        let link = before.and_then(|b| b.split_once("main-feed-card__overlay-link"));
+        let link = link.and_then(|(_, link)| between(link, "href=\"", "\""));
+        let link = link.map(str::to_owned).or_else(|| {
+            let post = between(shown, "data-activity-urn=\"", "\"")?;
+            Some(format!("{SITE}/feed/update/{post}"))
+        })?;
+        card(&format!("href=\"{link}\" {shown}"), owner)
+    });
+    read.collect()
 }
 
 /// What a person wrote or shared. The page also lists what they liked, which is left out.

@@ -13,6 +13,7 @@ Pick the cheapest step that answers the question.
 3. Need many pages of one site: map it, choose URLs, then scrape them. Crawl only when you need everything.
 4. Page needs clicks, a login or a form: use a browser session.
 5. Want companies, jobs, places, products, ads or posts: search with that `topic`, and `location` for the town. Results carry `fields` such as address, phone and register number. `sources that failed or listed only a part` means the list has gaps.
+   Records of X and Instagram name in `fields.missing` what the platform did not show; elsewhere a line below the text says that there is more. Never conclude from such a list that something was not posted.
 6. Need the people of a company: search `who runs example.de` with topic `person`. For a work address, `sonde.email("Full Name@example.de")` in a script. It says what the mail server takes, not that you may write.
 
 ## Scripts

@@ -22,7 +22,7 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | Jobs, places, products or ads | `sonde search "electrician" --topic job --location Bonn`, also `place`, `product`, `ad` | Results with typed fields |
 | A site, what is it built with? | `sonde scrape https://example.com --format tech` | CMS, shop, analytics, booking, chat, mail and hosting, each with its proof |
 | Many sites, which ones use a product? | `sonde scrape --signal "Acme=acme*,portal.acme.com" - < sites.txt` | Yes with page and proof, no, or unclear. Unclear is not a no |
-| A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript |
+| A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript, in the language that `transcript` names. `missing` lists what X or Instagram did not show |
 | A topic people post about | `sonde search "heat pump noise" --topic post` | Posts from Bluesky, Hacker News, Mastodon, Threads and YouTube |
 | What people post on one platform | `sonde search "heat pump noise" --topic post --include-domain reddit.com --time-range month` | Its posts with text and author, and a note when the list is incomplete |
 | What customers say about a place | `sonde scrape "<Google Maps link>" --max-items 50` | Rating, text, time and the owner's reply, newest first; `sort=lowest` in the link for the worst |
@@ -43,6 +43,7 @@ Registers often leave out the website. Search the firm's name and town, take the
 
 - `login_required`: only an account sees this page. Create a session with a saved profile that is signed in, or hand a new session to the user. Scraping again changes nothing.
 - `refused`: the site turns away this server's address, often Reddit. Use another source, or tell the user that the server has no residential proxy.
+- `missing` in the fields of an X or Instagram record, or on any platform the line "The platform has more" below the text: something did not come. Names of entries, such as `older posts`, `replies` or `comments`, mean an incomplete list, so do not conclude that something was never posted; `biography`, `following`, `time` or `media` mean only that this detail is unknown. Asking again seldom helps.
 - Reddit posts come back with title and author only. Say so instead of guessing what the thread says.
 
 ## Hand over to a person

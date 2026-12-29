@@ -12,7 +12,7 @@ refused the direct request, or where the last column says so.
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
-| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others | 15 of 15 | not needed | 1.3 s | The same |
+| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -51,14 +51,36 @@ without notice. Measure again with `SONDE_URL=http://127.0.0.1:7317 bench/platfo
 which asks for profile, posts, post, comments, search, transcript and reviews of each platform
 in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platforms/pages.txt).
 
+## LinkedIn posts
+
+A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
+without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
+2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
+the right one may be close: `company/lego-group`, not `company/the-lego-group`.
+
 ## Reviews
 
 `sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that
 Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
 `sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
 `https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
-4 s. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
-needs Chromium, because a script challenge guards everything else.
+4 s, and none comes twice. A line below the text says when Google has more than came. Trustpilot
+shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it needs Chromium,
+because a script challenge guards everything else.
+
+## Posts of an X account
+
+X decides per account what visitors see, and the profile says in `missing` what the list below it
+leaves out:
+
+- **Whole list:** posts, reposts and replies to itself, page by page. Replies to others are
+  `missing`. The list of @NASA was read 150 entries deep, to long before a reply it lacks. Such a
+  reply can still be read by its own address.
+- **5 posts:** the newest of the account's own, with the pinned one among them. Older posts, replies
+  and reposts are `missing`. X also hands out about 100 popular posts of such an account, from all
+  years. Sonde leaves them out, because they would pass for the newest.
+
+When X refuses in the middle, `missing` names `older posts` or `newest posts` too.
 
 ## Search posts
 
@@ -68,7 +90,7 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Exact time, likes, comments and description of every hit with the proxy, else the day. `time_range` holds |
+| YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
 | Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
@@ -85,6 +107,15 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## Transcripts
+
+A YouTube transcript is in the language of the video: the captions that people wrote, else the
+automatic ones. `transcript` names its language and `lang` the one spoken, so the two differ
+where a video has captions only in others. YouTube dubs many videos by machine and lists captions
+for every dub; these come last. Where people wrote all captions, YouTube does not say what is
+spoken. Then the owner's description decides, `lang` is missing, and a song described in another
+language may come with a translation. Sonde never asks YouTube to translate captions.
+
 ## When only a login helps
 
 Sonde says so instead of returning the login form: the scrape has the challenge
@@ -96,6 +127,18 @@ Needs a login: X search, hashtags and more than three replies, LinkedIn search f
 private profiles everywhere, some public Threads profiles, the latest posts of an Instagram
 hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only
 after a captcha.
+
+## When Instagram refuses
+
+An address that asked much gets no answer to its queries for a while. Sonde then reads the page
+itself, which carries the same data: a post keeps its time, media and first comments, a profile its
+biography and the number it follows. Only the list of posts is shorter, with the 6 newest that the
+embed page shows. An answer that has less than usual says so in `missing`, for example
+`older posts` or `comments`. Without `--max-items` a profile comes with 6 posts, because each one is a request.
+
+A profile page may send the address of a server to the login form, and then needs the proxy. The
+page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
+queries were blocked on purpose: Instagram itself refused none of 410 from one address that day.
 
 ## Terms and personal data
 

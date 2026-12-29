@@ -45,6 +45,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
+whatlang = "0.18"
 
 # Errors, telemetry, utilities
 dashmap = "6"
