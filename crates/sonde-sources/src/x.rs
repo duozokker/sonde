@@ -155,6 +155,7 @@ impl X {
         let mut posts = Vec::new();
         let mut next = list.as_ref().ok().and_then(cursor);
         let popular = next.is_none();
+        let refused = popular && newest.is_err();
         if popular {
             // Failing both is a failure. Knowing neither, the popular ones are no answer.
             add(&mut posts, &newest.or(list.map(|_| Value::Null))?, handle);
@@ -174,16 +175,21 @@ impl X {
             }
         }
         posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
-        let more = user["legacy"]["statuses_count"].as_u64() > Some(posts.len() as u64);
-        let cut = more && (popular || !all);
-        if more {
-            let missing: &[&str] = match (popular, all) {
-                (true, _) => &["older posts", "replies", "reposts"],
-                (_, true) => &["replies to others"],
-                (_, false) => &["older posts", "replies to others"],
-            };
-            about.fields.insert("missing".into(), json!(missing));
-        }
+        // Only a total that is known and reached says that nothing is missing.
+        let total = user["legacy"]["statuses_count"].as_u64();
+        let more = total.is_none_or(|n| n > posts.len() as u64);
+        let cut = !all || popular && more;
+        let missing = [
+            (refused && more, "newest posts"),
+            (cut, "older posts"),
+            (popular && more, "replies"),
+            (popular && more, "reposts"),
+            (!popular && (more || !all), "replies to others"),
+        ];
+        let missing = missing.iter().filter(|(is, _)| *is).map(|(_, what)| *what);
+        about
+            .fields
+            .extend(fields([("missing", missing.collect())]));
         Ok(std::iter::once(Record { cut, ..about })
             .chain(posts)
             .collect())
@@ -632,7 +638,25 @@ mod tests {
     /// An account whose list has `pages` pages, or only popular posts when there are none.
     struct Site {
         pages: u8,
+        /// Part of the queries that are refused.
+        refused: &'static str,
+        total: Option<u32>,
         tokens: AtomicU32,
+    }
+
+    impl Site {
+        fn of(pages: u8) -> Self {
+            Self {
+                pages,
+                refused: "none",
+                total: Some(500),
+                tokens: AtomicU32::new(0),
+            }
+        }
+        async fn read(&self, limit: Option<usize>) -> Vec<Record> {
+            let url = at("https://x.com/ada");
+            X::default().read(&url, limit, self).await.unwrap()
+        }
     }
 
     #[async_trait]
@@ -646,9 +670,11 @@ mod tests {
                 body = json!({ "guest_token": self.tokens.fetch_add(1, Relaxed).to_string() });
             } else if req.headers.get("x-guest-token") == Some("0") {
                 status = 403;
+            } else if url.contains(self.refused) {
+                status = 429;
             } else if url.contains("UserByScreenName") {
                 body = json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
-                    "screen_name": "ada", "name": "Ada", "statuses_count": 500 } } } } });
+                    "screen_name": "ada", "name": "Ada", "statuses_count": self.total } } } } });
             } else if url.contains("UserOriginalsTimeline") {
                 body = new("70", "ada", None, 1_798_212_600_000);
             } else {
@@ -678,15 +704,8 @@ mod tests {
     #[tokio::test]
     async fn a_list_is_the_newest_posts_and_says_when_there_are_more() {
         let read = async |pages, limit| {
-            let site = Site {
-                pages,
-                tokens: AtomicU32::new(0),
-            };
-            let x = X::default();
-            let got = x
-                .read(&at("https://x.com/ada"), limit, &site)
-                .await
-                .unwrap();
+            let site = Site::of(pages);
+            let got = site.read(limit).await;
             assert_eq!(site.tokens.load(Relaxed), 2, "one token too old, one kept");
             got
         };
@@ -711,6 +730,48 @@ mod tests {
         let alone = read(4, Some(0)).await;
         assert_eq!(alone.len(), 1);
         assert!(!alone[0].fields.contains_key("missing"), "no list");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_shows_whatever_the_total_says() {
+        // The cursor of the second page, in the address of the query.
+        const SECOND: &str = "cursor%22%3A%221%22";
+        for (total, pages, refused, missing) in [
+            (None, 4, SECOND, json!(["older posts", "replies to others"])),
+            (
+                Some(1),
+                4,
+                SECOND,
+                json!(["older posts", "replies to others"]),
+            ),
+            (
+                None,
+                1,
+                "none",
+                json!(["older posts", "replies", "reposts"]),
+            ),
+            (
+                Some(500),
+                1,
+                "UserOriginalsTimeline",
+                json!(["newest posts", "older posts", "replies", "reposts"]),
+            ),
+        ] {
+            let site = Site {
+                refused,
+                total,
+                ..Site::of(pages)
+            };
+            let got = site.read(Some(3)).await;
+            assert_eq!(got[0].fields["missing"], missing, "{total:?} {refused}");
+            assert!(got[0].cut, "{total:?} {refused}");
+        }
+        let site = Site {
+            total: Some(1),
+            ..Site::of(1)
+        };
+        let got = site.read(Some(3)).await;
+        assert!(!got[0].cut && !got[0].fields.contains_key("missing"));
     }
 
     proptest! {
