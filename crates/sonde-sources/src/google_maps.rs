@@ -10,6 +10,7 @@ use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult,
     Source, Url, async_trait,
 };
+use std::collections::HashSet;
 
 const PER_PAGE: usize = 20;
 /// Google takes four seconds for each answer, however long the list is.
@@ -198,6 +199,8 @@ fn order(url: &Url) -> u8 {
     }
 }
 
+type Listed = (Vec<(String, Record)>, Option<String>);
+
 /// The list below a place on Google's search page, and whether it goes on.
 async fn reviews(
     place: u64,
@@ -205,7 +208,8 @@ async fn reviews(
     wanted: usize,
     http: &dyn Fetcher,
 ) -> SondeResult<(Vec<Record>, bool)> {
-    let mut found = Vec::new();
+    let mut found: Vec<Record> = Vec::new();
+    let mut seen = HashSet::new();
     let mut next = Value::Null;
     for _ in 0..REVIEW_PAGES {
         if found.len() >= wanted {
@@ -230,27 +234,32 @@ async fn reviews(
             review_list(&String::from_utf8_lossy(&got.body), place)
         };
         // Google drops one now and then.
-        let (list, more) = match ask().await {
+        let (mut list, more) = match ask().await {
             Ok(got) => got,
             Err(_) => ask().await?,
         };
-        found.extend(list);
-        if more.is_null() {
+        let before = found.len();
+        list.retain(|(id, _)| id.is_empty() || seen.insert(id.clone()));
+        found.extend(list.into_iter().map(|(_, review)| review));
+        // Without a mark Google starts again at the first review.
+        let Some(more) = more.filter(|_| found.len() > before) else {
             return Ok((found, false));
-        }
-        next = more;
+        };
+        next = more.into();
     }
     Ok((found, true))
 }
 
-/// The reviews in one answer and the mark of the next.
-fn review_list(body: &str, place: u64) -> SondeResult<(Vec<Record>, Value)> {
+/// The reviews in one answer, each with its id, and the mark of the next.
+fn review_list(body: &str, place: u64) -> SondeResult<Listed> {
     let json = body.split_once('\n').map_or("", |(_, json)| json);
     let answer = web::parse(json.as_bytes())?;
     let list = answer.pointer("/1/10").unwrap_or(&Value::Null);
     let found = list[2].as_array().into_iter().flatten();
-    let found = found.filter_map(|r| review(r, place)).collect();
-    Ok((found, list[6].clone()))
+    let found = found.filter_map(|r| Some((web::text(r, "/5").to_owned(), review(r, place)?)));
+    // Empty after the last one.
+    let more = Some(web::text(list, "/6")).filter(|m| !m.is_empty());
+    Ok((found.collect(), more.map(str::to_owned)))
 }
 
 fn review(r: &Value, place: u64) -> Option<Record> {
@@ -373,6 +382,8 @@ fn shown(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     #[test]
     fn a_place_with_everything_and_one_without() {
@@ -474,6 +485,7 @@ mod tests {
         full[2] = json!(["2 months ago", null, "1791273245143"]);
         full[3] = json!(["Kim M."]);
         full[4] = json!([null, "a month ago", "Danke!<br>Ihr Team"]);
+        full[5] = json!("Ci9");
         full[14] = json!([["https://images.example/1"]]);
         full[26] = json!("de");
         full[27] = json!("Gute Lage<br>und ruhig");
@@ -496,7 +508,9 @@ mod tests {
             ]
         ]);
         let (got, next) = review_list(&format!(")]}}'\n{list}"), 255).unwrap();
-        assert_eq!((got.len(), next), (2, json!("next")));
+        assert_eq!((got.len(), next.as_deref()), (2, Some("next")));
+        let (ids, got): (Vec<_>, Vec<_>) = got.into_iter().unzip();
+        assert_eq!(ids, ["Ci9", "Ci9"]);
         assert_eq!(got[0].text, "Gute Lage\nund ruhig");
         assert_eq!(
             got[0].published_date.as_deref(),
@@ -517,6 +531,56 @@ mod tests {
         assert_eq!(got[1].title, "1 of 5 stars");
         assert!(review_list("<html>", 1).is_err());
         assert!(review_list(")]}'\n[null,[]]", 1).unwrap().0.is_empty());
+    }
+
+    /// Answers with one review each time, and the mark of a next page if there is one.
+    struct Site {
+        ids: &'static [&'static str],
+        mark: &'static str,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Fetcher for Site {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let mut review = vec![Value::Null; 28];
+            review[1] = json!(5);
+            review[2] = json!([null, null, "1791273245143"]);
+            review[5] = json!(self.ids[self.asked.fetch_add(1, Relaxed)]);
+            let list = json!([null, null, [review], null, null, null, self.mark]);
+            let answer = json!([null, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]);
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: 200,
+                headers: HeaderList::default(),
+                body: format!(")]}}'\n{answer}").into(),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_of_reviews_ends_and_repeats_nothing() {
+        for (ids, mark, asked, found, more) in [
+            (&["a"][..], "", 1, 1, false),
+            (&["a", "a"], "next", 2, 1, false),
+            (&["a", "b", "c", "d"], "next", 4, 4, true),
+        ] {
+            let site = Site {
+                ids,
+                mark,
+                asked: AtomicUsize::new(0),
+            };
+            let got = reviews(1, 2, 50, &site).await.unwrap();
+            assert_eq!((got.0.len(), got.1), (found, more), "{ids:?}");
+            assert_eq!(site.asked.load(Relaxed), asked, "{ids:?}");
+        }
     }
 
     #[test]
