@@ -84,18 +84,6 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
-## When Instagram refuses
-
-An address that asked much gets no answer to its queries for a while. Sonde then reads the page
-itself, which carries the same data: a post keeps its time, media and first comments, a profile its
-biography and the number it follows. Only the list of posts is shorter, with the 6 newest that the
-embed page shows. An answer that has less than usual says so in `missing`, for example
-`older posts`. Without `--max-items` a profile comes with 6 posts, because each one is a request.
-
-A profile page may send the address of a server to the login form, and then needs the proxy. The
-page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
-queries were blocked on purpose: Instagram itself refused none of 410 from one address that day.
-
 ## When only a login helps
 
 Sonde says so instead of returning the login form: the scrape has the challenge
@@ -107,6 +95,18 @@ Needs a login: X search, hashtags and more than three replies, LinkedIn search f
 private profiles everywhere, some public Threads profiles, the texts of TikTok comments, the
 latest posts of an Instagram hashtag, Facebook groups and older posts. TikTok lists the latest
 videos of a hashtag only after a captcha.
+
+## When Instagram refuses
+
+An address that asked much gets no answer to its queries for a while. Sonde then reads the page
+itself, which carries the same data: a post keeps its time, media and first comments, a profile its
+biography and the number it follows. Only the list of posts is shorter, with the 6 newest that the
+embed page shows. An answer that has less than usual says so in `missing`, for example
+`older posts`. Without `--max-items` a profile comes with 6 posts, because each one is a request.
+
+A profile page may send the address of a server to the login form, and then needs the proxy. The
+page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
+queries were blocked on purpose: Instagram itself refused none of 410 from one address that day.
 
 ## Terms and personal data
 
