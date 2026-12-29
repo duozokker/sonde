@@ -43,7 +43,7 @@ Registers often leave out the website. Search the firm's name and town, take the
 
 - `login_required`: only an account sees this page. Create a session with a saved profile that is signed in, or hand a new session to the user. Scraping again changes nothing.
 - `refused`: the site turns away this server's address, often Reddit. Use another source, or tell the user that the server has no residential proxy.
-- `missing` in the fields of an X or Instagram record, or on any platform the line "The platform has more" below the text: the list is not complete, so do not conclude that something was never posted. Asking again seldom helps.
+- `missing` in the fields of an X or Instagram record, or on any platform the line "The platform has more" below the text: something did not come. Names of entries, such as `older posts`, `replies` or `comments`, mean an incomplete list, so do not conclude that something was never posted; `biography`, `following`, `time` or `media` mean only that this detail is unknown. Asking again seldom helps.
 - Reddit posts come back with title and author only. Say so instead of guessing what the thread says.
 
 ## Hand over to a person

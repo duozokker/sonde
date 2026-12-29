@@ -1,7 +1,7 @@
 //! Google Maps places and their reviews without a browser. Places ported from
 //! gosom/google-maps-scraper (MIT), reviews from YasogaN/google-maps-review-scraper (MIT).
 
-use crate::embedded::{headline, prose, unix};
+use crate::embedded::{headline, prose, unix, upstream};
 use crate::web;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
@@ -262,7 +262,9 @@ async fn reviews(
 fn review_list(body: &str, place: u64) -> SondeResult<Listed> {
     let json = body.split_once('\n').map_or("", |(_, json)| json);
     let answer = web::parse(json.as_bytes())?;
-    let list = answer.pointer("/1/10").unwrap_or(&Value::Null);
+    // A place without reviews has the list too, with nothing in it.
+    let list = answer.pointer("/1/10").filter(|l| l.is_array());
+    let list = list.ok_or_else(|| upstream("the answer holds no list of reviews"))?;
     let found = list[2].as_array().into_iter().flatten();
     let found = found.filter_map(|r| Some((web::text(r, "/5").to_owned(), review(r, place)?)));
     // Empty after the last one.
@@ -538,7 +540,15 @@ mod tests {
         }
         assert_eq!(got[1].title, "1 of 5 stars");
         assert!(review_list("<html>", 1).is_err());
-        assert!(review_list(")]}'\n[null,[]]", 1).unwrap().0.is_empty());
+        let holds = |list: Value| {
+            let answer = json!([[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]);
+            review_list(&format!(")]}}'\n{answer}"), 1)
+        };
+        let none = holds(json!([null, null, null, null, null, null, ""])).unwrap();
+        assert!(none.0.is_empty() && none.1.is_none());
+        assert!(holds(Value::Null).is_err());
+        assert!(review_list(")]}'\n[null,[]]", 1).is_err());
+        assert!(review_list(")]}'\n{\"error\":{\"code\":500}}", 1).is_err());
     }
 
     /// Pages with the id of one review and the mark of the next. After them it fails.
