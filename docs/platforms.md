@@ -59,6 +59,18 @@ Google hands out works: the address bar, the share button, `cid=` and `place_id:
 4 s. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
 needs Chromium, because a script challenge guards everything else.
 
+## Posts of an X account
+
+X decides per account what visitors see, and the profile says in `missing` what the list below it
+leaves out:
+
+- **Whole list:** posts, reposts and replies to itself, page by page. Replies to others are
+  `missing`. The list of @NASA was read 150 entries deep, to long before a reply it lacks. Such a
+  reply can still be read by its own address.
+- **5 posts:** the newest of the account's own, with the pinned one among them. Older posts, replies
+  and reposts are `missing`. X also hands out about 100 popular posts of such an account, from all
+  years. Sonde leaves them out, because they would pass for the newest.
+
 ## Search posts
 
 `sonde search "sourdough starter" --topic post` asks these sources at once. Tested with 12
@@ -83,18 +95,6 @@ search for its posts and then reads each from the platform, so they come back wi
 like any other. Such a list is never complete, favours older and popular posts, and the answer says
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
-
-## Posts of an X account
-
-X decides per account what visitors see, and the profile says in `missing` what the list below it
-leaves out:
-
-- **Whole list:** posts, reposts and replies to itself, page by page. Replies to others are
-  `missing`. The list of @NASA was read 150 entries deep, to long before a reply it lacks. Such a
-  reply can still be read by its own address.
-- **5 posts:** the newest of the account's own, with the pinned one among them. Older posts, replies
-  and reposts are `missing`. X also hands out about 100 popular posts of such an account, from all
-  years. Sonde leaves them out, because they would pass for the newest.
 
 ## When only a login helps
 
