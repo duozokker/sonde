@@ -1,10 +1,12 @@
-//! Public Facebook pages and their latest posts, from the data embedded in the page.
+//! Public Facebook pages and their latest posts, from the data embedded in the page and in the
+//! plugin that shows a page on other sites.
 
 use crate::embedded::{
-    find, first, headline, host, json_after, meta, number, page, path, send, unix,
+    find, first, headline, host, json_after, meta, number, page, path, send, unix, upstream,
 };
-use crate::web::{fields, text as str_at};
-use serde_json::Value;
+use crate::web::{self, fields, text as str_at};
+use futures_util::join;
+use serde_json::{Value, json};
 use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchTopic, SondeError, SondeResult, Source, Url,
     async_trait,
@@ -120,6 +122,94 @@ fn read_page(html: &str, url: &Url) -> SondeResult<Vec<Record>> {
     Ok(out)
 }
 
+/// The newest posts with their counts, for a frame on another site. In English, because the
+/// number of followers is in words.
+async fn plugin(http: &dyn Fetcher, name: &str) -> SondeResult<Value> {
+    let page = format!("https://www.facebook.com/{name}");
+    let query = [
+        ("href", &*page),
+        ("tabs", "timeline"),
+        ("width", "500"),
+        ("height", "800"),
+        ("locale", "en_US"),
+    ];
+    let url = web::with_query("https://www.facebook.com/plugins/page.php", &query)?;
+    let mut req = FetchRequest::new(url);
+    req.headers = [("Sec-Fetch-Dest", "iframe")].into_iter().collect();
+    // The page itself does not need it.
+    req.timeout_ms = 4_000;
+    embedded(&send(http, req).await?).ok_or_else(|| upstream("the plugin shows no such page"))
+}
+
+fn embedded(html: &str) -> Option<Value> {
+    let mut data = json_after(html, "\"props\":").into_iter();
+    data.find(|d| d["pageName"].is_string())
+}
+
+/// Used when the page itself wants a login.
+fn account(plugin: &Value, url: &Url) -> Record {
+    let followers = number(str_at(plugin, "/followerCountFormatted"));
+    Record {
+        title: str_at(plugin, "/pageName").to_owned(),
+        url: url.to_string(),
+        text: str_at(plugin, "/pageDescription").trim().to_owned(),
+        fields: fields([
+            ("followers", followers.into()),
+            ("category", str_at(plugin, "/pageCategory").into()),
+            ("verified", plugin["isVerified"].clone()),
+        ]),
+        ..Record::default()
+    }
+}
+
+/// The plugin does not tell the address of a post, so it has that of its page. Some pages have
+/// only old posts there: one without a date is left out.
+fn post(p: &Value, author: &str, url: &Url) -> Option<Record> {
+    let shared = &p["attachedStory"];
+    let (own, quoted) = (str_at(p, "/message"), str_at(shared, "/message"));
+    let original = str_at(shared, "/actorName");
+    let mut text = own.to_owned();
+    if !quoted.is_empty() {
+        text += &format!("\n\n> {original}: {}", quoted.trim().replace('\n', "\n> "));
+    }
+    let title = [own, quoted, author].map(headline);
+    let photo = (p["attachmentType"] == "photo").then(|| &p["photoURL"]);
+    let album = p["albumPhotoURLs"].as_array().into_iter().flatten();
+    let images = photo.into_iter().chain(album).filter(|i| i.is_string());
+    let images = images.map(|i| json!({ "type": "image", "url": i }));
+    Some(Record {
+        topic: SearchTopic::Post,
+        title: title.into_iter().find(|t| !t.is_empty())?,
+        url: url.to_string(),
+        text: text.trim().to_owned(),
+        published_date: Some(unix(&p["createdTime"])?),
+        fields: fields([
+            ("author", author.into()),
+            ("author_url", url.as_str().into()),
+            ("original_author", original.into()),
+            ("likes", p["reactionCount"].clone()),
+            ("comments", p["commentCount"].clone()),
+            ("shares", p["shareCount"].clone()),
+            ("media", images.collect::<Vec<_>>().into()),
+        ]),
+        ..Record::default()
+    })
+}
+
+/// Joins the posts of the plugin to those of the page, which know their address, newest first.
+fn add(out: &mut Vec<Record>, plugin: &Value, url: &Url) {
+    let author = out[0].title.clone();
+    let posts = plugin["timelinePosts"].as_array().into_iter().flatten();
+    for new in posts.filter_map(|p| post(p, &author, url)) {
+        let mut old = out.iter_mut();
+        match old.find(|old| old.published_date == new.published_date) {
+            Some(same) => same.fields.extend(new.fields),
+            None => out.push(new),
+        }
+    }
+    out[1..].sort_by(|a, b| b.published_date.cmp(&a.published_date));
+}
+
 #[async_trait]
 impl Source for Facebook {
     fn name(&self) -> &'static str {
@@ -131,17 +221,31 @@ impl Source for Facebook {
     async fn read(
         &self,
         url: &Url,
-        _: Option<usize>,
+        limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
-        let direct = read_page(&page(http, url.clone()).await?, url);
-        if !matches!(&direct, Err(e) if e.code == ErrorCode::LoginRequired) {
-            return direct;
+        let name = name(url).ok_or_else(|| SondeError::invalid("not a page"))?;
+        let whole = async {
+            let direct = read_page(&page(http, url.clone()).await?, url);
+            if !matches!(&direct, Err(e) if e.code == ErrorCode::LoginRequired) {
+                return direct;
+            }
+            // After a few pages, Facebook asks an address for a login. Others still see the page.
+            let mut again = FetchRequest::new(url.clone());
+            again.via_fallback = true;
+            read_page(&send(http, again).await?, url)
+        };
+        let (whole, plugin) = join!(whole, plugin(http, name));
+        let mut out = match (whole, &plugin) {
+            (Err(_), Ok(plugin)) => vec![account(plugin, url)],
+            (whole, _) => whole?,
+        };
+        match &plugin {
+            Ok(plugin) => add(&mut out, plugin, url),
+            Err(e) => tracing::debug!(code = %e.code, "no plugin"),
         }
-        // After a few pages, Facebook asks an address for a login. Others still see the page.
-        let mut again = FetchRequest::new(url.clone());
-        again.via_fallback = true;
-        read_page(&send(http, again).await?, url)
+        out[0].cut = limit.is_some_and(|n| n >= out.len());
+        Ok(out)
     }
 }
 
@@ -170,5 +274,43 @@ mod tests {
         let login = read_page("<title>Log in</title>", &url).unwrap_err();
         assert_eq!(login.code, ErrorCode::LoginRequired);
         assert!(!Facebook.reads(&Url::parse("https://www.facebook.com/groups").unwrap()));
+    }
+
+    const PLUGIN: &str = include_str!("../fixtures/facebook_plugin.html");
+
+    #[test]
+    fn the_plugin_adds_posts_and_counts() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        let plugin = embedded(PLUGIN).unwrap();
+        let mut got = read_page(PAGE, &url).unwrap();
+        // The page knows the address of its post, and here its date too.
+        add(&mut got, &plugin, &url);
+        let day = |r: &Record| r.published_date.as_deref().unwrap_or_default()[..10].to_owned();
+        let days: Vec<_> = got[1..].iter().map(day).collect();
+        assert_eq!(days, ["2026-12-28", "2026-12-27", "2025-03-31"]);
+        assert_eq!(got[1].text, "> Example Labs: One\n> \n> two");
+        assert_eq!(got[1].fields["original_author"], "Example Labs");
+        assert_eq!(
+            got[2].url,
+            "https://www.facebook.com/reel/1744067533976152/"
+        );
+        assert_eq!(got[2].fields["likes"], 104);
+        // Neither an address nor a count is made up.
+        assert_eq!(got[3].url, url.as_str());
+        assert_eq!(got[3].title, "Example | Munich");
+        assert!(!got[3].fields.contains_key("comments"));
+        assert_eq!(got[3].fields["media"][0]["url"], "https://a.example/1.jpg");
+    }
+
+    #[test]
+    fn the_plugin_stands_in_for_a_page_behind_a_login() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        let got = account(&embedded(PLUGIN).unwrap(), &url);
+        assert_eq!(
+            (got.title.as_str(), got.text.as_str()),
+            ("Example | Munich", "Makes “examples”.")
+        );
+        assert_eq!(got.fields["followers"], 1_700_000);
+        assert!(embedded("<script>{\"props\":{}}</script>").is_none());
     }
 }

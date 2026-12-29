@@ -1,17 +1,19 @@
-//! Public TikTok profiles, videos with their captions, and popular videos of a hashtag, from
-//! the data in its pages and the list that its page for creators asks for.
+//! Public TikTok profiles, videos with their captions and comments, and popular videos of a
+//! hashtag, from the data in its pages and the lists that its own pages ask for.
 //!
-//! What to ask and where the fields are was read from yt-dlp; see THIRD_PARTY.md.
+//! What to ask and where the fields are was read from yt-dlp and, for the comments, from
+//! last30days; see THIRD_PARTY.md.
 
 use crate::embedded::{find, first, headline, host, json_after, path, send, unix, upstream};
 use crate::web::{self, fields, text as str_at};
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream, try_join};
 use serde_json::{Value, json};
 use sonde_proto::{
     BrowserProfile, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError,
     SondeResult, Source, Url, Utc, async_trait,
 };
 use std::time::{Duration, Instant};
+use tokio::time::timeout;
 
 /// Longer lists end here, so that a part arrives before the caller gives up.
 const PATIENCE: Duration = Duration::from_secs(12);
@@ -40,9 +42,13 @@ fn target(url: &Url) -> Option<Target<'_>> {
 
 /// Asked as Firefox: TikTok turns our Chrome away from the pages of videos.
 async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
+    within(8_000, http, url).await
+}
+
+async fn within(timeout_ms: u64, http: &dyn Fetcher, url: Url) -> SondeResult<String> {
     let mut req = FetchRequest::new(url);
     req.profile = BrowserProfile::Firefox151;
-    req.timeout_ms = 8_000;
+    req.timeout_ms = timeout_ms;
     send(http, req).await
 }
 
@@ -252,12 +258,7 @@ fn captions(item: &Value) -> Option<(&str, Url)> {
     ))
 }
 
-async fn watch(
-    http: &dyn Fetcher,
-    url: Url,
-    id: Option<&str>,
-    limit: Option<usize>,
-) -> SondeResult<Vec<Record>> {
+async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Record> {
     let item = load(http, url, id).await?;
     let mut record = video(&item).ok_or_else(|| upstream("the video names no author"))?;
     if let Some((language, url)) = captions(&item) {
@@ -269,10 +270,111 @@ async fn watch(
             Err(e) => tracing::debug!(code = %e.code, "no transcript"),
         }
     }
-    // Visitors see how many comments there are, but not the comments.
-    record.cut = limit.is_some_and(|n| n > 0)
-        && record.fields.get("comments").and_then(Value::as_u64) > Some(0);
-    Ok(vec![record])
+    Ok(record)
+}
+
+fn comment(video: &str, c: &Value) -> Record {
+    let handle = str_at(c, "/user/unique_id");
+    let name = str_at(c, "/user/nickname");
+    let text = str_at(c, "/text");
+    Record {
+        topic: SearchTopic::Post,
+        title: format!("{name}: {}", headline(text)),
+        // As in the links that TikTok makes for sharing a comment.
+        url: format!("{video}?share_comment_id={}", str_at(c, "/cid")),
+        text: text.to_owned(),
+        published_date: unix(&c["create_time"]),
+        fields: fields([
+            ("parent_url", video.into()),
+            ("author", name.into()),
+            ("handle", handle.into()),
+            ("author_url", home(handle).into()),
+            ("likes", c["digg_count"].clone()),
+            ("replies", c["reply_comment_total"].clone()),
+        ]),
+        ..Record::default()
+    }
+}
+
+/// Adds to `all` in TikTok's order until there are `wanted`. The video waits for the answers,
+/// so none may take long.
+async fn comments(
+    http: &dyn Fetcher,
+    id: &str,
+    wanted: usize,
+    all: &mut Vec<Value>,
+) -> SondeResult<()> {
+    let (mut cursor, mut empty) = (0, 0);
+    while all.len() < wanted {
+        let query = [
+            ("aid", "1988"),
+            ("aweme_id", id),
+            ("count", "50"),
+            ("cursor", &cursor.to_string()),
+        ];
+        let url = web::with_query("https://www.tiktok.com/api/comment/list/", &query)?;
+        let mut list = web::parse(within(3_000, http, url).await?.as_bytes())?;
+        if list["status_code"] != 0 {
+            return Err(upstream("TikTok refuses the comments"));
+        }
+        cursor += 50;
+        // Somewhere in the middle TikTok says that this was all, or has an empty page. The next
+        // one goes on, so only two without any are the end.
+        match list["comments"].take() {
+            Value::Array(mut page) if !page.is_empty() => {
+                page.retain(|new| all.iter().all(|old| old["cid"] != new["cid"]));
+                all.append(&mut page);
+                empty = 0;
+            }
+            _ => empty += 1,
+        }
+        if empty == 2 || list["total"].as_u64() <= Some(cursor) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The video, then as many comments as wanted.
+async fn thread(
+    http: &dyn Fetcher,
+    url: Url,
+    id: Option<&str>,
+    limit: Option<usize>,
+) -> SondeResult<Vec<Record>> {
+    let started = Instant::now();
+    let wanted = limit.unwrap_or(0);
+    let mut said = Vec::new();
+    let mut ask = async |id: &str| {
+        let left = PATIENCE.saturating_sub(started.elapsed());
+        let asked = timeout(left, comments(http, id, wanted, &mut said)).await;
+        asked.unwrap_or_else(|_| Err(SondeError::timeout("comments", PATIENCE.as_millis() as u64)))
+    };
+    let video = watch(http, url, id);
+    let (mut record, asked) = match id {
+        Some(id) => try_join!(video, async { Ok(ask(id).await) })?,
+        // Only the page tells which video a short link means.
+        None => {
+            let record = video.await?;
+            let id = record.url.rsplit('/').next().unwrap_or_default();
+            let asked = ask(id).await;
+            (record, asked)
+        }
+    };
+    let said: Vec<_> = said.iter().map(|c| comment(&record.url, c)).collect();
+    match asked {
+        Err(e) if said.is_empty() => {
+            record.text += &format!("\n\n## Comments\n\nNot loaded: {}.", e.message);
+        }
+        _ => {
+            let count = record.fields.get("comments").and_then(Value::as_u64);
+            let replies = said.iter().filter_map(|c| c.fields.get("replies"));
+            let replies: u64 = replies.filter_map(Value::as_u64).sum();
+            let known = replies + said.len() as u64;
+            record.cut = wanted > 0 && count > Some(known);
+        }
+    }
+    Ok([record].into_iter().chain(said).collect())
 }
 
 /// About ten popular videos, which is all that visitors see of a hashtag, and what is known
@@ -355,8 +457,8 @@ impl Source for TikTok {
                     embedded_profile(&data).ok_or(e)
                 }
             },
-            Some(Target::Video(id)) => watch(http, url.clone(), Some(id), limit).await,
-            Some(Target::Short) => watch(http, url.clone(), None, limit).await,
+            Some(Target::Video(id)) => thread(http, url.clone(), Some(id), limit).await,
+            Some(Target::Short) => thread(http, url.clone(), None, limit).await,
             Some(Target::Tag(tag)) => hashtag(http, tag, limit).await,
             None => Err(SondeError::invalid("not a profile, video or hashtag")),
         }
@@ -373,6 +475,8 @@ impl Source for TikTok {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonde_proto::mock::MockRuntime;
+    use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList, SondeRuntime};
 
     #[test]
     fn an_account_with_exact_numbers() {
@@ -455,5 +559,82 @@ mod tests {
         );
         assert_eq!(ask("71")[0].fields["likes"], 5);
         assert!(ask("72").is_empty());
+    }
+
+    /// A video with three comments, one of them on two pages with an empty one in between, and an
+    /// answer to one. Or its comments never come.
+    struct Site(MockRuntime, bool);
+
+    #[async_trait]
+    impl Fetcher for Site {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let query = req.url.query().unwrap_or_default().to_owned();
+            let said = |id: &str| {
+                json!({ "cid": id, "text": "Nice\none", "create_time": 1_564_234_400,
+                "digg_count": 4, "reply_comment_total": i32::from(id == "1"),
+                "user": { "unique_id": "bob", "nickname": "Bob" } })
+            };
+            let body = match query.contains("aweme_id=71") {
+                true if self.1 => {
+                    tokio::time::sleep(Duration::from_millis(req.timeout_ms)).await;
+                    return Err(SondeError::timeout("fetch", req.timeout_ms));
+                }
+                true => {
+                    let page = match query.rsplit('=').next() {
+                        Some("0") => vec![said("1"), said("2")],
+                        Some("50") => Vec::new(),
+                        _ => vec![said("2"), said("3")],
+                    };
+                    json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
+                }
+                false => json!({ "itemStruct": { "id": "71", "desc": "One",
+                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } }),
+            };
+            let mut got = self.0.fetcher().fetch(req).await?;
+            got.body = match query.is_empty() {
+                true => {
+                    format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\">{body}</script>")
+                }
+                false => body.to_string(),
+            }
+            .into();
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    async fn read(url: &str, limit: Option<usize>, stalled: bool) -> Vec<Record> {
+        let site = Site(MockRuntime::default(), stalled);
+        let url = Url::parse(url).unwrap();
+        TikTok.read(&url, limit, &site).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_video_with_the_comments_asked_for() {
+        let url = "https://www.tiktok.com/@ada/video/71";
+        let got = read(url, Some(10), false).await;
+        assert_eq!((got.len(), got[0].cut), (4, false));
+        assert_eq!(got[1].title, "Bob: Nice");
+        assert_eq!(got[1].url, format!("{url}?share_comment_id=1"));
+        let time = got[1].published_date.as_deref();
+        assert_eq!(time, Some("2019-07-27T13:33:20Z"));
+        assert_eq!(got[1].fields["parent_url"], url);
+        assert_eq!(got[1].fields["replies"], 1);
+        let few = read("https://vm.tiktok.com/abc", Some(1), false).await;
+        assert_eq!((few.len(), few[0].cut), (3, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_video_does_not_need_its_comments() {
+        let url = "https://www.tiktok.com/@ada/video/71";
+        let started = tokio::time::Instant::now();
+        assert_eq!(read(url, None, true).await.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(1), "not even asked");
+        let got = read(url, Some(10), true).await;
+        assert!(got[0].text.contains("## Comments\n\nNot loaded: "));
+        assert_eq!((got.len(), got[0].cut), (1, false));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

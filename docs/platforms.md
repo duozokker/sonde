@@ -20,9 +20,9 @@ refused the direct request, or where the last column says so.
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
 | Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
 | TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
-| TikTok | video, photos | Caption, exact time, views, likes, shares, number of comments, transcript where the video has captions | 10 of 10 | not needed | 0.7 s | Page data |
+| TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, number of comments and as many of them as `--max-items` says | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
-| Facebook | page | Intro, website, followers, 1 post | 0 of 3 | 3 of 3 | 2.7 s | Page data. After some pages an address is asked to log in, then the proxy |
+| Facebook | page | Intro, website, followers, 5 to 9 posts with exact time, likes, comments and shares. Some pages show only posts from years ago. Most posts have the address of the page, because Facebook does not tell theirs | 3 of 3, followers rounded, no website | 3 of 3 | 2.7 s | Page data and the plugin for other sites. After some pages an address is asked to log in, then the proxy |
 | Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
 | Threads | post | Text, exact time, likes, images and video, about 20 replies | 11 of 11 | 3 of 3 | 1.2 s | Page data |
 | Bluesky | profile, post | 20 posts, or as many as `--max-items` says, or a post with its replies | 3 of 3 | 3 of 3 | 0.3 s | Public API |
@@ -45,7 +45,8 @@ first a stalling proxy left up to 6 of 50 videos in 3 of 15 lists with only the 
 people were refused after many reads. X and Reddit were read twice as well, the second time half
 an hour later. X profiles were compared with the page in a browser, posts and replies with the
 embed text, archived Reddit posts with what Reddit says of them now: 31 of 33 are the same, 2
-were deleted since. Three pages per row, as for the others, are few, and platforms change
+were deleted since. The comments of TikTok and the posts of Facebook were added a day later and
+read from three pages each, without a proxy. Three pages per row, as for the others, are few, and platforms change
 without notice. Measure again with `SONDE_URL=http://127.0.0.1:7317 bench/platforms/check.sh`,
 which asks for profile, posts, post, comments, search, transcript and reviews of each platform
 in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platforms/pages.txt).
@@ -92,9 +93,9 @@ signed in, or hand a session to a person who signs in. `refused` means that the 
 away the address of the server.
 
 Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
-private profiles everywhere, some public Threads profiles, the texts of TikTok comments, the
-latest posts of an Instagram hashtag, Facebook groups and older posts. TikTok lists the latest
-videos of a hashtag only after a captcha.
+private profiles everywhere, some public Threads profiles, the latest posts of an Instagram
+hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only
+after a captcha.
 
 ## Terms and personal data
 
