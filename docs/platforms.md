@@ -64,8 +64,9 @@ the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
 `sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
 `https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
-4 s, and none comes twice. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
-needs Chromium, because a script challenge guards everything else.
+4 s, and none comes twice. A line below the text says when Google has more than came. Trustpilot
+shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it needs Chromium,
+because a script challenge guards everything else.
 
 ## Posts of an X account
 
@@ -79,6 +80,8 @@ leaves out:
   and reposts are `missing`. X also hands out about 100 popular posts of such an account, from all
   years. Sonde leaves them out, because they would pass for the newest.
 
+When X refuses in the middle, `missing` names `older posts` or `newest posts` too.
+
 ## Search posts
 
 `sonde search "sourdough starter" --topic post` asks these sources at once. Tested with 12
@@ -87,7 +90,7 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Exact time, likes, comments and description of every hit with the proxy, else the day. `time_range` holds |
+| YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
 | Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
@@ -131,7 +134,7 @@ An address that asked much gets no answer to its queries for a while. Sonde then
 itself, which carries the same data: a post keeps its time, media and first comments, a profile its
 biography and the number it follows. Only the list of posts is shorter, with the 6 newest that the
 embed page shows. An answer that has less than usual says so in `missing`, for example
-`older posts`. Without `--max-items` a profile comes with 6 posts, because each one is a request.
+`older posts` or `comments`. Without `--max-items` a profile comes with 6 posts, because each one is a request.
 
 A profile page may send the address of a server to the login form, and then needs the proxy. The
 page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
