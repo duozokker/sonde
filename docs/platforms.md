@@ -84,6 +84,13 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## LinkedIn posts
+
+A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
+without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
+2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
+the right one may be close: `company/lego-group`, not `company/the-lego-group`.
+
 ## When only a login helps
 
 Sonde says so instead of returning the login form: the scrape has the challenge
