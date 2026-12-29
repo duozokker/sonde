@@ -74,6 +74,13 @@ fn channel_page() -> Value {
     })
 }
 
+/// Longer than an excerpt.
+const LONG: &str = "In full: The channel explains here at length what the video shows, who \
+    helped to make it, which music is heard in it, where the pictures come from, when the next \
+    one appears and where to write to when something in it is wrong. Below that stand the \
+    chapters, the sources, the licence and a word of thanks to everybody who watched until \
+    the very end.\n\nSecond paragraph.";
+
 const FEED: &str = r#"<feed><entry><yt:videoId>aaaaaaaaaa1</yt:videoId><title>As &amp; written</title>
     <published>2026-12-23T20:00:01+00:00</published><media:description>Two
 lines</media:description><media:starRating count="12" average="5.00"/>
@@ -91,7 +98,14 @@ impl Fetcher for Site {
         let body = match req.url.path().rsplit('/').next().unwrap() {
             "videos.xml" => FEED.to_owned(),
             "captions" => r#"<p t="1" d="2">All right</p>"#.to_owned(),
-            "resolve_url" => json!({ "endpoint": { "browseEndpoint": { "browseId": "UC1" } } }).to_string(),
+            "resolve_url" => match str_at(&asked, "/url") {
+                "https://www.youtube.com/@brand/videos" => json!({ "endpoint": { "urlEndpoint": {
+                    "url": "https://www.youtube.com/user/brand/custom/videos" } } }),
+                "https://www.youtube.com/user/brand/videos" | "https://www.youtube.com/@example/videos" => {
+                    json!({ "endpoint": { "browseEndpoint": { "browseId": "UC1" } } })
+                }
+                other => panic!("{other}"),
+            }.to_string(),
             "player" if !self.proxy => {
                 json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "not a bot" } }).to_string()
             }
@@ -104,8 +118,12 @@ impl Fetcher for Site {
                     "ownerProfileUrl": "http://www.youtube.com/@example",
                 } },
                 "videoDetails": { "title": "Original", "author": "Example Channel",
-                    "shortDescription": "In full.", "lengthSeconds": "1120", "isLiveContent": false },
+                    "shortDescription": LONG, "lengthSeconds": "1120", "isLiveContent": false },
             }).to_string(),
+            "search" => json!({ "videoRenderer": {
+                "videoId": "aaaaaaaaaa1", "title": { "simpleText": "Found" },
+                "detailedMetadataSnippets": [{ "snippetText": { "simpleText": "In fu…" } }],
+            } }).to_string(),
             "next" if token.is_empty() => page_of(id).to_string(),
             "next" if req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT) => {
                 json!({ "countText": { "simpleText": "9,886 Comments" } }).to_string()
@@ -151,7 +169,7 @@ async fn a_video_with_transcript_and_comments() {
     assert_eq!(got[0].title, "Original");
     assert_eq!(
         got[0].text,
-        "In full.\n\n## Chapters\n\n- 0:00 Introduction\n\n## Transcript\n\nAll right"
+        format!("{LONG}\n\n## Chapters\n\n- 0:00 Introduction\n\n## Transcript\n\nAll right")
     );
     assert_eq!(
         got[0].published_date.as_deref(),
@@ -162,8 +180,8 @@ async fn a_video_with_transcript_and_comments() {
         (&json!(576_446), &json!(9886))
     );
     assert_eq!(
-        (&said["duration_s"], &said["transcript"]),
-        (&json!(1120), &json!("en"))
+        (&said["duration_s"], &said["transcript"], &said["lang"]),
+        (&json!(1120), &json!("en"), &json!("en"))
     );
     assert_eq!(
         (&said["handle"], &said["followers"]),
@@ -262,9 +280,20 @@ async fn a_channel_and_its_videos() {
         assert_eq!(video.fields["comments"], 9886);
     }
     assert_eq!(got[3].url, "https://www.youtube.com/watch?v=aaaaaaaaaa3");
+    let brand = read("https://www.youtube.com/@brand", Some(3), true).await;
+    assert_eq!(brand, got);
     let day = read("https://www.youtube.com/@example", Some(3), false).await;
     assert_eq!(day[3].published_date.as_deref(), Some("2017-10-05"));
     assert_eq!(day[3].fields.get("age"), None);
+}
+
+#[tokio::test]
+async fn hits_of_a_search_are_described_in_full() {
+    let req = SearchRequest::new("example");
+    let got = YouTube.find(&req, &Site { proxy: true }).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, LONG);
+    assert_eq!(got[0].fields["comments"], 9886);
 }
 
 #[test]
@@ -281,15 +310,78 @@ fn the_first_comments_are_asked_for_like_the_page_does() {
 fn captions_become_one_text() {
     let xml = r#"<timedtext format="3"><body><p t="1" d="2">All right,
 in front</p><p t="3"></p><p t="4"><s>it&#39;s</s><s t="9"> long</s></p></body></timedtext>"#;
-    assert_eq!(spoken(xml), "All right, in front it's long");
-    let track = |lang: &str, kind: &str| json!({ "languageCode": lang, "kind": kind });
-    let tracks = json!([track("ar", ""), track("en", "asr"), track("en", "")]);
-    assert_eq!(pick(&tracks).unwrap(), &track("en", ""));
+    assert_eq!(words(xml), "All right, in front it's long");
+}
+
+/// A player with these tracks, `*` before the automatic ones, and these audios.
+fn player(tracks: &[&str], audios: &[&str], shown: Option<u64>, about: &str) -> Value {
+    let name = |code: &str| match &code[..2] {
+        "ar" => "Arabic",
+        "de" => "German",
+        "en" => "English",
+        _ => "Spanish (Spain)",
+    };
+    let tracks = tracks.iter().map(|t| match t.strip_prefix('*') {
+        Some(code) => {
+            json!({ "languageCode": code, "kind": "asr", "name": { "simpleText": name(code) } })
+        }
+        None => json!({ "languageCode": t, "name": { "runs": [{ "text": name(t) }] } }),
+    });
+    let audio = |id: &&str| json!({ "audioTrackId": id, "defaultCaptionTrackIndex": shown });
+    json!({
+        "captions": { "playerCaptionsTracklistRenderer": {
+            "captionTracks": tracks.collect::<Vec<_>>(),
+            "audioTracks": audios.iter().map(audio).collect::<Vec<_>>(),
+        } },
+        "videoDetails": { "title": "Example", "shortDescription": about },
+    })
+}
+
+#[test]
+fn captions_are_in_the_language_of_the_video() {
+    let picked = |tracks: &[&str], audios: &[&str], shown, about: &str| {
+        let player = player(tracks, audios, shown, about);
+        let (track, spoken) = pick(&player)?;
+        let kind = if track["kind"] == "asr" { "*" } else { "" };
+        Some((format!("{kind}{}", code(track)), spoken.map(str::to_owned)))
+    };
+    let is = |track: &str, spoken: &str| {
+        let spoken = Some(spoken.to_owned()).filter(|s| !s.is_empty());
+        Some((track.to_owned(), spoken))
+    };
+    // Dubbed by a machine, with automatic captions for each dub.
+    let dubs = ["ar.10", "de-DE.10", "en-US.4"];
+    let all = ["*ar", "*de", "en", "*en"];
+    assert_eq!(picked(&all, &dubs, None, ""), is("en", "en-US"));
     assert_eq!(
-        pick(&json!([track("en", "asr"), track("de", "")])).unwrap()["kind"],
-        "asr"
+        picked(&all[..2], &["en-US.10", "de-DE.4"], None, ""),
+        is("*de", "de-DE")
     );
-    assert!(pick(&json!([])).is_none());
+    // One audio: the automatic captions tell.
+    assert_eq!(
+        picked(&["ar", "en", "*de", "de-AT"], &[], Some(1), ""),
+        is("de-AT", "de")
+    );
+    assert_eq!(
+        picked(&["es", "es-ES", "*es-ES"], &[], None, ""),
+        is("es-ES", "es-ES")
+    );
+    // Only people wrote captions, so nobody tells: the owner's words, then what YouTube shows.
+    let about = "Una charla sobre cómo hablar en público: comunica, conecta y hazte recordar \
+        con las palabras de siempre. Más en https://www.example.com/the/english/page #english";
+    assert_eq!(
+        picked(&["ar", "en", "es"], &[""], Some(1), about),
+        is("es", "")
+    );
+    assert_eq!(picked(&["ar", "en"], &[""], Some(1), about), is("en", ""));
+    assert_eq!(picked(&["ar", "en"], &[""], None, ""), is("ar", ""));
+    // Nothing in the language of the video: what people wrote before what a machine heard.
+    assert_eq!(picked(&["*ar", "de"], &["en.4"], None, ""), is("de", "en"));
+    assert_eq!(
+        picked(&["*ar", "*de"], &["en.4"], None, ""),
+        is("*ar", "en")
+    );
+    assert_eq!(picked(&[], &[], None, ""), None);
 }
 
 #[test]
