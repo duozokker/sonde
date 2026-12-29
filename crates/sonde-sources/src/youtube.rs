@@ -48,8 +48,9 @@ const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItems
 const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
     isShortsEligible,ownerProfileUrl),videoDetails(title,author,shortDescription,lengthSeconds,\
     isLiveContent)";
-const CAPTIONS: &str = "playabilityStatus(status,reason),\
-    captions.playerCaptionsTracklistRenderer.captionTracks(baseUrl,languageCode,kind)";
+const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(title,shortDescription),\
+    captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
+    audioTracks(audioTrackId,defaultCaptionTrackIndex))";
 
 pub(crate) struct YouTube;
 
@@ -261,10 +262,18 @@ fn chapters(data: &Value) -> String {
     }
 }
 
-/// Language and text of what is said, made by people if there are any.
-async fn captions(id: &str, http: &dyn Fetcher) -> SondeResult<Option<(String, String)>> {
+/// What is said in a video.
+struct Transcript {
+    /// The language of `text`.
+    language: String,
+    /// The language of the video, where YouTube tells it.
+    spoken: Option<String>,
+    text: String,
+}
+
+async fn captions(id: &str, http: &dyn Fetcher) -> SondeResult<Option<Transcript>> {
     let answer = ask(http, "player", CAPTIONS, json!({ "videoId": id })).await?;
-    let Some(track) = pick(first(&answer, "captionTracks")) else {
+    let Some((track, spoken)) = pick(&answer) else {
         return match str_at(&answer, "/playabilityStatus/status") {
             "LOGIN_REQUIRED" => Err(upstream(
                 match str_at(&answer, "/playabilityStatus/reason") {
@@ -278,24 +287,70 @@ async fn captions(id: &str, http: &dyn Fetcher) -> SondeResult<Option<(String, S
         };
     };
     let text = page(http, web::url(str_at(track, "/baseUrl"))?).await?;
-    Ok(Some((
-        str_at(track, "/languageCode").to_owned(),
-        spoken(&text),
-    )))
+    Ok(Some(Transcript {
+        language: code(track).to_owned(),
+        spoken: spoken.map(str::to_owned),
+        text: words(&text),
+    }))
 }
 
-/// The automatic captions tell which language is spoken. People wrote better ones.
-fn pick(tracks: &Value) -> Option<&Value> {
-    let tracks = tracks.as_array()?;
-    let automatic = tracks.iter().find(|t| t["kind"] == "asr");
-    let written = tracks.iter().find(|t| {
-        t["kind"] != "asr" && automatic.is_none_or(|a| a["languageCode"] == t["languageCode"])
+fn code(track: &Value) -> &str {
+    str_at(track, "/languageCode")
+}
+
+/// The captions to read, and the language of the video where YouTube tells it. Best are
+/// those in that language that people wrote, then automatic ones, then other languages.
+fn pick(player: &Value) -> Option<(&Value, Option<&str>)> {
+    let tracks = first(player, "captionTracks").as_array()?;
+    let automatic = |t: &Value| t["kind"] == "asr";
+    let audio = first(player, "audioTracks");
+    // `en-US.4` is the original, `es.3` was dubbed by people and `ar.10` by a machine. Each
+    // dub has automatic captions too, and the list is in the order of the alphabet.
+    let mut audios = find(audio, "audioTrackId").into_iter();
+    let original = audios.find_map(|id| id.as_str()?.strip_suffix(".4"));
+    let mut heard = tracks.iter().filter(|t| automatic(t)).map(code);
+    let only = heard.next().filter(|_| heard.next().is_none());
+    let spoken = original.or(only);
+    let base = |code: &str| code.split('-').next().map(str::to_owned);
+    let best = spoken.and_then(|spoken| {
+        let same = tracks.iter().filter(|t| base(code(t)) == base(spoken));
+        same.min_by_key(|t| (automatic(t), code(t) != spoken))
     });
-    written.or(automatic).or(tracks.first())
+    let written = || tracks.iter().filter(|t| !automatic(t));
+    // Nothing else tells what is spoken when people wrote all captions. Owners mostly describe
+    // a video in its language.
+    let described = || {
+        let language = described_in(&player["videoDetails"])?;
+        written().find(|t| label(&t["name"]).starts_with(language))
+    };
+    let shown = || {
+        let shown = first(audio, "defaultCaptionTrackIndex").as_u64()?;
+        let track = tracks.get(usize::try_from(shown).ok()?)?;
+        (!automatic(track)).then_some(track)
+    };
+    let track = best
+        .or_else(described)
+        .or_else(shown)
+        .or_else(|| written().next())
+        .or(tracks.first())?;
+    Some((track, spoken))
+}
+
+/// The English name of the language in which the owner describes a video.
+fn described_in(about: &Value) -> Option<&'static str> {
+    let text = [str_at(about, "/title"), str_at(about, "/shortDescription")].join(" ");
+    let plain = |w: &&str| !w.contains(['/', '@', '#']);
+    let text: Vec<_> = text.split_whitespace().filter(plain).collect();
+    let found = whatlang::detect(&text.join(" ")).filter(whatlang::Info::is_reliable)?;
+    Some(match found.lang() {
+        whatlang::Lang::Cmn => "Chinese",
+        whatlang::Lang::Nob => "Norwegian",
+        other => other.eng_name(),
+    })
 }
 
 /// `<p t="1200" d="2160">All right</p>` line by line, as one text.
-fn spoken(captions: &str) -> String {
+fn words(captions: &str) -> String {
     let lines = captions.split("<p ").skip(1).filter_map(|p| {
         let line = p.split_once('>')?.1.split("</p>").next()?;
         let line = plain(line);
@@ -372,9 +427,12 @@ async fn read_video(id: &str, limit: usize, http: &dyn Fetcher) -> SondeResult<V
     detail(&mut record, &player.unwrap_or_default());
     record.text += &chapters(&page);
     match captions {
-        Ok(Some((language, words))) => {
-            record.text += &format!("\n\n## Transcript\n\n{words}");
-            record.fields.insert("transcript".into(), language.into());
+        Ok(Some(said)) => {
+            record.text += &format!("\n\n## Transcript\n\n{}", said.text);
+            record.fields.extend(fields([
+                ("transcript", said.language.into()),
+                ("lang", said.spoken.into()),
+            ]));
         }
         Ok(None) => {}
         // The reader should not take a refusal for a silent video.
@@ -563,8 +621,8 @@ async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
     }
 }
 
-/// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
-async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
+/// Exact times, likes, lengths and the number of comments for videos of a list.
+async fn complete(records: &mut [Record], http: &dyn Fetcher) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
@@ -586,12 +644,7 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 let page = ask(http, "next", WATCH, about).await.unwrap_or_default();
                 (player, video(&id, &page).ok())
             };
-            let count = async {
-                match counted {
-                    true => comments(&id, 0, http).await.unwrap_or_default().0,
-                    false => None,
-                }
-            };
+            let count = async { comments(&id, 0, http).await.unwrap_or_default().0 };
             futures_util::join!(details, count)
         }
     };
@@ -643,13 +696,13 @@ async fn read_channel(
     if !address.ends_with(tab) {
         address += &format!("/{tab}");
     }
-    let found = ask(
-        http,
-        "navigation/resolve_url",
-        "",
-        json!({ "url": address }),
-    )
-    .await?;
+    let resolve = |url: String| ask(http, "navigation/resolve_url", "", json!({ "url": url }));
+    let mut found = resolve(address).await?;
+    // Brands may have a front page of their own, `/user/NAME/custom`, below which are the tabs.
+    if let Some(to) = found.pointer("/endpoint/urlEndpoint/url") {
+        let to = to.as_str().unwrap_or_default().replace("/custom", "");
+        found = resolve(to).await?;
+    }
     let found = &found["endpoint"]["browseEndpoint"];
     let id = str_at(found, "/browseId");
     if !id.starts_with("UC") {
@@ -726,7 +779,7 @@ async fn read_channel(
     }
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, http).await;
     }
     out.extend(videos);
     Ok(out)
@@ -788,7 +841,7 @@ async fn read_list(
     };
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, http).await;
     }
     let head = Record {
         title: title.to_owned(),
@@ -828,15 +881,12 @@ impl Source for YouTube {
         let wanted = req.max_results.min(100);
         let (mut found, _) = all("search", &start, wanted, http).await?;
         found.truncate(wanted);
-        complete(&mut found, false, http).await;
+        complete(&mut found, http).await;
         // The filter is generous: "today" goes back two days.
         let since = req.time_range.and_then(|r| {
             let since = Utc::now().timestamp() - i64::from(web::days(r)) * 86_400;
             crate::embedded::unix(&since.into())
         });
-        for r in &mut found {
-            r.text = web::excerpt(&r.text, &req.query);
-        }
         found.retain(|r| r.published_date.is_none() || r.published_date >= since);
         Ok(found)
     }

@@ -84,6 +84,15 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## Transcripts
+
+A YouTube transcript is in the language of the video: the captions that people wrote, else the
+automatic ones. `transcript` names its language and `lang` the one spoken, so the two differ
+where a video has captions only in others. YouTube dubs many videos by machine and lists captions
+for every dub; these come last. Where people wrote all captions, YouTube does not say what is
+spoken. Then the owner's description decides, `lang` is missing, and a song described in another
+language may come with a translation. Sonde never asks YouTube to translate captions.
+
 ## When only a login helps
 
 Sonde says so instead of returning the login form: the scrape has the challenge
