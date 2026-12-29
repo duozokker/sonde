@@ -2,7 +2,8 @@
 //!
 //! Asks the queries of the web app with the anonymous guest token that X hands to every
 //! visitor. Visitors get three replies to a post, and of about half the accounts only the
-//! five newest posts. Search and hashtags need an account. When X changes its queries, a post
+//! five newest posts. No list holds what an account replied to others, so the answer names
+//! what is missing. Search and hashtags need an account. When X changes its queries, a post
 //! still comes from the official endpoint for embedding, without counts.
 
 use crate::embedded::{date, find, first, headline, host, path, prose, unix, upstream};
@@ -133,7 +134,7 @@ impl X {
     ) -> SondeResult<Vec<Record>> {
         let user = self.ask(http, USER, json!({ "screen_name": name })).await?;
         let user = &user["data"]["user"]["result"];
-        let about = profile(user)?;
+        let mut about = profile(user)?;
         let private = user["legacy"]["protected"] == true;
         if private || limit == Some(0) {
             return Ok(vec![Record {
@@ -175,6 +176,14 @@ impl X {
         posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
         let more = user["legacy"]["statuses_count"].as_u64() > Some(posts.len() as u64);
         let cut = more && (popular || !all);
+        if more {
+            let missing: &[&str] = match (popular, all) {
+                (true, _) => &["older posts", "replies", "reposts"],
+                (_, true) => &["replies to others"],
+                (_, false) => &["older posts", "replies to others"],
+            };
+            about.fields.insert("missing".into(), json!(missing));
+        }
         Ok(std::iter::once(Record { cut, ..about })
             .chain(posts)
             .collect())
@@ -690,11 +699,18 @@ mod tests {
         let got = read(4, Some(3)).await;
         assert_eq!(ids(&got), ["0", "1", "2"]);
         assert!(!got[0].cut);
+        assert_eq!(got[0].fields["missing"], json!(["replies to others"]));
         assert_eq!(ids(&read(4, None).await), ["0"]);
         let popular = read(1, Some(3)).await;
         assert_eq!(ids(&popular), ["70"], "popular posts are not the newest");
         assert!(popular[0].cut);
-        assert_eq!(read(4, Some(0)).await.len(), 1);
+        assert_eq!(
+            popular[0].fields["missing"],
+            json!(["older posts", "replies", "reposts"])
+        );
+        let alone = read(4, Some(0)).await;
+        assert_eq!(alone.len(), 1);
+        assert!(!alone[0].fields.contains_key("missing"), "no list");
     }
 
     proptest! {

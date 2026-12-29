@@ -12,7 +12,7 @@ refused the direct request, or where the last column says so.
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
-| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others | 15 of 15 | not needed | 1.3 s | The same |
+| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -66,6 +66,18 @@ Google hands out works: the address bar, the share button, `cid=` and `place_id:
 `https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
 4 s, and none comes twice. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
 needs Chromium, because a script challenge guards everything else.
+
+## Posts of an X account
+
+X decides per account what visitors see, and the profile says in `missing` what the list below it
+leaves out:
+
+- **Whole list:** posts, reposts and replies to itself, page by page. Replies to others are
+  `missing`. The list of @NASA was read 150 entries deep, to long before a reply it lacks. Such a
+  reply can still be read by its own address.
+- **5 posts:** the newest of the account's own, with the pinned one among them. Older posts, replies
+  and reposts are `missing`. X also hands out about 100 popular posts of such an account, from all
+  years. Sonde leaves them out, because they would pass for the newest.
 
 ## Search posts
 
