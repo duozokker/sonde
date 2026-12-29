@@ -51,6 +51,13 @@ without notice. Measure again with `SONDE_URL=http://127.0.0.1:7317 bench/platfo
 which asks for profile, posts, post, comments, search, transcript and reviews of each platform
 in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platforms/pages.txt).
 
+## LinkedIn posts
+
+A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
+without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
+2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
+the right one may be close: `company/lego-group`, not `company/the-lego-group`.
+
 ## Reviews
 
 `sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that
@@ -84,13 +91,6 @@ search for its posts and then reads each from the platform, so they come back wi
 like any other. Such a list is never complete, favours older and popular posts, and the answer says
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
-
-## LinkedIn posts
-
-A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
-without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
-2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
-the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 
 ## When only a login helps
 
