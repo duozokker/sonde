@@ -57,7 +57,7 @@ in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platfor
 Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
 `sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
 `https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
-4 s. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
+4 s, and none comes twice. Trustpilot shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it
 needs Chromium, because a script challenge guards everything else.
 
 ## Search posts
