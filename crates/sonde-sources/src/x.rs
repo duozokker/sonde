@@ -10,16 +10,22 @@ use crate::embedded::{date, find, first, headline, host, path, prose, unix, upst
 use crate::web::{api as json, between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive, SondeError,
-    SondeResult, Source, Url, async_trait,
+    DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
+    SondeError, SondeResult, Source, Url, async_trait,
 };
-use std::time::Duration;
-use tokio::{sync::Mutex, time::timeout};
+use std::{collections::HashMap, sync::PoisonError, time::Duration};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout},
+};
 
 #[derive(Default)]
 pub(crate) struct X {
     /// Good for some hours. X counts requests per token, so one is kept as long as it lasts.
     guest: Mutex<Option<String>>,
+    /// Queries whose requests are used up, since when. X starts to count again after a quarter
+    /// of an hour.
+    spent: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 const API: &str = "https://api.x.com/";
@@ -33,6 +39,8 @@ const NEWEST: &str = "JPHh5YxR8-2_Y5zRE0FHrQ/UserOriginalsTimeline";
 const THREAD: &str = "BD36lCQN4CoTHK5ZsMy-Ug/TweetDetail";
 /// One post without replies, but with the one it shares.
 const SINGLE: &str = "Uj-M8JBEbY-foCjwgJZ62A/TweetResultByRestId";
+/// How long a query is left alone after X has said that its requests are used up.
+const PAUSE: Duration = Duration::from_secs(60);
 /// The post is read already and must not wait long for what it shares.
 const SHARED: Duration = Duration::from_secs(2);
 /// Views in lists, and the text of long posts.
@@ -84,6 +92,14 @@ fn target(url: &Url) -> Option<Page<'_>> {
     }
 }
 
+/// The number of the post at this address.
+pub(crate) fn number(url: &Url) -> Option<&str> {
+    match target(url)? {
+        Page::Post { id, .. } => Some(id),
+        Page::Profile(_) => None,
+    }
+}
+
 impl X {
     async fn token(&self, http: &dyn Fetcher) -> SondeResult<String> {
         let mut guest = self.guest.lock().await;
@@ -104,6 +120,12 @@ impl X {
     }
 
     async fn ask(&self, http: &dyn Fetcher, query: &str, vars: Value) -> SondeResult<Value> {
+        let spent = || self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        if spent().get(query).is_some_and(|at| at.elapsed() < PAUSE) {
+            let error = SondeError::new(ErrorCode::RateLimited, "X answers no more for now");
+            return Err(error);
+        }
+        let name = query;
         let url = format!("{API}graphql/{query}");
         let query = [("variables", &*vars.to_string()), ("features", FEATURES)];
         let url = link(&url, &query)?;
@@ -121,6 +143,9 @@ impl X {
                 renewed = true;
                 continue;
             }
+            if got.status == 429 {
+                spent().insert(name.to_owned(), Instant::now());
+            }
             return crate::web::parse(&crate::web::good(got)?.body);
         }
     }
@@ -131,16 +156,30 @@ impl X {
         let mut found = thread(&self.ask(http, THREAD, switched(vars)).await?, id)?;
         // A thread shows a repost as `RT @name: …` with counts of 0, as if somebody typed that.
         if found[0].text.starts_with("RT @") {
-            let vars = switched(json!({ "restId": id, "withFocalTweet": true }));
-            let single = timeout(SHARED, self.ask(http, SINGLE, vars)).await;
+            let single = timeout(SHARED, self.single(id, http)).await;
             let single = single.ok().and_then(Result::ok).unwrap_or_default();
-            shared(
-                &mut found[0],
-                &single["data"]["tweet_result_by_rest_id"]["result"],
-                id,
-            );
+            shared(&mut found[0], &single, id);
         }
         Ok(found)
+    }
+
+    /// What X says about the post alone. It allows this more often than the thread.
+    async fn single(&self, id: &str, http: &dyn Fetcher) -> SondeResult<Value> {
+        let vars = switched(json!({ "restId": id, "withFocalTweet": true }));
+        let mut answer = self.ask(http, SINGLE, vars).await?;
+        Ok(answer["data"]["tweet_result_by_rest_id"]["result"].take())
+    }
+
+    async fn alone(&self, id: &str, http: &dyn Fetcher) -> SondeResult<Record> {
+        let single = self.single(id, http).await?;
+        let known = unwrapped(&single)["rest_id"] == id;
+        let post = tweet(&single).filter(|_| known);
+        let mut post = post.ok_or_else(|| SondeError::not_found("post", id))?;
+        post.cut = post.fields.get("comments").and_then(Value::as_u64) != Some(0);
+        if post.text.starts_with("RT @") {
+            shared(&mut post, &single, id);
+        }
+        Ok(post)
     }
 
     async fn profile(
@@ -573,6 +612,11 @@ impl Source for X {
             Page::Profile(name) => return self.profile(name, limit, http).await,
             Page::Post { who, id } => (who, id),
         };
+        if limit == Some(0)
+            && let Ok(post) = self.alone(id, http).await
+        {
+            return Ok(vec![post]);
+        }
         if let Ok(found) = self.thread(id, http).await {
             return Ok(found);
         }
@@ -816,6 +860,68 @@ mod tests {
                 assert!(!got.fields.contains_key(unknown), "{unknown}");
             }
             assert!(got.cut);
+        }
+    }
+
+    /// Counts what is asked for, and refuses the post alone when `spent`.
+    struct Alone {
+        spent: bool,
+        asked: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Alone {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let url = req.url.to_string();
+            let mut post = new("6", "bob", None, 1_798_212_600_000);
+            let (kind, status, body) = if url.contains("activate") {
+                ("token", 200, json!({ "guest_token": "1" }))
+            } else if url.contains("TweetDetail") {
+                ("thread", 200, post)
+            } else {
+                let result = post["tweet_results"]["result"].take();
+                let body = json!({ "data": { "tweet_result_by_rest_id": { "result": result } } });
+                ("alone", if self.spent { 429 } else { 200 }, body)
+            };
+            self.asked.lock().unwrap().push(kind);
+            Ok(FetchResponse {
+                final_url: req.url,
+                status,
+                headers: HeaderList::default(),
+                body: Bytes::from(body.to_string()),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_post_without_replies_is_asked_for_alone_while_x_allows_it() {
+        let url = at("https://x.com/bob/status/6");
+        for (spent, want) in [
+            (false, &["token", "alone", "alone"][..]),
+            // Not asked again right after X has said no.
+            (true, &["token", "alone", "thread", "thread"]),
+        ] {
+            let http = Alone {
+                spent,
+                asked: Default::default(),
+            };
+            let x = X::default();
+            for _ in 0..2 {
+                let got = x.read(&url, Some(0), &http).await.unwrap();
+                assert_eq!((got.len(), &*got[0].url), (1, url.as_str()));
+                assert_eq!(got[0].fields["likes"], 7);
+            }
+            assert_eq!(*http.asked.lock().unwrap(), want);
+            tokio::time::advance(PAUSE).await;
+            x.read(&url, Some(0), &http).await.unwrap();
+            assert!(http.asked.lock().unwrap()[want.len()..].contains(&"alone"));
         }
     }
 

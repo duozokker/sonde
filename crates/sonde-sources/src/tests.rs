@@ -1,6 +1,6 @@
 use super::*;
 use proptest::prelude::*;
-use sonde_proto::{SondeRuntime, mock::MockRuntime};
+use sonde_proto::{SondeRuntime, TimeRange, mock::MockRuntime};
 
 struct Fixed(&'static str, Result<Vec<Record>, ErrorCode>);
 
@@ -201,6 +201,7 @@ impl Source for Closed {
             "/a/status/1" => Ok(vec![Record {
                 topic: SearchTopic::Post,
                 published_date: Some("2020-01-01T10:00:00Z".into()),
+                text: "Two examples".into(),
                 ..record(url.as_str(), ("author", "Kim"))
             }]),
             "/a/status/2" => Err(SondeError::not_found("post", "2")),
@@ -209,7 +210,8 @@ impl Source for Closed {
     }
 }
 
-struct Web(Vec<&'static str>);
+/// The addresses it finds, and the engines that answered; one more is always blocked.
+struct Web(Vec<&'static str>, Vec<&'static str>);
 
 #[async_trait]
 impl SearchEngine for Web {
@@ -217,14 +219,20 @@ impl SearchEngine for Web {
         "web"
     }
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
-        assert!(req.query.ends_with(" site:x.com/*/status"), "{}", req.query);
+        let quoted = req.query.contains(r#""x.com" "status""#);
+        assert!(quoted || req.engines == ["yahoo"], "{}", req.query);
+        // Only the parts of a time window ask one engine alone.
+        if quoted && !req.engines.is_empty() && self.1 == ["tonline", "not its parts"] {
+            return Err(SondeError::new(ErrorCode::ChallengeBlocked, "blocked"));
+        }
         let hit = |url: &&str| SearchHit {
             url: (*url).to_owned(),
-            snippet: "snippet".into(),
+            snippet: "an example".into(),
             ..SearchHit::default()
         };
         Ok(SearchResponse {
             results: self.0.iter().map(hit).collect(),
+            engines_used: self.1.iter().map(|e| (*e).to_owned()).collect(),
             engines_failed: vec![EngineFailure {
                 engine: "other".into(),
                 error: SondeError::new(ErrorCode::Forbidden, "blocked"),
@@ -238,13 +246,16 @@ impl SearchEngine for Web {
 async fn posts_of_a_site_without_search_come_from_the_web() {
     let mut s = sources(Vec::new());
     s.list = vec![Box::new(Closed)];
-    s.web = Arc::new(Web(vec![
-        "https://x.com/a",
-        "https://x.com/a/status/2",
-        "https://x.com/a/status/1",
-        "https://x.com/a/status/3",
-        "https://other.example/a/status/1",
-    ]));
+    s.web = Arc::new(Web(
+        vec![
+            "https://x.com/a",
+            "https://x.com/a/status/2",
+            "https://x.com/a/status/1",
+            "https://x.com/a/status/3",
+            "https://other.example/a/status/1",
+        ],
+        Vec::new(),
+    ));
     let mut req = SearchRequest::new("example");
     req.topic = SearchTopic::Post;
     assert_eq!(
@@ -259,16 +270,26 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
         ["https://x.com/a/status/1", "https://x.com/a/status/3"]
     );
     assert_eq!(found.results[0].fields["author"], "Kim");
-    assert_eq!(found.results[1].snippet, "snippet");
+    assert_eq!(found.results[1].snippet, "an example");
     // Never without saying that there is more.
     assert_eq!(found.engines_failed[0].engine, "x");
     // The old name of a site finds what is under the new one.
     req.include_domains = vec!["twitter.com".into()];
     assert_eq!(s.search(&req).await.unwrap().results.len(), 2);
-    req.time_range = Some(sonde_proto::TimeRange::Year);
+    req.time_range = Some(TimeRange::Year);
     assert_eq!(s.search(&req).await.unwrap().results.len(), 1);
-    s.web = Arc::new(Web(Vec::new()));
-    assert_eq!(s.search(&req).await.unwrap_err().code, ErrorCode::Forbidden);
+    for (answered, want) in [
+        (vec!["bing"], Err(ErrorCode::Forbidden)),
+        (vec!["tonline"], Ok(0)),
+        (
+            vec!["tonline", "not its parts"],
+            Err(ErrorCode::ChallengeBlocked),
+        ),
+    ] {
+        s.web = Arc::new(Web(Vec::new(), answered));
+        let got = s.search(&req).await;
+        assert_eq!(got.map(|r| r.results.len()).map_err(|e| e.code), want);
+    }
 }
 
 #[test]
@@ -372,4 +393,128 @@ async fn a_list_cut_short_says_so() {
             .engines_failed
             .is_empty()
     );
+}
+
+/// A site without a search whose pages refuse to be read.
+struct Shut(&'static str);
+
+#[async_trait]
+impl Source for Shut {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn reads(&self, _: &Url) -> bool {
+        true
+    }
+    async fn read(&self, _: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        Err(SondeError::new(ErrorCode::UpstreamFailed, "down"))
+    }
+}
+
+/// Finds one page. Google answers all questions or none; without it another engine answers
+/// those that any engine may.
+struct Page {
+    url: &'static str,
+    google: bool,
+}
+
+#[async_trait]
+impl SearchEngine for Page {
+    fn name(&self) -> &str {
+        "web"
+    }
+    async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        let error = SondeError::new(ErrorCode::RateLimited, "enough");
+        if !self.google && !req.engines.is_empty() {
+            return Err(error);
+        }
+        let failed = EngineFailure {
+            engine: if self.google { "bing" } else { "tonline" }.into(),
+            error,
+        };
+        Ok(SearchResponse {
+            results: vec![SearchHit {
+                url: self.url.into(),
+                snippet: "an example".into(),
+                published_date: Some("2026-12-19".into()),
+                ..SearchHit::default()
+            }],
+            engines_used: vec![if self.google { "tonline" } else { "bing" }.into()],
+            engines_failed: vec![failed],
+            ..SearchResponse::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn no_usable_post_and_a_failure_is_an_error() {
+    let foreign = "https://other.example/a";
+    for (name, site, post) in [
+        ("x", "x.com", "https://x.com/a/status/2137233076199588299"),
+        (
+            "linkedin",
+            "linkedin.com",
+            "https://www.linkedin.com/posts/a-activity-7536361547238092800-x",
+        ),
+        (
+            "reddit",
+            "reddit.com",
+            "https://www.reddit.com/r/a/comments/1abc/b/",
+        ),
+    ] {
+        // With one question only, and with parts of a month.
+        for range in [None, Some(TimeRange::Day), Some(TimeRange::Month)] {
+            for (url, google, want) in [
+                (foreign, false, Err(ErrorCode::RateLimited)),
+                (foreign, true, Ok(0)),
+                (post, false, Ok(1)),
+                (post, true, Ok(1)),
+            ] {
+                let mut s = sources(Vec::new());
+                s.list = vec![Box::new(Shut(name))];
+                s.web = Arc::new(Page { url, google });
+                let mut req = SearchRequest::new("example");
+                req.topic = SearchTopic::Post;
+                req.include_domains = vec![site.into()];
+                req.time_range = range.filter(|_| url == foreign);
+                let got = s.search(&req).await;
+                if let Ok(Some(hit)) = got.as_ref().map(|got| got.results.first()) {
+                    assert_eq!(hit.fields["missing"], json!(["text"]), "{name}");
+                    let failed = got.as_ref().unwrap().engines_failed.iter();
+                    let failed: Vec<_> = failed.map(|f| f.error.code).collect();
+                    let mut want = vec![ErrorCode::LoginRequired];
+                    want.extend((!google).then_some(ErrorCode::RateLimited));
+                    assert_eq!(failed, want, "{name}: a failed part is told");
+                }
+                let got = got.map(|got| got.results.len()).map_err(|e| e.code);
+                assert_eq!(got, want, "{name} {range:?} {url} {google}");
+            }
+        }
+    }
+}
+
+#[test]
+fn after_an_exact_time_only_what_proves_it() {
+    let dated = |date: Option<&str>| Record {
+        published_date: date.map(str::to_owned),
+        ..Record::default()
+    };
+    let mut req = SearchRequest::new("a");
+    req.published_after = Some("2026-12-29T18:00:00Z".parse().unwrap());
+    for (date, want) in [
+        (None, false),
+        (Some("2026-12-29"), false),
+        (Some("2026-12-30"), true),
+        (Some("2026-12-29T17:59:59Z"), false),
+        (Some("2026-12-29T19:00:00+01:00"), true),
+        (Some("soon"), false),
+    ] {
+        assert_eq!(is_new_enough(&dated(date), &req), want, "{date:?}");
+    }
+    req.published_after = Some("2026-12-29T00:00:00Z".parse().unwrap());
+    assert!(is_new_enough(&dated(Some("2026-12-29")), &req));
+    // A range is a rough wish.
+    req.published_after = None;
+    req.time_range = Some(TimeRange::Month);
+    assert!(is_new_enough(&dated(None), &req));
 }

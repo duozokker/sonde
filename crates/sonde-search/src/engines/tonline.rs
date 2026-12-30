@@ -1,10 +1,9 @@
 use super::{
-    Client, RawHit, dated, page_request, query_with_sites, selector, static_url, unreadable,
+    Client, RawHit, after, dated, page_request, query_with_quoted_sites, selector, static_url,
+    unreadable,
 };
 use scraper::{ElementRef, Html, Selector};
-use sonde_proto::{
-    Fetcher, SearchEngine, SearchRequest, SearchResponse, SondeResult, TimeRange, async_trait,
-};
+use sonde_proto::{Fetcher, SearchEngine, SearchRequest, SearchResponse, SondeResult, async_trait};
 use std::sync::{Arc, LazyLock};
 
 pub(crate) const NAME: &str = "tonline";
@@ -61,18 +60,11 @@ impl SearchEngine for TonlineEngine {
         NAME
     }
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        // The page has a link to limit the time that changes nothing. The operator does.
+        let since = after(req).map_or_else(String::new, |day| format!(" after:{day}"));
+        let query = query_with_quoted_sites(req, MAX_QUERY_CHARS - since.len())? + &since;
         let mut url = static_url("https://suche.t-online.de/web");
-        url.query_pairs_mut()
-            .append_pair("q", &query_with_sites(req, MAX_QUERY_CHARS)?);
-        if let Some(range) = req.time_range {
-            let age = match range {
-                TimeRange::Day => "d",
-                TimeRange::Week => "w",
-                TimeRange::Month => "m",
-                TimeRange::Year => "y",
-            };
-            url.query_pairs_mut().append_pair("age", age);
-        }
+        url.query_pairs_mut().append_pair("q", &query);
         let page = |number: u32| {
             let mut url = url.clone();
             if number > 1 {
@@ -90,7 +82,7 @@ mod tests {
     use super::*;
     use crate::testing::{MockFetcher, reply};
     use proptest::prelude::*;
-    use sonde_proto::ErrorCode;
+    use sonde_proto::{ErrorCode, TimeRange};
 
     const PAGE: &str = include_str!("../../fixtures/tonline.html");
 
@@ -119,7 +111,7 @@ mod tests {
         assert_eq!(r.results[2].published_date.as_deref(), Some("2026-12-24"));
         let sent = mock.requests()[0].url.to_string();
         assert!(
-            sent.contains("age=y") && sent.contains("site%3Aamt.example"),
+            sent.contains("+after%3A20") && sent.contains("%22amt.example%22"),
             "{sent}"
         );
     }

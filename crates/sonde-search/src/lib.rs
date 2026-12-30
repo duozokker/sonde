@@ -25,7 +25,7 @@ pub use canonical::{DomainFilter, canonicalize_url, clean_url};
 pub use engines::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, DuckDuckGoHtmlEngine, GitHubSearchEngine,
     ParallelEngine, SearxngEngine, SerperApiEngine, StartpageHtmlEngine, TonlineEngine,
-    WikipediaEngine,
+    WikipediaEngine, YahooHtmlEngine,
 };
 pub use fusion::{RRF_K, RankedList, fuse, rrf_score};
 pub use health::{BreakerConfig, EngineHealth, EngineStatus};

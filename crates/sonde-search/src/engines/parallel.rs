@@ -2,8 +2,8 @@ use super::{Client, RawHit, api_request, json, query_with_sites, static_url};
 use crate::canonical::DomainFilter;
 use serde::Deserialize;
 use sonde_proto::{
-    ErrorCode, Fetcher, HttpMethod, SearchEngine, SearchRequest, SearchResponse, SondeError,
-    SondeResult, async_trait,
+    DateTime, ErrorCode, Fetcher, HttpMethod, SearchEngine, SearchRequest, SearchResponse,
+    SearchTopic, SondeError, SondeResult, Utc, async_trait,
 };
 use std::sync::Arc;
 
@@ -28,8 +28,29 @@ impl ParallelEngine {
     }
 }
 
-fn payload(req: &SearchRequest) -> SondeResult<String> {
+/// What to look for, and three wordings of it that find more posts of a site than one.
+fn posts(req: &SearchRequest, site: &str, now: DateTime<Utc>) -> (String, Vec<String>) {
+    let query = &req.query;
+    let days = req.published_after.map(|since| (now - since).num_days());
+    let when = match days {
+        Some(..=1) => "today".into(),
+        Some(2..=7) => "this week".into(),
+        Some(8..=31) => now.format("%B %Y").to_string(),
+        _ => now.format("%Y").to_string(),
+    };
+    let window = days.map_or_else(String::new, |days| {
+        format!(", published in the last {} days", days.max(1))
+    });
+    let objective = format!("Posts on {site} about {query}{window}. Only individual posts.");
+    let year = now.format("%Y");
+    let queries = ["".into(), format!(" {when}"), format!(" post {year}")];
+    let queries = queries.map(|more| format!("{query}{more} site:{site}"));
+    (objective, queries.into())
+}
+
+fn payload(req: &SearchRequest, now: DateTime<Utc>) -> SondeResult<String> {
     let filter = DomainFilter::new(&req.include_domains, &req.exclude_domains)?;
+    let mut objective = req.query.clone();
     let mut queries: Vec<_> = filter
         .include()
         .iter()
@@ -39,11 +60,14 @@ fn payload(req: &SearchRequest) -> SondeResult<String> {
     if queries.is_empty() {
         queries.push(query_with_sites(req, MAX_QUERY_CHARS)?);
     }
+    if let (SearchTopic::Post, [site]) = (req.topic, filter.include()) {
+        (objective, queries) = posts(req, site, now);
+    }
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {
             "name": "web_search",
-            "arguments": { "objective": req.query, "search_queries": queries },
+            "arguments": { "objective": objective, "search_queries": queries },
         },
     });
     Ok(call.to_string())
@@ -111,7 +135,7 @@ impl SearchEngine for ParallelEngine {
         let url = static_url("https://mcp.parallel.ai/mcp");
         let mut request = api_request(url, "application/json, text/event-stream");
         request.method = HttpMethod::Post;
-        request.body = Some(payload(req)?.into());
+        request.body = Some(payload(req, Utc::now())?.into());
         request.headers.push("Content-Type", "application/json");
         self.client.run(req, request, parse).await
     }
@@ -155,6 +179,38 @@ mod tests {
         assert_eq!(
             arguments["search_queries"],
             serde_json::json!(["rust tokio site:b.com", "rust tokio site:tokio.rs"])
+        );
+    }
+
+    #[test]
+    fn posts_of_a_site_are_asked_for_in_three_wordings() {
+        let now = "2026-12-30T12:00:00Z".parse().unwrap();
+        let mut req = SearchRequest::new("onboarding checklist");
+        req.topic = SearchTopic::Post;
+        req.include_domains = vec!["linkedin.com".into()];
+        let sent = |req: &SearchRequest| -> serde_json::Value {
+            let body: serde_json::Value =
+                serde_json::from_str(&payload(req, now).unwrap()).unwrap();
+            body["params"]["arguments"].clone()
+        };
+        assert_eq!(
+            sent(&req)["search_queries"][1],
+            "onboarding checklist 2026 site:linkedin.com"
+        );
+        req.published_after = Some("2026-11-30T12:00:00Z".parse().unwrap());
+        let sent = sent(&req);
+        assert_eq!(
+            sent["objective"],
+            "Posts on linkedin.com about onboarding checklist, published in the last 30 days. \
+             Only individual posts."
+        );
+        assert_eq!(
+            sent["search_queries"],
+            serde_json::json!([
+                "onboarding checklist site:linkedin.com",
+                "onboarding checklist December 2026 site:linkedin.com",
+                "onboarding checklist post 2026 site:linkedin.com"
+            ])
         );
     }
 

@@ -60,6 +60,14 @@ fn target(url: &Url) -> Option<Target> {
     }
 }
 
+/// The number of the post at this address. Its title may have others.
+pub(crate) fn number_of(url: &Url) -> Option<String> {
+    match target(url)? {
+        Target::Post(urn) => urn.rsplit(':').next().map(str::to_owned),
+        _ => None,
+    }
+}
+
 /// The first 41 bits of an id are the milliseconds at which it was made.
 fn made(post: &str) -> Option<String> {
     let id: i64 = URN.captures_iter(post).last()?[2].parse().ok()?;
