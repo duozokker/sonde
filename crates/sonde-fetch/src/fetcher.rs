@@ -272,7 +272,6 @@ impl WreqFetcher {
             && default.is_none()
             && req.trust == EgressTrust::Untrusted
             && !req.by_key
-            && !req.no_fallback
             && (req.only_asks
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));

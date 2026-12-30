@@ -7,11 +7,11 @@
 //! still comes from the official endpoint for embedding, without counts.
 
 use crate::embedded::{date, find, first, headline, host, path, prose, unix, upstream};
-use crate::web::{between, fields, text as str_at, with_query as link};
+use crate::web::{api as json, between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic,
-    Sensitive, SondeError, SondeResult, Source, Url, async_trait,
+    DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
+    SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::time::Duration;
 use tokio::{sync::Mutex, time::timeout};
@@ -200,6 +200,7 @@ impl X {
         let mut next = list.as_ref().ok().and_then(cursor);
         let popular = next.is_none();
         let refused = popular && newest.is_err();
+        let enough = newest.as_ref().is_err_and(limited);
         if popular {
             // Failing both is a failure. Knowing neither, the popular ones are no answer.
             let newest = match (newest, list) {
@@ -216,6 +217,11 @@ impl X {
             .take()
             .filter(|_| limit.is_some_and(|n| posts.len() < n))
         {
+            // X wants to be left alone.
+            if enough {
+                all = false;
+                break;
+            }
             // What is there already counts more than a page that fails.
             match page(Some(at)).await {
                 Ok(more) if add(&mut posts, &more, handle) => next = cursor(&more),
@@ -648,11 +654,7 @@ impl Source for X {
         }
         let post = format!("https://x.com/{who}/status/{id}");
         let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
-        let mut req = FetchRequest::new(link("https://publish.x.com/oembed", &query)?);
-        req.profile = BrowserProfile::Raw;
-        // Asked once: what it refuses, X shows to nobody without an account.
-        (req.no_fallback, req.max_redirects) = (true, 0);
-        let answer = crate::web::json(http, req).await?;
+        let answer = json(http, link("https://publish.x.com/oembed", &query)?).await?;
         Ok(vec![embedded(&answer)?])
     }
 }
@@ -1078,7 +1080,7 @@ mod tests {
             ([200, 429, 200], open, RateLimited, 3),
             ([200, 200, 429], open, RateLimited, 4),
             ([200, 200, 403], open, UpstreamFailed, 4),
-            ([200, 200, 302], open, UpstreamFailed, 4),
+            ([200, 200, 503], open, UpstreamFailed, 4),
             ([200, 200, 403], wall, ChallengeBlocked, 4),
         ] {
             let http = Shut {
@@ -1096,8 +1098,10 @@ mod tests {
             assert_eq!(all.len(), asked, "{status:?}");
             if let Some(embed) = all.get(3) {
                 assert_eq!(embed.url.host_str(), Some("publish.x.com"));
-                let how = (embed.no_fallback, embed.max_redirects, embed.profile);
-                assert_eq!(how, (true, 0, BrowserProfile::Raw));
+                // Other refusals are left to the fetcher and its proxies, and so are redirects.
+                let usual = FetchRequest::new(embed.url.clone());
+                assert_eq!(embed.max_redirects, usual.max_redirects);
+                assert_eq!((embed.by_key, embed.method), (false, HttpMethod::Get));
             }
         }
     }
@@ -1178,6 +1182,9 @@ mod tests {
         assert_eq!(badge(false, Value::Null), (json!(false), None));
     }
 
+    /// The cursor of the second page, in the address of the query.
+    const SECOND: &str = "cursor%22%3A%221%22";
+
     /// An account whose list has `pages` pages, or only popular posts when there are none.
     struct Site {
         pages: u8,
@@ -1186,6 +1193,8 @@ mod tests {
         down: &'static str,
         total: Option<u32>,
         tokens: AtomicU32,
+        /// How often the list was asked for.
+        lists: AtomicU32,
     }
 
     impl Site {
@@ -1196,6 +1205,7 @@ mod tests {
                 down: "none",
                 total: Some(500),
                 tokens: AtomicU32::new(0),
+                lists: AtomicU32::new(0),
             }
         }
         async fn read(&self, limit: Option<usize>) -> Vec<Record> {
@@ -1216,6 +1226,8 @@ mod tests {
             } else if req.headers.get("x-guest-token") == Some("0") {
                 status = 403;
             } else if url.contains(self.refused) {
+                self.lists
+                    .fetch_add(url.contains("UserTweets").into(), Relaxed);
                 status = 429;
             } else if url.contains(self.down) {
                 status = 503;
@@ -1225,6 +1237,7 @@ mod tests {
             } else if url.contains("UserOriginalsTimeline") {
                 body = new("70", "ada", None, 1_798_212_600_000);
             } else {
+                self.lists.fetch_add(1, Relaxed);
                 let page: u8 = vars["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
                 body = json!([{ "tweet_results": { "result": old(&format!("{page}"), "Hi", 20 - page) } }]);
                 if page + 1 < self.pages {
@@ -1281,8 +1294,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_shows_whatever_the_total_says() {
-        // The cursor of the second page, in the address of the query.
-        const SECOND: &str = "cursor%22%3A%221%22";
         for (total, pages, refused, missing) in [
             (None, 4, SECOND, json!(["older posts", "replies to others"])),
             (
@@ -1319,6 +1330,35 @@ mod tests {
         };
         let got = site.read(Some(3)).await;
         assert!(!got[0].cut && !got[0].fields.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn no_page_is_asked_for_after_a_429() {
+        for (refused, limit, asked, lacks) in [
+            ("UserOriginalsTimeline", 3, 1, true),
+            (SECOND, 3, 2, true),
+            // Nothing more was wanted.
+            ("UserOriginalsTimeline", 1, 1, false),
+        ] {
+            let site = Site {
+                refused,
+                ..Site::of(4)
+            };
+            let got = site.read(Some(limit)).await;
+            assert_eq!(site.lists.load(Relaxed), asked, "{refused} {limit}");
+            assert_eq!((got.len(), got[0].cut), (2, lacks), "{refused} {limit}");
+            let missing = match lacks {
+                true => json!(["older posts", "replies to others"]),
+                false => json!(["replies to others"]),
+            };
+            assert_eq!(got[0].fields["missing"], missing, "{refused} {limit}");
+        }
+        // Another failure of the second list is no reason to stop.
+        let site = Site {
+            down: "UserOriginalsTimeline",
+            ..Site::of(4)
+        };
+        assert_eq!(site.read(Some(3)).await.len(), 4);
     }
 
     #[tokio::test]

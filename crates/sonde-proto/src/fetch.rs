@@ -163,9 +163,6 @@ pub struct FetchRequest {
     /// a `429` nor goes through `fallback_proxies`. Ends with a redirect to another origin.
     #[serde(skip)]
     pub by_key: bool,
-    /// Never through `fallback_proxies`: the site refuses what is asked for, not who asks.
-    #[serde(skip)]
-    pub no_fallback: bool,
     /// Not settable through JSON.
     #[serde(skip)]
     pub trust: EgressTrust,
@@ -196,7 +193,6 @@ impl FetchRequest {
             only_asks: false,
             via_fallback: false,
             by_key: false,
-            no_fallback: false,
             trust: EgressTrust::Untrusted,
         }
     }

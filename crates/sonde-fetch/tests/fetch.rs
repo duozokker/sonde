@@ -900,45 +900,6 @@ async fn a_key_is_counted_apart_but_not_after_a_redirect() {
 }
 
 #[tokio::test]
-async fn what_is_refused_to_everybody_is_not_asked_for_through_a_proxy() {
-    let site = Server::start(|seen| match seen.target.as_str() {
-        "/refused" => Reply::new(403, "no"),
-        "/down" => Reply::new(503, "no"),
-        "/visitor" => Reply::new(403, "no"),
-        "/away" => Reply::redirect(302, "/challenge"),
-        _ => Reply::new(429, ""),
-    })
-    .await;
-    let proxy = Server::start(tunnel_to(|_| Reply::html("in"))).await;
-    let proxies = [ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap()];
-    let fetcher = WreqFetcher::new(TestGuard::with(&[("a.test", site.addr)]), None)
-        .unwrap()
-        .with_fallback_proxies(proxies);
-    let ask = |path: &str, no_fallback| {
-        let mut req = FetchRequest::new(site.url_for("a.test", path));
-        req.no_fallback = no_fallback;
-        fetcher.fetch(req)
-    };
-    assert_eq!(ask("/refused", true).await.unwrap().status, 403);
-    assert_eq!(ask("/down", true).await.unwrap().status, 503);
-    let mut away = FetchRequest::new(site.url_for("a.test", "/away"));
-    (away.no_fallback, away.max_redirects) = (true, 0);
-    assert_eq!(fetcher.fetch(away).await.unwrap().status, 302);
-    assert_eq!(site.seen().len(), 3, "a redirect is not followed");
-    assert!(proxy.seen().is_empty());
-    // Not even when others are asked for the site.
-    assert_eq!(ask("/visitor", false).await.unwrap().body, "in");
-    let through = proxy.seen().len();
-    assert_eq!(ask("/refused", true).await.unwrap().status, 403);
-    // A `429` is told, and the site left alone.
-    assert_eq!(ask("/", true).await.unwrap().status, 429);
-    let asked = site.seen().len();
-    let resting = ask("/refused", true).await.unwrap_err();
-    assert_eq!(resting.code, ErrorCode::RateLimited);
-    assert_eq!((site.seen().len(), proxy.seen().len()), (asked, through));
-}
-
-#[tokio::test]
 async fn a_blocked_fallback_proxy_gives_way_to_the_next() {
     let wall = Server::start(|_| Reply::new(403, "no")).await;
     let blocked = Server::start(tunnel_to(|_| Reply::new(403, "no"))).await;
