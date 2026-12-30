@@ -186,7 +186,9 @@ Basic search skips the extra request for each comment count. Advanced search, vi
 channel lists with a limit report zero and `comments_disabled: true` when the page says
 comments are off. Lists retry a missing total once within the same time budget. Sonde also
 checks the comment panel for an exact count, ignoring rounded labels such as 46K.
-The `missing` list names unknown totals and absent channel IDs. When comments were requested,
+The `missing` list names unknown totals and absent channel IDs, and `original text` where YouTube
+gave a title or description only in its own translation. Views and likes come from several places
+of different age; Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
 Channel profiles include `channel_id`, the original `description` and the creation date
