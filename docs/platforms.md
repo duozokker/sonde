@@ -98,7 +98,7 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
+| YouTube | 12 of 12 | Exact time, likes and description with the proxy, else the day. Use `--depth advanced` to request comment counts too |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
 | Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
@@ -115,6 +115,21 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## YouTube dates and counts
+
+For video search alone, pass `{"query":"space telescope","topic":"post","engines":["youtube"],
+"max_results":10,"search_depth":"advanced","newest_first":true,"published_after":"2026-12-01T00:00:00Z"}`
+to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cutoff wins.
+Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
+and may omit recent uploads.
+Basic search skips the extra request for each comment count. Advanced search, video pages and
+channel lists with a limit report zero when the page says comments are off. The `missing`
+list names unknown totals and absent channel IDs. When comments were requested,
+`comments_end: true` on the video means the last page of top-level comments was returned
+or comments are off. The displayed total includes replies.
+Channel profiles include `channel_id`, the original `description` and the creation date
+in `joined`, with the UTC time when the channel feed supplies it.
+
 ## Transcripts
 
 A YouTube transcript is in the language of the video: the captions that people wrote, else the
@@ -123,6 +138,12 @@ where a video has captions only in others. YouTube dubs many videos by machine a
 for every dub; these come last. Where people wrote all captions, YouTube does not say what is
 spoken. Then the owner's description decides, `lang` is missing, and a song described in another
 language may come with a translation. Sonde never asks YouTube to translate captions.
+
+Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
+regional variant. Human captions come first, then automatic ones, including those of a dub.
+Without a match the normal choice applies. `automatic_captions` identifies an automatic
+track. A playable video with an explicitly empty track list has `captions_available: false`.
+When the request failed, the text says so and neither field is present.
 
 ## When only a login helps
 
