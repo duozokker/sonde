@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Reply, Seen, Server, TestGuard};
+use futures_util::future::join_all;
 use sonde_fetch::WreqFetcher;
 use sonde_proto::{
     BrowserProfile, ChallengeKind, EgressTrust, ErrorCode, FetchRequest, Fetcher, HeaderList,
@@ -638,6 +639,85 @@ async fn a_blocked_fallback_proxy_gives_way_to_the_next() {
     let all = [blocked.seen(), open.seen()].concat();
     let sent = all.iter().filter(|seen| seen.method == "POST").count();
     assert_eq!(sent, 1, "a form is never sent twice");
+}
+
+/// Asks 20 hosts, which start at either proxy by chance, first one that hangs and one that is
+/// open, `rounds` times. How many got in, by round.
+async fn in_by_round(fetch_ms: u64, caller_ms: u64, rounds: usize) -> Vec<usize> {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let dead = Server::start(|_| Reply::html("").delayed(Duration::from_secs(60))).await;
+    let open = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let proxies = [&dead, &open]
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let hosts: Vec<_> = (0..20).map(|n| format!("{n}.test")).collect();
+    let known: Vec<_> = hosts.iter().map(|host| (&**host, wall.addr)).collect();
+    let fetcher = WreqFetcher::new(TestGuard::with(&known), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = async |host: &str| {
+        let url = format!("http://{host}:{}/", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        req.timeout_ms = fetch_ms;
+        let got = tokio::time::timeout(Duration::from_millis(caller_ms), fetcher.fetch(req)).await;
+        got.is_ok_and(|got| got.is_ok_and(|got| got.body == "in"))
+    };
+    let mut counts = Vec::new();
+    for _ in 0..rounds {
+        let got = join_all(hosts.iter().map(|host| ask(host))).await;
+        counts.push(got.into_iter().filter(|got| *got).count());
+    }
+    counts
+}
+
+#[tokio::test]
+async fn a_proxy_that_hangs_is_left_by_callers_who_give_up() {
+    // As long as a search waits for one post.
+    let got = in_by_round(10_000, 2_500, 2).await;
+    assert!(got[0] < 20, "some start at the one that hangs");
+    assert_eq!(got[1], 20, "none is asked there again");
+}
+
+#[tokio::test]
+async fn a_request_that_runs_out_of_time_leaves_the_proxy_once() {
+    let got = in_by_round(3_500, 5_000, 3).await;
+    assert!(got[0] < 20, "some start at the one that hangs");
+    assert_eq!(got[1..], [20, 20], "and none goes back to it");
+}
+
+#[tokio::test]
+async fn a_caller_in_a_hurry_does_not_push_out_a_proxy_that_works() {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let slow = || {
+        Server::start(tunnel_to(|_| {
+            Reply::html("in").delayed(Duration::from_millis(250))
+        }))
+    };
+    let both = [slow().await, slow().await];
+    let proxies = both
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(TestGuard::with(&[("wall.test", wall.addr)]), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |timeout_ms| {
+        let url = format!("http://wall.test:{}/", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    // Others give up while one is waiting: by the time of the request, and by their own.
+    let hurried = async {
+        for budget in [1, 75, 150] {
+            assert!(ask(budget).await.is_err());
+            let _ = tokio::time::timeout(Duration::from_millis(75), ask(10_000)).await;
+        }
+    };
+    let (patient, ()) = tokio::join!(ask(10_000), hurried);
+    assert_eq!(patient.unwrap().body, "in");
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    let used = both.iter().filter(|p| !p.seen().is_empty()).count();
+    assert_eq!(used, 1, "all stay at the one that answers");
 }
 
 #[tokio::test]
