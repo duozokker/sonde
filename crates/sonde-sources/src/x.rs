@@ -335,7 +335,9 @@ fn speaks(lang: &str) -> bool {
     !matches!(lang, "und" | "zxx") && !lang.starts_with('q') || lang == "qu"
 }
 
-fn media(tweet: &Value) -> (Vec<Value>, Option<u64>) {
+/// What is shown with the post, the seconds it lasts, and where it comes from if that is not this
+/// post or an earlier version of it.
+fn media(tweet: &Value) -> (Vec<Value>, Option<u64>, Option<&str>) {
     let list = either(
         tweet,
         &["/media_entities2", "/legacy/extended_entities/media"],
@@ -353,7 +355,14 @@ fn media(tweet: &Value) -> (Vec<Value>, Option<u64>) {
         json!({ "type": kind, "url": url })
     };
     let all = list.as_array().into_iter().flatten().map(item).collect();
-    (all, length)
+    let edits = tweet["edit_control"]["edit_tweet_ids"].as_array();
+    let own = |id: &str| tweet["rest_id"] == id || edits.is_some_and(|e| e.iter().any(|e| e == id));
+    let origin = list.as_array().into_iter().flatten().find_map(|m| {
+        let to = m["expanded_url"].as_str()?;
+        let known = number(&Url::parse(to).ok()?).is_some_and(own);
+        (!known).then_some(to)
+    });
+    (all, length, origin)
 }
 
 /// Some posts come wrapped together with who may answer them.
@@ -450,7 +459,7 @@ fn tweet(value: &Value) -> Option<Record> {
         &t["url_entities"],
         &t["legacy"]["entities"]["urls"],
     ];
-    let (media, seconds) = media(t);
+    let (media, seconds, origin) = media(t);
     let quoted = [
         "/quoted_tweet_results/result",
         "/quoted_status_result/result",
@@ -462,6 +471,10 @@ fn tweet(value: &Value) -> Option<Record> {
     let link = |word: &'_ str| word.rfind("https://t.co/").or(word.rfind("http://t.co/"));
     let own: Vec<_> = words.map_while(|word| Some(&word[link(word)?..])).collect();
     let mut text = full(text, &links, &own);
+    // Nothing else names the post that the media belong to. X's link to it comes last.
+    if let Some(origin) = origin.filter(|origin| !text.contains(origin)) {
+        text = format!("{text} {origin}").trim_start().to_owned();
+    }
     let title = format!("{name}: {}", headline(&text));
     if let Some(quoted) = quoted {
         let lines = quoted.text.replace('\n', "\n> ");
@@ -821,6 +834,72 @@ mod tests {
             profile(&json!({ "legacy": about })).unwrap().text
         };
         assert_eq!(bio("https://t.co/x"), "https://t.co/x");
+    }
+
+    #[test]
+    fn media_of_another_post_name_it() {
+        const OTHER: &str = "https://x.com/eve/status/3/video/1";
+        const OWN: &str = "https://x.com/ada/status/5/photo/1";
+        let says = |post: &Value| tweet(post).unwrap().text;
+        let shows = |to: Value| {
+            let mut post = old("5", "See https://t.co/x https://t.co/y", 2);
+            post["media_entities2"] =
+                json!([{ "media_url_https": "https://m.example/p.jpg", "expanded_url": to }]);
+            post
+        };
+        for (to, want) in [
+            (OWN.into(), "See https://t.co/x"),
+            (Value::Null, "See https://t.co/x"),
+            ("no address".into(), "See https://t.co/x"),
+            (
+                OTHER.into(),
+                "See https://t.co/x https://x.com/eve/status/3/video/1",
+            ),
+        ] {
+            let post = shows(to);
+            assert_eq!(says(&post), want);
+            assert_eq!(
+                tweet(&post).unwrap().fields["media"],
+                json!([{ "type": "image", "url": "https://m.example/p.jpg" }])
+            );
+        }
+        // An edited post has a new number, and its pictures may keep the first.
+        let mut edited = shows("https://x.com/ada/status/4/photo/1".into());
+        edited["edit_control"] = json!({ "edit_tweet_ids": ["4", "5"] });
+        assert_eq!(says(&edited), "See https://t.co/x");
+        // The older queries, with a picture of its own beside the video.
+        let mut both = shows(OTHER.into());
+        let video = both["media_entities2"][0].take();
+        both["media_entities2"] = Value::Null;
+        both["legacy"]["extended_entities"] = json!({ "media": [{ "expanded_url": OWN }, video] });
+        assert_eq!(says(&both), format!("See https://t.co/x {OTHER}"));
+        let mut alone = shows(OTHER.into());
+        alone["legacy"]["full_text"] = "https://t.co/y".into();
+        assert_eq!(says(&alone), OTHER);
+        // Who wrote it named the other post already.
+        let mut named = shows(OTHER.into());
+        named["url_entities"] = json!([{ "url": "https://t.co/x", "expanded_url": OTHER }]);
+        assert_eq!(says(&named), format!("See {OTHER}"));
+        // A long text, with X's link as it mostly is not, and without.
+        for text in ["See it all", "See it all https://t.co/y"] {
+            for (to, want) in [
+                (OTHER, format!("See it all {OTHER}")),
+                (OWN, "See it all".to_owned()),
+            ] {
+                let mut long = shows(to.into());
+                long["note_tweet"] =
+                    json!({ "note_tweet_results": { "result": { "text": text } } });
+                assert_eq!(says(&long), want);
+            }
+        }
+        // The link to a quoted post stands before it, and goes as ever.
+        let mut quote = old("6", "Look https://t.co/q https://t.co/y", 2);
+        quote["quoted_status_result"] = json!({ "result": shows(OTHER.into()) });
+        quote["media_entities2"] = shows(OTHER.into())["media_entities2"].take();
+        assert_eq!(
+            says(&quote),
+            format!("Look {OTHER}\n\n> See https://t.co/x {OTHER}\n> https://x.com/ada/status/5")
+        );
     }
 
     #[test]
