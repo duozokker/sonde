@@ -35,9 +35,9 @@ const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
 /// How many fallback proxies one request tries. The next request goes on from there.
 const MAX_PROXIES: usize = 3;
-/// A proxy that says nothing for this long is not waited for again. Less than what a search
-/// gives the reading of one post.
-const STUCK: Duration = Duration::from_secs(2);
+/// A proxy that says nothing for this long is not waited for again. Whoever gives up sooner,
+/// however little time they had, has not seen enough to tell.
+const STUCK: Duration = Duration::from_secs(1);
 /// Redirect bodies up to this size are read so the connection can be reused.
 const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
@@ -188,14 +188,12 @@ struct Waiting<'a> {
     host: &'a str,
     proxy: usize,
     since: Instant,
-    /// How long it may say nothing.
-    patience: Duration,
     answered: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if !self.answered && self.since.elapsed() >= self.patience {
+        if !self.answered && self.since.elapsed() >= STUCK {
             self.fetcher.after(self.host, self.proxy);
         }
     }
@@ -299,7 +297,6 @@ impl WreqFetcher {
                 host,
                 proxy,
                 since: Instant::now(),
-                patience: STUCK.min(Duration::from_millis(req.timeout_ms / 2)),
                 answered: false,
             };
             let got = self.run(req.clone(), all.get(proxy)).await;

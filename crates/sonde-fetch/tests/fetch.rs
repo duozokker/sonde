@@ -685,6 +685,42 @@ async fn a_request_that_runs_out_of_time_leaves_the_proxy_once() {
 }
 
 #[tokio::test]
+async fn a_caller_in_a_hurry_does_not_push_out_a_proxy_that_works() {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let slow = || {
+        Server::start(tunnel_to(|_| {
+            Reply::html("in").delayed(Duration::from_millis(250))
+        }))
+    };
+    let both = [slow().await, slow().await];
+    let proxies = both
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(TestGuard::with(&[("wall.test", wall.addr)]), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |timeout_ms| {
+        let url = format!("http://wall.test:{}/", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    // Others give up while one is waiting: by the time of the request, and by their own.
+    let hurried = async {
+        for budget in [1, 75, 150] {
+            assert!(ask(budget).await.is_err());
+            let _ = tokio::time::timeout(Duration::from_millis(75), ask(10_000)).await;
+        }
+    };
+    let (patient, ()) = tokio::join!(ask(10_000), hurried);
+    assert_eq!(patient.unwrap().body, "in");
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    let used = both.iter().filter(|p| !p.seen().is_empty()).count();
+    assert_eq!(used, 1, "all stay at the one that answers");
+}
+
+#[tokio::test]
 async fn chrome_names_the_system_the_browser_tier_runs_on() {
     let server = Server::start(|_| Reply::html("ok")).await;
     let guard = TestGuard::with(&[("site.test", server.addr)]);
