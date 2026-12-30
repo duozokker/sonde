@@ -510,6 +510,16 @@ fn a_repost_does_not_pass_for_the_original() {
     );
     complete(&mut own, &counts());
     assert_eq!(own.fields["shares"], 1315);
+    // Between two pages of one owner only the line above says so.
+    let tag = "data-id=\"main-feed-card\">";
+    let older = format!("data-attributed-urn=\"urn:li:ugcPost:7536068661476913153\" {tag}");
+    let planned = POST.replacen(tag, &older, 1);
+    assert_ne!(planned, POST);
+    assert_eq!(records(&planned)[0], records(POST)[0]);
+    let line = "<p class=\"main-feed-activity-card__header\"><a>Example</a> reposted this </p>";
+    let sister = planned.replacen(&older, &format!("{older}{line}"), 1);
+    let own = records(&sister).remove(0);
+    assert_eq!(own.published_date, born("7536068661476913153"));
     // The address on the page of a person is the original's, so nobody knows when.
     let person = records(include_str!("../fixtures/linkedin_person.html"));
     assert_eq!(person[3].published_date, None);

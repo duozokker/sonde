@@ -207,6 +207,12 @@ fn card(card: &str, owner: Option<(&str, &str)>, full: &str) -> Option<Record> {
     let here = between(card, "data-activity-urn=\"", "\"").unwrap_or(&url);
     let tag = card.split('>').next().unwrap_or_default();
     let passed_on = between(tag, "data-featured-activity-urn=\"", "\"").filter(|f| *f != here);
+    // Between pages of one owner only the line above the card tells, and the id of the content.
+    // That id alone is no sign: a planned post is older than its publication too.
+    let header = inside(own, "main-feed-activity-card__header", "</p>");
+    let header = header.trim_end().ends_with(" reposted this");
+    let content = between(tag, "data-attributed-urn=\"", "\"").filter(|_| header);
+    let passed_on = passed_on.or(content);
     let mut said = inside(own, "card__commentary\"", "</p>");
     let mut partly = false;
     if let Some(start) = preview(&said).map(str::to_owned) {

@@ -61,7 +61,9 @@ in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platfor
 ## LinkedIn posts
 
 A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
-without a word.
+without a word. In a list it has `original_shares`, the count of the original, and names `shares` in
+`missing`. The list of a person does not tell when they passed it on, so `published_date` is missing
+too. The page of a repost shows the original, and so does Sonde, with the address in `original_url`.
 
 LinkedIn draws a post in one of two designs, and only the rarer one, which about 1 new visitor in 7
 gets, says how often the post was reposted and how many replies a comment has. The anonymous cookie
