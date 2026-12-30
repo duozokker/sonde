@@ -87,9 +87,9 @@ const SITES: [(&str, &[&str], &[&str]); 12] = [
         &["/watch", "/shorts/"],
     ),
 ];
-/// Sources that say `not_found` only when the platform itself does, never when something did
-/// not load. Then there is no page to fall back to.
-const SURE: [&str; 2] = ["linkedin", "x"];
+/// Sources that say `not_found` only when the platform itself does, at every address it has for
+/// the page, never when something did not load. Then there is no page to fall back to.
+const SURE: [&str; 1] = ["linkedin"];
 /// Posts read at once, and how long their list waits for them.
 const READERS: usize = 10;
 const READING: Duration = Duration::from_millis(2_500);
