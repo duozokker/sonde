@@ -19,6 +19,7 @@ mod idealo;
 mod instagram;
 mod linkedin;
 mod linkedin_jobs;
+mod linkedin_visitor;
 pub mod logo;
 mod mastodon;
 mod names;
@@ -114,7 +115,7 @@ impl Sources {
             Box::new(facebook::Facebook),
             Box::new(hackernews::HackerNews),
             Box::new(instagram::Instagram),
-            Box::new(linkedin::LinkedIn),
+            Box::new(linkedin::LinkedIn::default()),
             Box::new(reddit::Reddit),
             Box::new(x::X::default()),
             Box::new(telegram::Telegram),

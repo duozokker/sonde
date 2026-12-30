@@ -1,0 +1,179 @@
+//! LinkedIn shows a post in one of two designs, and the anonymous `bcookie` it hands to every
+//! new visitor decides which. The classic page carries the text and the comments as data. The
+//! app, which about one visitor in seven gets, also says how often a post was passed on and how
+//! many replies a comment has. So one visitor of each kind is kept as long as it lasts.
+
+use crate::embedded::upstream;
+use crate::web;
+use futures_util::{StreamExt, stream};
+use regex::Regex;
+use sonde_proto::{ErrorCode, FetchRequest, Fetcher, SondeResult, Url};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+    time::Duration,
+};
+use tokio::{sync::Mutex, time::Instant};
+
+/// New visitors asked for at once, and how many rounds of them. 24 miss the app in 2 of 100 cases.
+const AT_ONCE: usize = 4;
+const ROUNDS: usize = 6;
+/// After that LinkedIn is left alone.
+const REST: Duration = Duration::from_secs(600);
+
+/// Where the app keeps its data. The classic page has no such script.
+const STATE: &str = "__como_rehydration__";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Design {
+    Classic,
+    App,
+}
+
+#[derive(Default)]
+struct Kept {
+    cookie: Option<String>,
+    gave_up: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct Visitors {
+    classic: Mutex<Kept>,
+    app: Mutex<Kept>,
+}
+
+/// A page, its design, and the cookie that came with it.
+struct Page(String, Design, Option<String>);
+
+async fn ask(url: &Url, cookie: Option<&str>, http: &dyn Fetcher) -> SondeResult<Page> {
+    let mut req = FetchRequest::new(url.clone());
+    req.timeout_ms = 8_000;
+    if let Some(cookie) = cookie {
+        let cookie = format!("bcookie={cookie}; lang=v=2&lang=en-us");
+        req.headers.push("cookie", cookie);
+    }
+    let got = web::good(http.fetch(req).await?)?;
+    let mut set = got.headers.get_all("set-cookie");
+    let new = set.find_map(|c| c.strip_prefix("bcookie=")?.split(';').next());
+    let new = new.map(str::to_owned);
+    let html = String::from_utf8_lossy(&got.body).into_owned();
+    let design = if html.contains(STATE) {
+        Design::App
+    } else {
+        Design::Classic
+    };
+    Ok(Page(html, design, new))
+}
+
+impl Visitors {
+    fn slot(&self, design: Design) -> &Mutex<Kept> {
+        match design {
+            Design::Classic => &self.classic,
+            Design::App => &self.app,
+        }
+    }
+
+    /// The page in this design.
+    pub(crate) async fn page(
+        &self,
+        url: &Url,
+        design: Design,
+        http: &dyn Fetcher,
+    ) -> SondeResult<String> {
+        let slot = self.slot(design);
+        let mut tried = None;
+        // The second time with the visitor that somebody else found meanwhile.
+        let mut kept = loop {
+            let kept = slot.lock().await;
+            let Some(cookie) = kept.cookie.clone().filter(|c| tried.as_ref() != Some(c)) else {
+                break kept;
+            };
+            drop(kept);
+            let Page(html, shown, _) = ask(url, Some(&cookie), http).await?;
+            if shown == design {
+                return Ok(html);
+            }
+            tried = Some(cookie);
+        };
+        // Whoever comes now waits for the visitor that is found here.
+        kept.cookie = None;
+        let mut error = upstream("LinkedIn did not show this design of the page");
+        if kept.gave_up.is_some_and(|t| t.elapsed() < REST) {
+            return Err(error);
+        }
+        let at_once = match design {
+            Design::Classic => 1,
+            Design::App => AT_ONCE,
+        };
+        let tries = stream::iter(0..at_once * ROUNDS).map(|_| ask(url, None, http));
+        let mut tries = tries.buffer_unordered(at_once);
+        while let Some(got) = tries.next().await {
+            let Page(html, shown, cookie) = match got {
+                Ok(got) => got,
+                // That is about this page, not about the visitors.
+                Err(e) if e.code == ErrorCode::NotFound => return Err(e),
+                Err(e) => {
+                    error = e;
+                    break;
+                }
+            };
+            if shown == design {
+                kept.cookie = cookie;
+                return Ok(html);
+            }
+            // One of the other kind may be wanted next.
+            if let Ok(mut other) = self.slot(shown).try_lock() {
+                other.cookie = other.cookie.take().or(cookie);
+            }
+        }
+        // The classic page is what nearly everybody gets, so it is always worth a try.
+        kept.gave_up = (design == Design::App).then(Instant::now);
+        Err(error)
+    }
+}
+
+/// What only the app tells about a post.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Counts {
+    pub(crate) shares: Option<u64>,
+    /// By the id of the comment. Only comments to the post itself, not replies.
+    pub(crate) replies: HashMap<String, u64>,
+}
+
+/// The state that the app starts from, a script in pieces: `[ '…', '…' ]`.
+pub(crate) fn counts(html: &str) -> Counts {
+    static SEAM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"',\s*'").expect("constant pattern"));
+    static REPLIES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""replyCountBinding-urn:li:comment:\([^)"]*,(\d+)\)"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#)
+            .expect("constant pattern")
+    });
+    /// A reply cannot be replied to and lacks this.
+    static OWN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"createdRepliesAnchor-urn:li:comment:\([^)"]*,(\d+)\)"#)
+            .expect("constant pattern")
+    });
+    let Some((_, state)) = html.split_once(STATE) else {
+        return Counts::default();
+    };
+    let state = SEAM.replace_all(state, "");
+    let shares = state.split_once("\"id\":\"repostCount-urn:li:");
+    let shares = shares.and_then(|(_, rest)| {
+        let near = rest.split("\"id\":").next()?;
+        let digits = near.split_once("\"intValue\":")?.1;
+        let end = digits.find(|c: char| !c.is_ascii_digit());
+        digits[..end.unwrap_or(digits.len())].parse().ok()
+    });
+    let own: HashSet<&str> = OWN
+        .captures_iter(&state)
+        .map(|c| c.extract::<1>().1[0])
+        .collect();
+    let replies = REPLIES.captures_iter(&state).filter_map(|c| {
+        let (_, [id, count]) = c.extract();
+        Some((own.get(id)?.to_string(), count.parse().ok()?))
+    });
+    Counts {
+        shares,
+        replies: replies.collect(),
+    }
+}

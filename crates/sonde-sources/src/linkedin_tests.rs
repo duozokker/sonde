@@ -18,7 +18,7 @@ fn a_company_and_its_posts() {
     assert_eq!(got[0].url, "https://www.linkedin.com/company/example");
     assert_eq!(
         (&said["city"], &said["location"]),
-        (&json!("Munich"), &json!("Munich"))
+        (&json!("Munich"), &json!("Munich, DE"))
     );
     assert_eq!(said["industry"], "Automation Machinery Manufacturing");
     assert_eq!(
@@ -109,6 +109,10 @@ fn a_person_and_what_they_shared() {
         got[0].text
     );
     assert!(got[0].cut);
+    assert_eq!(
+        (&said["connections"], &said["influencer"]),
+        (&json!("500+"), &json!(true))
+    );
     // Not the post they only liked.
     let kinds: Vec<_> = got[1..]
         .iter()
@@ -227,13 +231,16 @@ impl Fetcher for Site {
 async fn more_posts_come_page_by_page() {
     let site = Site(Mutex::default());
     let url = Url::parse("https://www.linkedin.com/company/example").unwrap();
-    let first = LinkedIn.read(&url, None, &site).await.unwrap();
+    let first = LinkedIn::default().read(&url, None, &site).await.unwrap();
     assert_eq!((first.len(), first[0].cut), (5, false));
     assert_eq!(
         *site.0.lock().unwrap(),
         ["https://www.linkedin.com/organization-guest/company/example"]
     );
-    let all = LinkedIn.read(&url, Some(20), &site).await.unwrap();
+    let all = LinkedIn::default()
+        .read(&url, Some(20), &site)
+        .await
+        .unwrap();
     assert_eq!((all.len(), all[0].cut), (9, true));
     let asked = site.0.lock().unwrap()[2].clone();
     assert!(
@@ -242,52 +249,113 @@ async fn more_posts_come_page_by_page() {
     );
 }
 
-/// The app without data where the post should be, or, the second time, the post.
-struct App(Mutex<u8>, u8);
+/// Every fifth new visitor gets the app, and whoever comes back the design of the first time.
+#[derive(Default)]
+struct Post {
+    asked: Mutex<Vec<Option<String>>>,
+    /// Nobody gets the app.
+    classic_only: bool,
+    /// The classic page comes without data.
+    bare: bool,
+}
 
 #[async_trait]
-impl Fetcher for App {
+impl Fetcher for Post {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-        let (data, shown) = POST.split_once("<article").unwrap();
-        let body = if req.url.path().starts_with("/embed") {
-            format!("<article{shown}")
-        } else {
-            let mut asked = self.0.lock().unwrap();
-            *asked += 1;
-            let data = if *asked == self.1 { data } else { "" };
-            format!("<div id=\"app\"></div>{data}")
+        let cookie = req.headers.get("cookie").map(str::to_owned);
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(cookie.clone());
+        let fresh = asked.iter().filter(|c| c.is_none()).count();
+        let app = match &cookie {
+            Some(cookie) => cookie.contains("bcookie=app"),
+            None => fresh % 5 == 0 && !self.classic_only,
         };
-        Site::answer(req.url, 200, body)
+        let (_, shown) = POST.split_once("<article").unwrap();
+        let body = match (app, self.bare) {
+            (true, _) => include_str!("../fixtures/linkedin_app.html").to_owned(),
+            (_, true) => format!("<article{shown}"),
+            _ => POST.to_owned(),
+        };
+        let mut got = Site::answer(req.url, 200, body)?;
+        let own = if app { "app" } else { "classic" };
+        got.headers
+            .push("set-cookie", format!("bcookie={own}; Path=/"));
+        Ok(got)
     }
     fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
         ChallengeVerdict::default()
     }
 }
 
+fn post_url() -> Url {
+    Url::parse("https://www.linkedin.com/feed/update/urn:li:activity:7542574946422579201").unwrap()
+}
+
 #[tokio::test]
-async fn a_post_without_data_is_asked_for_again() {
-    let url = "https://www.linkedin.com/feed/update/urn:li:activity:7542574946422579201";
-    let url = Url::parse(url).unwrap();
-    let first = LinkedIn.read(&url, None, &App(Mutex::default(), 1)).await;
-    let first = first.unwrap();
-    let second = LinkedIn.read(&url, None, &App(Mutex::default(), 2)).await;
-    assert_eq!(second.unwrap(), first);
-    let never = LinkedIn.read(&url, None, &App(Mutex::default(), 9)).await;
-    let never = never.unwrap();
-    assert_eq!((never.len(), never[0].cut), (1, true));
-    assert_eq!(never[0].text, first[0].text);
+async fn both_designs_make_one_answer_and_their_visitors_are_kept() {
+    let (site, reader) = (Post::default(), LinkedIn::default());
+    let got = reader.read(&post_url(), None, &site).await.unwrap();
+    assert_eq!(got[0].fields["shares"], 1314);
+    assert!(!got[0].fields.contains_key("missing"));
+    assert_eq!(got.len(), 3);
+    let before = site.asked.lock().unwrap().len();
+    assert_eq!(reader.read(&post_url(), None, &site).await.unwrap(), got);
+    let asked = site.asked.lock().unwrap()[before..].to_vec();
+    assert_eq!(asked.len(), 2);
+    assert!(asked.iter().all(Option::is_some), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_post_without_data_is_read_as_it_is_shown() {
+    let site = Post {
+        bare: true,
+        ..Post::default()
+    };
+    let got = LinkedIn::default()
+        .read(&post_url(), None, &site)
+        .await
+        .unwrap();
+    assert_eq!((got.len(), got[0].cut), (2, true));
+    assert_eq!(got[0].text, "An invented post.");
     assert_eq!(
-        never[0].published_date.as_deref(),
+        got[0].published_date.as_deref(),
         Some("2026-12-26T13:00:01Z")
     );
+    let comment = &got[1].fields;
+    assert_eq!(got[1].text, "An invented comment.");
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-26T13:00:08Z")
+    );
+    assert_eq!(
+        (&comment["author"], &comment["likes"], &comment["replies"]),
+        (&json!("Ada Example"), &json!(2), &json!(11))
+    );
+}
+
+#[tokio::test]
+async fn what_the_app_would_say_is_missing_and_the_search_for_it_rests() {
+    let site = Post {
+        classic_only: true,
+        ..Post::default()
+    };
+    let reader = LinkedIn::default();
+    let got = reader.read(&post_url(), None, &site).await.unwrap();
+    assert_eq!(got[0].fields["missing"], json!(["shares"]));
+    assert_eq!(got[1].fields["missing"], json!(["replies"]));
+    let before = site.asked.lock().unwrap().len();
+    assert!(before <= 26, "{before}");
+    reader.read(&post_url(), None, &site).await.unwrap();
+    assert_eq!(site.asked.lock().unwrap().len(), before + 1);
 }
 
 proptest! {
     #[test]
     fn a_page_cut_anywhere_is_survived(at in 0usize..6000, from in 0usize..200) {
-        for html in [COMPANY, POST] {
+        for html in [COMPANY, POST, include_str!("../fixtures/linkedin_app.html")] {
             let cut: String = html.chars().skip(from).take(at).collect();
             records(&cut);
+            counts(&cut);
         }
     }
 }
