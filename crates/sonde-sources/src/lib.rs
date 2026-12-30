@@ -6,6 +6,7 @@
 mod arbeitsagentur;
 mod ats;
 mod bluesky;
+mod budget;
 mod by_web;
 mod company;
 pub mod contacts;

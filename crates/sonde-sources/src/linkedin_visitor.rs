@@ -23,8 +23,10 @@ const AT_ONCE: usize = 4;
 const ROUNDS: usize = 6;
 /// A slow search must not cost the page that is there already.
 const SEARCH: Duration = Duration::from_secs(8);
-/// After that LinkedIn is left alone.
+/// After a refusal LinkedIn is left alone.
 const REST: Duration = Duration::from_secs(600);
+/// After mere bad luck a new search may well find one.
+const BREATH: Duration = Duration::from_secs(120);
 
 /// Where the app keeps its data. The classic page has no such script.
 const STATE: &str = "__como_rehydration__";
@@ -38,7 +40,8 @@ pub(crate) enum Design {
 #[derive(Default)]
 struct Kept {
     cookie: Option<String>,
-    gave_up: Option<Instant>,
+    /// Until then nobody searches.
+    rests: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -107,7 +110,7 @@ impl Visitors {
         // Whoever comes now waits for the visitor that is found here.
         kept.cookie = None;
         let mut error = upstream("LinkedIn did not show this design of the page");
-        if kept.gave_up.is_some_and(|t| t.elapsed() < REST) {
+        if kept.rests.is_some_and(|until| Instant::now() < until) {
             return Err(error);
         }
         let at_once = match design {
@@ -117,13 +120,20 @@ impl Visitors {
         let tries = stream::iter(0..at_once * ROUNDS).map(|_| ask(url, None, http));
         let mut tries = tries.buffer_unordered(at_once);
         let end = Instant::now() + SEARCH;
+        let mut rest = BREATH;
         while let Ok(Some(got)) = timeout_at(end, tries.next()).await {
             let Page(html, shown, cookie) = match got {
                 Ok(got) => got,
                 // That is about this page, not about the visitors.
                 Err(e) if e.code == ErrorCode::NotFound => return Err(e),
+                Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::UpstreamFailed) => {
+                    // One answer that got lost says nothing about the next.
+                    error = e;
+                    continue;
+                }
                 Err(e) => {
                     error = e;
+                    rest = REST;
                     break;
                 }
             };
@@ -137,7 +147,8 @@ impl Visitors {
             }
         }
         // The classic page is what nearly everybody gets, so it is always worth a try.
-        kept.gave_up = (design == Design::App).then(Instant::now);
+        kept.rests = (design == Design::App).then(|| Instant::now() + rest);
+        tracing::debug!(?design, code = %error.code, "no visitor who gets this design");
         Err(error)
     }
 }
@@ -152,16 +163,42 @@ pub(crate) struct Counts {
     pub(crate) live: Option<String>,
 }
 
-/// The state that the app starts from, a script in pieces: `[ '…', '…' ]`.
-pub(crate) fn counts(html: &str) -> Counts {
+/// The number a button shows. Nobody is an invisible character, and a form that nobody has seen
+/// yet, such as `1.3K`, is no number.
+fn shown(button: &str) -> Option<u64> {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("<[^>]*>").expect("constant pattern"));
+    static WHOLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\d+|\d{1,3}(,\d{3})+)$").expect("constant pattern"));
+    let (_, inner) = button.split_once('>')?;
+    // The next button begins in the last tag.
+    let inner = &inner[..inner.rfind('<').unwrap_or(inner.len())];
+    let said = TAG.replace_all(inner, "");
+    let said = said.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}');
+    match said {
+        "" => Some(0),
+        said if WHOLE.is_match(said) => number(said),
+        _ => None,
+    }
+}
+
+/// The state that the app starts from, a script in pieces: `[ '…', '…' ]`. It counts for other
+/// posts too, under the names of their content. `id` is the number in the address of this post
+/// and `names` what else its card calls it.
+pub(crate) fn counts(html: &str, id: &str, names: &[String]) -> Counts {
     static SEAM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"',\s*'").expect("constant pattern"));
     static SHARES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""repostCount-urn:li:\w+:\d+"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#)
+        Regex::new(
+            r#""repostCount-(urn:li:\w+:\d+)"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#,
+        )
+        .expect("constant pattern")
+    });
+    /// Below a comment stands which content it belongs to, and at which address.
+    static THREAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""thread":"(urn:li:\w+:\d+)"\},"updateKey":\{[^}]*?"activityId":"(\d+)""#)
             .expect("constant pattern")
     });
-    static SHOWN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r">([\d.,]+[KM]?)<").expect("constant pattern"));
     static REPLIES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""replyCountBinding-urn:li:comment:\([^)"]*,(\d+)\)"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#)
             .expect("constant pattern")
@@ -181,21 +218,21 @@ pub(crate) fn counts(html: &str) -> Counts {
         return Counts::default();
     };
     let state = SEAM.replace_all(state, "");
-    // The page counts for other posts too, and only the first button belongs to this one.
-    let shown = html.split_once("aria-label=\"Repost\"").map(|(_, rest)| {
-        let near = rest.split("aria-label=").next().unwrap_or_default();
-        // Nothing is written where nobody did.
-        SHOWN.captures(near).map_or("0", |c| c.extract::<1>().1[0])
-    });
+    // The first button is that of the post itself.
+    let button = html.split_once("aria-label=\"Repost\"");
+    let button = button.and_then(|(_, rest)| shown(rest.split("aria-label=").next()?));
     let own = html.split("aria-label=\"Repost\"").next();
     let live = own.is_some_and(|own| own.contains("id=\"liveVideoUpdate"));
     let live = live.then(|| LIVE.captures(&state)).flatten();
-    let known = SHARES.captures_iter(&state);
-    let mut known = known.filter_map(|c| c[1].parse::<u64>().ok());
-    // The button writes `1,314` in full. Should it ever say `1.3K`, the exact count could be that
-    // of any post on the page.
-    let shown = shown.filter(|shown| !shown.ends_with(['K', 'M']));
-    let shares = shown.and_then(number).filter(|n| known.any(|k| k == *n));
+    let threads = THREAD.captures_iter(&state).filter(|c| &c[2] == id);
+    let threads = threads.map(|c| c[1].to_owned());
+    let mut names: HashSet<String> = threads.chain(names.iter().cloned()).collect();
+    names.insert(format!("urn:li:activity:{id}"));
+    let known = SHARES
+        .captures_iter(&state)
+        .filter(|c| names.contains(&c[1]));
+    let known: HashSet<u64> = known.filter_map(|c| c[2].parse().ok()).collect();
+    let shares = button.filter(|n| known.len() == 1 && known.contains(n));
     let own: HashSet<&str> = OWN
         .captures_iter(&state)
         .map(|c| c.extract::<1>().1[0])
@@ -215,6 +252,12 @@ pub(crate) fn counts(html: &str) -> Counts {
 mod tests {
     use super::*;
 
+    const ID: &str = "7542574946422579201";
+
+    fn counts(html: &str) -> Counts {
+        super::counts(html, ID, &[])
+    }
+
     #[test]
     fn the_count_is_that_of_the_post_itself() {
         let app = include_str!("../fixtures/linkedin_app.html");
@@ -233,10 +276,23 @@ mod tests {
         let near = app.replacen(of_another, "\"intValue\":1100}", 1);
         assert_eq!(counts(&near.replace("1,314", "1.3K")).shares, None);
         assert_eq!(counts(&near).shares, Some(1314));
+        // A small letter is no more a number, and least of all a zero.
+        assert_eq!(shown("1.3k"), None);
+        assert_eq!(shown("viele"), None);
+        let none = app.replace("\"intValue\":13',\n '14}", "\"intValue\":0',\n '}");
+        assert_ne!(none, app);
+        assert_eq!(counts(&none.replace("1,314", "\u{200b}")).shares, Some(0));
         // Two numbers that disagree are no answer.
         assert_eq!(shown("77"), None);
         assert_eq!(counts(&app.replace("Repost", "Other")).shares, None);
         assert_eq!(counts("<article>"), Counts::default());
+        // The same number under another post proves nothing, only the name of this one does.
+        let nameless = app.replace("\"thread\"", "\"other\"");
+        let same = nameless.replacen(of_another, "\"intValue\":1314}", 1);
+        assert_eq!(counts(&same).shares, None);
+        let content = ["urn:li:ugcPost:7542574900000000000".to_owned()];
+        assert_eq!(super::counts(&nameless, ID, &content).shares, Some(1314));
+        assert_eq!(super::counts(app, "1", &[]).shares, None);
 
         let video = "https://dms.licdn.com/playlist/vid/v2/D4/live-vod/0/1?e=1&t=x";
         let state = format!(r#"[ '{{"src":"{video}","type":"video/mp4"}},"#);

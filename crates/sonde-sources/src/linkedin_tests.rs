@@ -269,6 +269,8 @@ struct Post {
     bare: bool,
     /// Only the first new visitor gets an answer in time.
     slow: bool,
+    /// The second new visitor gets this instead of a page.
+    fails: Option<u16>,
 }
 
 #[async_trait]
@@ -283,6 +285,9 @@ impl Fetcher for Post {
         };
         if self.slow && cookie.is_none() && fresh > 1 {
             tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        if let Some(status) = self.fails.filter(|_| cookie.is_none() && fresh == 2) {
+            return Site::answer(req.url, status, String::new());
         }
         let app = match &cookie {
             Some(cookie) => cookie.contains("bcookie=app"),
@@ -405,7 +410,7 @@ proptest! {
         for html in [COMPANY, POST, include_str!("../fixtures/linkedin_app.html")] {
             let cut: String = html.chars().skip(from).take(at).collect();
             records(&cut);
-            counts(&cut);
+            counts(&cut, "1", &[]);
         }
     }
 }
@@ -518,25 +523,55 @@ fn a_repost_does_not_pass_for_the_original() {
         (&quote["kind"], &quote["likes"]),
         (&json!("repost"), &json!(2))
     );
-    // Its own page shows the original, so the time and the count are those of that.
-    let mut own = records(&passed_on(POST)).remove(0);
-    assert_eq!(own.published_date, born("7540441598204186624"));
+    // Its own page is no different: what is the original's is called so, and the rest is missing.
+    let line = "<p class=\"main-feed-activity-card__header\">\
+                <a href=\"https://www.linkedin.com/company/partner?trk=x\">Partner GmbH</a> \
+                reposted this </p>";
+    let tag = "data-id=\"main-feed-card\">";
+    let on_its_page = |html: &str| {
+        let html = html.replacen(tag, &format!("{tag}{line}"), 1);
+        let mut own = records(&html).remove(0);
+        complete(&mut own, &counts());
+        assert_eq!(own.fields["kind"], "repost");
+        assert_eq!(own.fields["author"], "Partner GmbH");
+        assert_eq!(own.fields["handle"], "partner");
+        assert_eq!(own.fields["original_author"], "Example");
+        assert_eq!(
+            own.fields["original_author_url"],
+            "https://www.linkedin.com/company/example"
+        );
+        // The number in the address is that of the repost, and says when it was made.
+        assert_eq!(own.published_date, born("7542574946422579201"));
+        for (key, number) in [("likes", 138), ("comments", 27), ("shares", 1315)] {
+            assert!(!own.fields.contains_key(key));
+            assert_eq!(own.fields[&format!("original_{key}")], number);
+        }
+        assert_eq!(
+            own.fields["missing"],
+            json!(["likes", "comments", "shares"])
+        );
+        assert!(own.cut);
+        own.fields
+    };
+    let own = on_its_page(&passed_on(POST));
     assert_eq!(
-        own.fields["original_url"],
+        own["original_url"],
         "https://www.linkedin.com/feed/update/urn:li:activity:7540441598204186624"
     );
-    complete(&mut own, &counts());
-    assert_eq!(own.fields["shares"], 1315);
+    assert_eq!(
+        own["original_published_date"].as_str(),
+        born("7540441598204186624").as_deref()
+    );
     // Between two pages of one owner only the line above says so.
-    let tag = "data-id=\"main-feed-card\">";
     let older = format!("data-attributed-urn=\"urn:li:ugcPost:7536068661476913153\" {tag}");
     let planned = POST.replacen(tag, &older, 1);
     assert_ne!(planned, POST);
     assert_eq!(records(&planned)[0], records(POST)[0]);
-    let line = "<p class=\"main-feed-activity-card__header\"><a>Example</a> reposted this </p>";
-    let sister = planned.replacen(&older, &format!("{older}{line}"), 1);
-    let own = records(&sister).remove(0);
-    assert_eq!(own.published_date, born("7536068661476913153"));
+    let own = on_its_page(&planned);
+    assert_eq!(
+        own["original_published_date"].as_str(),
+        born("7536068661476913153").as_deref()
+    );
     // The address on the page of a person is the original's, so nobody knows when.
     let person = records(include_str!("../fixtures/linkedin_person.html"));
     assert_eq!(person[3].published_date, None);
@@ -599,7 +634,7 @@ async fn what_comes_late_does_not_cost_the_list() {
         |url: &str| url.contains("/feed/update/"),
         |url: &str| url.contains("/feed/update/") || url.contains("paginationStart"),
     ] {
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let got = read(url, Some(20), &Script(site, late)).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(15));
         assert!(got.len() >= 5);
@@ -703,5 +738,163 @@ async fn two_comments_of_one_second_share_no_count() {
     for comment in &got[1..3] {
         assert_eq!(comment.fields["author"], "Ada Example");
         assert_eq!(comment.fields["missing"], json!(["replies"]));
+    }
+}
+
+#[test]
+fn a_number_nobody_can_read_is_not_zero() {
+    let odd = COMPANY.replacen("data-num-comments=\"27\"", "data-num-comments=\"viele\"", 1);
+    assert_ne!(odd, COMPANY);
+    let got = records(&odd).remove(1).fields;
+    assert_eq!(
+        (&got["likes"], &got["missing"]),
+        (&json!(136), &json!(["comments"]))
+    );
+    assert!(!got.contains_key("comments"));
+}
+
+#[test]
+fn the_larger_number_of_comments_counts_and_each_comment_once() {
+    let count = |card: &str, data: &str| {
+        let html = POST.replace(
+            "data-num-comments=\"27\"",
+            &format!("data-num-comments=\"{card}\""),
+        );
+        let html = html.replace("\"commentCount\": 27", &format!("\"commentCount\": {data}"));
+        let own = records(&html).remove(0);
+        (own.fields["comments"].as_u64().unwrap(), own.cut)
+    };
+    assert_eq!(count("1", "27"), (27, true));
+    assert_eq!(count("27", "1"), (27, true));
+    // Two are there.
+    assert_eq!(count("2", "2"), (2, false));
+    let mut twice = records(&POST.replace("27", "2"));
+    twice.pop();
+    let same = twice[1].clone();
+    twice.push(same);
+    assert!(lacks_comments(&twice));
+}
+
+#[test]
+fn a_quote_without_words_on_its_card_has_those_of_the_data() {
+    let quote = |said: &str| {
+        let shared = "<article data-test-id=\"feed-reshare-content\">\
+             <a href=\"https://www.linkedin.com/company/partner?trk=x\" data-x=\"feed-actor-name\">\
+             Partner GmbH</a><p data-test-id=\"feed-reshare-content__commentary\">We make parts.</p>\
+             </article>";
+        let (tag, by) = (
+            "data-id=\"main-feed-card\">",
+            "data-x=\"feed-actor-name\">Example</a>",
+        );
+        let html = format!(
+            "<article {tag}<a href=\"https://www.linkedin.com/company/example?trk=x\" {by}{shared}"
+        );
+        let (_, html) = html.split_once("<article").unwrap();
+        super::card(&format!("href=\"x\" {html}"), None, said).unwrap()
+    };
+    let own = quote("Our words, all of them.");
+    assert_eq!(
+        own.text,
+        "Our words, all of them.\n\n> Partner GmbH: We make parts."
+    );
+    assert_eq!(own.fields["kind"], "post");
+    // The data has only the quoted one: nothing was said.
+    let own = quote("We make parts.");
+    assert_eq!(
+        (&*own.text, &own.fields["kind"]),
+        ("> Partner GmbH: We make parts.", &json!("repost"))
+    );
+    let own = quote("Our words… see more");
+    assert_eq!(own.fields["missing"][0], "likes");
+    assert!(
+        own.fields["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("text"))
+    );
+}
+
+#[test]
+fn two_people_of_one_name_keep_their_own_addresses() {
+    // Both comments are by an Ada Example, and the page shows them the other way round.
+    let html = POST.replace("\"name\": \"Someone Else\"", "\"name\": \"Ada Example\"");
+    assert_ne!(html, POST);
+    let other = "<a class=\"comment__author\" href=\"https://de.linkedin.com/in/ada-the-other?trk=x\">\
+                 Ada Example</a>";
+    let start = html.find("<a class=\"link comment__author").unwrap();
+    let html = format!("{}{other}{}", &html[..start], &html[start..]);
+    let got = records(&html);
+    assert_eq!(got[1].fields["handle"], "ada-example");
+    assert!(!got[2].fields.contains_key("author_url"));
+}
+
+#[test]
+fn more_pictures_than_can_be_counted_are_no_number() {
+    let picture = "<li class=\"feed-images-content__list-item\"><img data-delayed-url=\"https://a.example/1\">";
+    let more =
+        "<div data-test-id=\"feed-images-content__overlay\"> +18446744073709551615 </div></li>";
+    assert_eq!(images(&format!("{picture}{more}")), None);
+}
+
+/// Answers by address and remembers what was asked.
+struct Log(fn(&str) -> (u16, String), Mutex<Vec<String>>);
+
+#[async_trait]
+impl Fetcher for Log {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        self.1.lock().unwrap().push(req.url.to_string());
+        let (status, body) = self.0(req.url.as_str());
+        Site::answer(req.url, status, body)
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test]
+async fn a_site_that_has_enough_is_not_asked_again() {
+    let read = async |url: &str, limit, answer| {
+        let site = Log(answer, Mutex::default());
+        let url = Url::parse(url).unwrap();
+        let got = LinkedIn::default().read(&url, limit, &site).await;
+        (got, site.1.into_inner().unwrap())
+    };
+    let enough = |_: &str| (429, String::new());
+    let company = "https://www.linkedin.com/company/example";
+    // Neither the other addresses of a company nor the embedded page of a post.
+    let (got, asked) = read(company, Some(20), enough).await;
+    assert_eq!(got.unwrap_err().code, ErrorCode::RateLimited);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (got, asked) = read(post_url().as_str(), None, enough).await;
+    assert_eq!(got.unwrap_err().code, ErrorCode::RateLimited);
+    assert!(!asked.iter().any(|u| u.contains("/embed/")), "{asked:?}");
+    // What came before stays. The page is not asked for twice, and no post for its count.
+    let later = |url: &str| match url.contains("paginationStart") {
+        true => (429, String::new()),
+        false => (200, COMPANY.to_owned()),
+    };
+    let (got, asked) = read(company, Some(20), later).await;
+    let got = got.unwrap();
+    assert_eq!((got.len(), got[0].cut), (5, true));
+    assert_eq!(got[0].fields["missing"], json!(["posts"]));
+    assert_eq!(got[1].fields["missing"], json!(["shares"]));
+    let twice = asked.iter().filter(|u| u.ends_with("paginationStart=10"));
+    assert_eq!(twice.count(), 1, "{asked:?}");
+    assert!(
+        !asked.iter().any(|u| u.contains("/feed/update/")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn one_lost_answer_does_not_end_the_search_but_a_refusal_does() {
+    for (status, shares) in [(502, Some(1314)), (429, None)] {
+        let site = Post {
+            fails: Some(status),
+            ..Post::default()
+        };
+        let got = LinkedIn::default().read(&post_url(), None, &site).await;
+        let shown = got.unwrap()[0].fields.get("shares").and_then(Value::as_u64);
+        assert_eq!(shown, shares, "{status}");
     }
 }

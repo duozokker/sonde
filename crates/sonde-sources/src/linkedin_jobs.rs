@@ -1,5 +1,6 @@
 //! LinkedIn's job search as guests see it. Ported from JobSpy (MIT).
 
+use crate::budget::Budget;
 use crate::web::{self, between, markdown, plain};
 use futures_util::{StreamExt, stream};
 use sonde_proto::{
@@ -8,7 +9,6 @@ use sonde_proto::{
 };
 
 use std::time::Duration;
-use tokio::time::{Instant, timeout_at};
 
 const GUEST: &str = "https://www.linkedin.com/jobs-guest/jobs/api";
 /// The first 60 jobs at once. It ignores every number of a later page.
@@ -63,12 +63,39 @@ fn company_url(html: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("https://www.linkedin.com/company/{name}"))
 }
 
-/// The four facts below the text, in this order in every language. The last two are the
-/// field of work and the industries.
-fn criterion(html: &str, at: usize) -> String {
-    let nth = html.split("description__job-criteria-text ").nth(at + 1);
-    let said = nth.and_then(|rest| rest.split_once('>')?.1.split_once("</"));
-    said.map(|(said, _)| plain(said)).unwrap_or_default()
+/// The facts below the text by their labels, and which of the two that jobs are asked for could
+/// not be told. A job may lack any of them, so their order says nothing.
+fn criteria(html: &str) -> ([String; 2], Vec<&'static str>) {
+    const KNOWN: [&str; 4] = [
+        "Seniority level",
+        "Employment type",
+        "Job function",
+        "Industries",
+    ];
+    let after = |part: &str| {
+        let said = part
+            .split_once('>')
+            .and_then(|(_, rest)| rest.split_once("</"));
+        said.map(|(said, _)| plain(said)).unwrap_or_default()
+    };
+    let rows = html.split("description__job-criteria-subheader").skip(1);
+    let rows: Vec<(String, String)> = rows
+        .map(|row| {
+            let value = row.split_once("description__job-criteria-text ");
+            (after(row), value.map(|(_, v)| after(v)).unwrap_or_default())
+        })
+        .collect();
+    let find = |label: &str| {
+        let row = rows.iter().find(|(l, _)| l == label);
+        row.map(|(_, value)| value.clone()).unwrap_or_default()
+    };
+    let found = [KNOWN[0], KNOWN[1]].map(find);
+    // With labels in another language nobody knows which is which.
+    let readable = !rows.is_empty() && rows.iter().all(|(l, _)| KNOWN.contains(&&**l));
+    let keys = ["seniority", "employment_type"].into_iter().zip(&found);
+    let missing = keys.filter(|(_, v)| !readable && v.is_empty());
+    let missing = missing.map(|(key, _)| key).collect();
+    (found, missing)
 }
 
 /// What stands before the `</div>` that ends this element, whatever is in it.
@@ -92,7 +119,10 @@ fn posting(html: &str, id: &str) -> Record {
     let text = html.split_once("show-more-less-html__markup");
     let text = text.and_then(|(_, rest)| rest.split_once('>'));
     let text = markdown(text.map(|(_, rest)| to_its_end(rest)).unwrap_or_default());
-    let missing: &[&str] = if text.is_empty() { &["text"] } else { &[] };
+    let ([seniority, employment_type], mut missing) = criteria(html);
+    if text.is_empty() {
+        missing.insert(0, "text");
+    }
     Record {
         topic: SearchTopic::Job,
         title: part(html, "topcard__title"),
@@ -101,8 +131,8 @@ fn posting(html: &str, id: &str) -> Record {
         fields: web::fields([
             ("company", part(html, "topcard__org-name-link").into()),
             ("company_url", company_url(html).into()),
-            ("seniority", criterion(html, 0).into()),
-            ("employment_type", criterion(html, 1).into()),
+            ("seniority", seniority.into()),
+            ("employment_type", employment_type.into()),
             ("location", part(html, "topcard__flavor--bullet").into()),
             ("salary", part(html, "compensation__salary").into()),
             ("missing", missing.into()),
@@ -172,23 +202,27 @@ async fn hint(kind: &str, name: &str, http: &dyn Fetcher) -> SondeResult<Option<
 }
 
 /// What the search page shows, or nothing where LinkedIn does not answer the question.
-async fn at_once(query: &[(String, String)], http: &dyn Fetcher) -> Option<Vec<Record>> {
+async fn at_once(
+    query: &[(String, String)],
+    http: &dyn Fetcher,
+) -> SondeResult<Option<Vec<Record>>> {
     let query: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
-    let page = web::page(http, web::with_query(SEARCH, &query).ok()?).await;
-    let html = String::from_utf8_lossy(&page.ok()?.body).into_owned();
+    let page = web::page(http, web::with_query(SEARCH, &query)?).await?;
+    let html = String::from_utf8_lossy(&page.body).into_owned();
     let found = cards(&html);
     // Only this says that there are none.
-    (!found.is_empty() || html.contains("no-results")).then_some(found)
+    Ok((!found.is_empty() || html.contains("no-results")).then_some(found))
 }
 
 /// The jobs, and whether a later page of them did not come.
 async fn pages(
     query: &[(String, String)],
     limit: usize,
-    end: Instant,
+    budget: &Budget,
     http: &dyn Fetcher,
 ) -> SondeResult<(Vec<Record>, bool)> {
-    if let Ok(Some(found)) = timeout_at(end, at_once(query, http)).await {
+    // After a `429` the budget lets no other address be asked.
+    if let Ok(Some(found)) = budget.step(at_once(query, http)).await {
         return Ok((found, false));
     }
     let mut found: Vec<Record> = Vec::new();
@@ -196,11 +230,10 @@ async fn pages(
         let start = found.len().to_string();
         let mut page: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
         page.push(("start", &start));
-        let page = match timeout_at(end, board(http, &page)).await {
-            Ok(Ok(page)) => page,
-            _ if !found.is_empty() => return Ok((found, true)),
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(SondeError::timeout("linkedin_jobs", 14_000)),
+        let page = match budget.step(board(http, &page)).await {
+            Ok(page) => page,
+            Err(_) if !found.is_empty() => return Ok((found, true)),
+            Err(e) => return Err(e),
         };
         let full = page.len() >= PER_PAGE;
         found.extend(page);
@@ -211,21 +244,23 @@ async fn pages(
     Ok((found, false))
 }
 
-async fn details(job: Record, end: Instant, http: &dyn Fetcher) -> Record {
+async fn details(job: Record, budget: &Budget, http: &dyn Fetcher) -> Record {
     let id = job.url.rsplit('/').next().unwrap_or_default().to_owned();
     // The same job at two addresses. A refusal may come as a page without one.
     let mut more = None;
     for url in [format!("{GUEST}/jobPosting/{id}"), job.url.clone()] {
-        let page = timeout_at(end, async { web::page(http, web::url(&url)?).await });
-        let Ok(page) = page.await else { break };
-        let read = page.map(|page| posting(&String::from_utf8_lossy(&page.body), &id));
+        let page = budget.step(async { web::page(http, web::url(&url)?).await });
+        let read = page
+            .await
+            .map(|page| posting(&String::from_utf8_lossy(&page.body), &id));
         more = read.ok().filter(|job| !job.title.is_empty());
         if more.is_some() {
             break;
         }
     }
     let Some(more) = more else {
-        let missing = [("missing", serde_json::json!(["text"]))];
+        let missing = serde_json::json!(["text", "seniority", "employment_type"]);
+        let missing = [("missing", missing)];
         return Record {
             fields: job.fields.into_iter().chain(web::fields(missing)).collect(),
             ..job
@@ -243,7 +278,7 @@ async fn details(job: Record, end: Instant, http: &dyn Fetcher) -> Record {
 /// A search as in the address of the job board. `company` takes a name as well, which the
 /// board itself only knows by its number.
 async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-    let end = Instant::now() + BUDGET;
+    let budget = &Budget::new(BUDGET);
     let asked: Vec<(String, String)> = url.query_pairs().into_owned().collect();
     let value = |key: &str| asked.iter().find(|(k, v)| k == key && !v.is_empty());
     let mut query: Vec<(String, String)> = Vec::new();
@@ -253,7 +288,7 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
         query.extend(value(key).cloned());
     }
     if let Some((_, name)) = value("company") {
-        let Some((id, _)) = hint("COMPANY", name, http).await? else {
+        let Some((id, _)) = budget.step(hint("COMPANY", name, http)).await? else {
             return Err(SondeError::new(
                 ErrorCode::NotFound,
                 "LinkedIn knows no company of this name",
@@ -263,11 +298,11 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
     }
     let place = value("location").map(|(_, place)| place.clone());
     query.extend(value("location").cloned());
-    let (mut found, mut short) = pages(&query, limit, end, http).await?;
+    let (mut found, mut short) = pages(&query, limit, budget, http).await?;
     if let Some(place) = place.filter(|_| value("geoId").is_none()) {
         // LinkedIn guesses what a place is: it finds nothing in Amsterdam, and for München
         // jobs in Nuremberg. Its search field knows both, the second under another name.
-        let hit = timeout_at(end, hint("GEO", &place, http)).await;
+        let hit = budget.step(hint("GEO", &place, http)).await;
         let town = place
             .split(',')
             .next()
@@ -275,9 +310,9 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
             .trim()
             .to_lowercase();
         let hit = match hit {
-            Ok(Ok(hit)) => hit,
+            Ok(hit) => hit,
             // Nobody said which town it was, so the jobs have to.
-            _ => {
+            Err(_) => {
                 let there = |job: &Record| {
                     let place = job.fields.get("location").and_then(|l| l.as_str());
                     place.is_some_and(|l| l.to_lowercase().contains(&town))
@@ -289,7 +324,7 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
         let hit = hit.filter(|(_, name)| found.is_empty() || !name.to_lowercase().contains(&town));
         if let Some((id, _)) = hit {
             query.push(("geoId".into(), id));
-            match pages(&query, limit, end, http).await {
+            match pages(&query, limit, budget, http).await {
                 Ok(there) => (found, short) = there,
                 Err(e) if found.is_empty() => return Err(e),
                 // Better the first answer than none, but it may be of another town.
@@ -297,8 +332,10 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
             }
         }
     }
+    // Whatever LinkedIn refused on the way, it might have changed the list.
+    short |= budget.enough().is_some();
     found.truncate(limit);
-    let jobs = stream::iter(found).map(|job| details(job, end, http));
+    let jobs = stream::iter(found).map(|job| details(job, budget, http));
     let jobs: Vec<_> = jobs.buffered(AT_ONCE).collect().await;
     let words: Vec<_> = ["keywords", "company", "location"]
         .into_iter()
@@ -385,6 +422,7 @@ impl Source for LinkedInJobs {
 mod tests {
     use super::*;
     use sonde_proto::{ChallengeVerdict, FetchRequest, FetchResponse, HeaderList};
+    use tokio::time::Instant;
 
     #[test]
     fn cards_and_the_job_itself() {
@@ -453,7 +491,10 @@ mod tests {
         );
         assert_eq!((got.len(), got[0].cut), (3, true));
         assert_eq!(got[0].fields["missing"], serde_json::json!(["jobs"]));
-        assert_eq!(got[1].fields["missing"], serde_json::json!(["text"]));
+        assert_eq!(
+            got[1].fields["missing"],
+            serde_json::json!(["text", "seniority", "employment_type"])
+        );
     }
 
     /// The board knows Munich by its number only, and nothing of a town called Nowhere.
@@ -519,7 +560,10 @@ mod tests {
         assert_eq!(got[1].text, "**About us**\n\nWe work with DATEV.");
         assert_eq!(got[1].fields["seniority"], "Entry level");
         assert_eq!(got[1].title, "Tax & Payroll Clerk (m/f/d)");
-        assert_eq!(got[2].fields["missing"], serde_json::json!(["text"]));
+        assert_eq!(
+            got[2].fields["missing"],
+            serde_json::json!(["text", "seniority", "employment_type"])
+        );
         assert_eq!(got[2].fields["company"], "Hidden GmbH");
     }
 
@@ -565,6 +609,89 @@ mod tests {
         let hidden = html.replace("show-more-less-html__markup", "x");
         let job = posting(&hidden, "1");
         assert_eq!(job.fields["missing"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn a_fact_is_known_by_its_label() {
+        let html = include_str!("../fixtures/linkedin_job.html");
+        let at = html.find("<li><h3").unwrap();
+        let next = at + 1 + html[at + 1..].find("<li><h3").unwrap();
+        // Without the first one the second does not take its place.
+        let job = posting(&format!("{}{}", &html[..at], &html[next..]), "1").fields;
+        assert!(!job.contains_key("seniority") && !job.contains_key("missing"));
+        assert_eq!(job["employment_type"], "Full-time");
+        let foreign = html
+            .replace("Seniority level", "Karrierestufe")
+            .replace("Employment type", "Art");
+        let job = posting(&foreign, "1").fields;
+        assert_eq!(
+            job["missing"],
+            serde_json::json!(["seniority", "employment_type"])
+        );
+        assert!(!job.contains_key("seniority") && !job.contains_key("employment_type"));
+    }
+
+    /// Answers with a `429` from the first address that contains this.
+    struct Enough(&'static str, Board);
+
+    #[async_trait]
+    impl Fetcher for Enough {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let enough = req.url.as_str().contains(self.0);
+            let mut got = self.1.fetch(req).await?;
+            if enough {
+                got.status = 429;
+            }
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_board_that_has_enough_is_not_asked_again() {
+        let read = async |what: &'static str, query: &str| {
+            let site = Enough(what, Board(std::sync::Mutex::default()));
+            let url = Url::parse(&format!("https://www.linkedin.com/jobs/search?{query}")).unwrap();
+            let got = LinkedInJobs.read(&url, Some(20), &site).await;
+            (got, site.1.0.into_inner().unwrap())
+        };
+        let (got, asked) = read("/jobs/search/", "keywords=clerk").await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::RateLimited);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        // The jobs that were found stay, and none is asked for its text.
+        let (got, asked) = read("typeahead", "keywords=clerk&location=Berlin").await;
+        let got = got.unwrap();
+        assert_eq!((got.len(), got[0].cut), (3, true));
+        assert_eq!(got[0].fields["missing"], serde_json::json!(["jobs"]));
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        // The guest list after its first page.
+        let (got, asked) = read("start=10", "keywords=many").await;
+        assert_eq!(
+            (got.as_ref().unwrap().len(), got.unwrap()[0].cut),
+            (11, true)
+        );
+        assert!(asked[asked.len() - 1].contains("start=10"), "{asked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_name_of_a_company_takes_from_the_same_time() {
+        struct Stuck;
+        #[async_trait]
+        impl Fetcher for Stuck {
+            async fn fetch(&self, _: FetchRequest) -> SondeResult<FetchResponse> {
+                std::future::pending().await
+            }
+            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+                ChallengeVerdict::default()
+            }
+        }
+        let url = Url::parse("https://www.linkedin.com/jobs/search?company=Muster").unwrap();
+        let start = Instant::now();
+        let got = LinkedInJobs.read(&url, None, &Stuck).await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::Timeout);
+        assert!(start.elapsed() <= BUDGET + Duration::from_secs(1));
     }
 
     #[tokio::test]
