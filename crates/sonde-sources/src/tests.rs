@@ -166,14 +166,18 @@ async fn a_failed_or_unknown_site_falls_back_to_the_page() {
         Fixed("b.example", Err(ErrorCode::UpstreamFailed)),
         Fixed("d.example", gone()),
         Fixed("linkedin", gone()),
+        Fixed("e.example", Err(ErrorCode::RateLimited)),
+        Fixed("x", Err(ErrorCode::RateLimited)),
     ]);
     assert!(s.read(&url("a.example"), None).await.unwrap().is_some());
-    for host in ["b.example", "c.example", "d.example"] {
+    for host in ["b.example", "c.example", "d.example", "e.example"] {
         assert!(s.read(&url(host), None).await.unwrap().is_none(), "{host}");
     }
     // A source that is sure of it is believed.
     let gone = s.read(&url("linkedin"), None).await.unwrap_err();
     assert_eq!(gone.code, ErrorCode::NotFound);
+    let enough = s.read(&url("x"), None).await.unwrap_err();
+    assert_eq!(enough.code, ErrorCode::RateLimited);
 }
 
 #[tokio::test]

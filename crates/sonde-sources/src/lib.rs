@@ -133,7 +133,7 @@ impl Sources {
 
     /// The name of the source and what it found: the page, then at most `limit` of what it
     /// lists. `None` when no source knows the site or the one that does failed. An error only
-    /// when the platform says that there is no such page.
+    /// when the platform says that there is no such page, or X that it was asked too often.
     pub async fn read(
         &self,
         url: &Url,
@@ -149,6 +149,8 @@ impl Sources {
                 Ok(Some((source.name(), records)))
             }
             Ok(Err(e)) if e.code == ErrorCode::NotFound && SURE.contains(&source.name()) => Err(e),
+            // Its page is at another host than its API, which would not hold it back.
+            Ok(Err(e)) if e.code == ErrorCode::RateLimited && source.name() == "x" => Err(e),
             Ok(Err(e)) => {
                 tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
                 Ok(None)
