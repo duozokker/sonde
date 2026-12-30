@@ -117,10 +117,10 @@ and then the requested range as needed, and sorts the videos it found by publica
 This cannot guarantee that YouTube showed every recent upload.
 
 Basic search skips the extra request for each comment count. Advanced search, video pages and
-channel lists with a limit report zero when the page says comments are off. An unknown count
-or like total goes in `missing`. When comments were requested, `comments_end: true` on
-the video means the last page of top-level comments was returned or comments are off.
-The displayed total includes replies.
+channel lists with a limit report zero when the page says comments are off. The `missing`
+list names unknown totals and absent channel IDs. When comments were requested,
+`comments_end: true` on the video means the last page of top-level comments was returned
+or comments are off. The displayed total includes replies.
 
 Channel profiles include `channel_id`, the description before
 links were appended in `description`, and the UTC creation time in `joined` when the channel
@@ -138,8 +138,8 @@ language may come with a translation. Sonde never asks YouTube to translate capt
 Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
 regional variant. Human captions come first, then automatic ones, including those of a dub.
 Without a match the normal choice applies. `automatic_captions` identifies an automatic
-track. A playable video with no tracks has `captions_available: false`. When the request
-failed, the text says so and neither field is present.
+track. A playable video with an explicitly empty track list has `captions_available: false`.
+When the request failed, the text says so and neither field is present.
 
 ## When only a login helps
 

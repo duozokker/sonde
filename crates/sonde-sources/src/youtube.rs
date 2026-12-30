@@ -28,7 +28,7 @@ const AT_ONCE: usize = 8;
 const PLAYERS: Duration = Duration::from_secs(6);
 
 /// The parts of an answer we read. The whole is a hundred times larger.
-const WATCH: &str = "contents.twoColumnWatchNextResults.results.results.contents(\
+const WATCH: &str = "currentVideoEndpoint.watchEndpoint.videoId,contents.twoColumnWatchNextResults.results.results.contents(\
     videoPrimaryInfoRenderer(title,viewCount,dateText,videoActions.menuRenderer.topLevelButtons.\
     segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.\
     toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.\
@@ -41,15 +41,18 @@ const COMMENTS: &str = "onResponseReceivedEndpoints(reloadContinuationItemsComma
     continuationItems(commentsHeaderRenderer.countText,continuationItemRenderer.\
     continuationEndpoint.continuationCommand.token),appendContinuationItemsAction.\
     continuationItems.continuationItemRenderer.continuationEndpoint.continuationCommand.token),\
+    frameworkUpdates.entityBatchUpdate.mutations.payload.commentSurfaceEntityPayload.\
+    publishedTimeCommand.innertubeCommand.watchEndpoint.videoId,\
     frameworkUpdates.entityBatchUpdate.mutations.payload.commentEntityPayload(properties(\
     commentId,content.content,publishedTime),author.displayName,toolbar(likeCountNotliked,\
     replyCount))";
 const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItemsCommand.\
-    continuationItems.commentsHeaderRenderer.countText";
+    continuationItems.commentsHeaderRenderer.countText,frameworkUpdates.entityBatchUpdate.\
+    mutations.payload.commentSurfaceEntityPayload.publishedTimeCommand.innertubeCommand.watchEndpoint.videoId";
 const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
-    isShortsEligible,ownerProfileUrl),videoDetails(title,author,channelId,shortDescription,lengthSeconds,\
+    isShortsEligible,ownerProfileUrl),videoDetails(videoId,title,author,channelId,shortDescription,lengthSeconds,\
     isLiveContent)";
-const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(title,shortDescription),\
+const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(videoId,title,shortDescription),\
     captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
     audioTracks(audioTrackId,defaultCaptionTrackIndex))";
 
@@ -112,6 +115,30 @@ fn handle(home: &str) -> Option<&str> {
 /// What to ask YouTube's own interface. `parts` names the fields to answer, "" for all.
 async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> SondeResult<Value> {
     let app = parts == CAPTIONS;
+    let asked = body.get("videoId").cloned();
+    // A missing API route says nothing about whether a particular video exists.
+    let decode = |reply: SondeResult<String>| -> SondeResult<Value> {
+        let reply = reply.map_err(|e| match e.code {
+            ErrorCode::NotFound => upstream("YouTube endpoint unavailable"),
+            _ => e,
+        })?;
+        let data: Value = serde_json::from_str(&reply)?;
+        if let Some(id) = &asked {
+            let got = if what == "player" {
+                &data["videoDetails"]["videoId"]
+            } else {
+                &data["currentVideoEndpoint"]["watchEndpoint"]["videoId"]
+            };
+            if got != id {
+                if app && got.is_null() && data["playabilityStatus"]["status"] == "LOGIN_REQUIRED" {
+                    return Ok(json!({"playabilityStatus":data["playabilityStatus"]}));
+                }
+                return Err(upstream("YouTube did not confirm the requested video"));
+            }
+        }
+        Ok(data)
+    };
+
     // The page's own player does not get captions without running its script.
     let client = if app {
         json!({ "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" })
@@ -139,12 +166,12 @@ async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> So
         for _ in 0..2 {
             match send(http, req.clone()).await {
                 Err(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::ProxyFailed) => {}
-                answer => return Ok(serde_json::from_str(&answer?)?),
+                answer => return decode(answer),
             }
         }
         req.timeout_ms = 3_000;
     }
-    Ok(serde_json::from_str(&send(http, req).await?)?)
+    decode(send(http, req).await)
 }
 
 /// `2017-10-05T08:11:25-07:00` in UTC.
@@ -273,7 +300,7 @@ fn comments_off(page: &Value) -> bool {
 
 fn engagement(record: &mut Record, count: Option<u64>) {
     record.fields.extend(fields([("comments", count.into())]));
-    let missing: Vec<_> = ["comments", "likes"]
+    let missing: Vec<_> = ["comments", "likes", "channel_id"]
         .into_iter()
         .filter(|key| !record.fields.contains_key(*key))
         .collect();
@@ -308,10 +335,8 @@ async fn captions(
                     reason => reason,
                 },
             )),
-            "OK" if first(&answer, "captionTracks").is_null()
-                || first(&answer, "captionTracks")
-                    .as_array()
-                    .is_some_and(Vec::is_empty) =>
+            "OK" if answer["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"]
+                == json!([]) =>
             {
                 Ok(None)
             }
@@ -321,7 +346,13 @@ async fn captions(
     if code(track).is_empty() {
         return Err(upstream("the caption track names no language"));
     }
-    let got = web::page(http, web::url(str_at(track, "/baseUrl"))?).await?;
+    let mut req = FetchRequest::new(web::url(str_at(track, "/baseUrl"))?);
+    if req.url.scheme() != "https" || host(&req.url) != "youtube.com" {
+        return Err(upstream("unexpected caption host"));
+    }
+    req.max_redirects = 0;
+    req.timeout_ms = 8_000;
+    let got = web::good(http.fetch(req).await?)?;
     let xml = String::from_utf8_lossy(&got.body);
     let text = words(&xml);
     if got.truncated
@@ -446,7 +477,13 @@ async fn comments(
         };
         count = count.or_else(|| number(&label(first(&answer, "countText"))));
         let page = find(&answer, "commentEntityPayload");
-        let more = find(&answer, "token").last().and_then(|t| t.as_str());
+        let ids = find(&answer, "videoId");
+        if ids.iter().any(|v| *v != id) || (ids.is_empty() && (!page.is_empty() || count > Some(0)))
+        {
+            return Err(upstream("comment page did not confirm the video"));
+        }
+        let tokens = find(&answer, "token");
+        let more = tokens.last().and_then(|t| t.as_str());
         let before = out.len();
         let size = page.len();
         for c in page {
@@ -460,7 +497,7 @@ async fn comments(
                 token.clone_into(&mut next)
             }
             _ => {
-                let end = more.is_none()
+                let end = tokens.is_empty()
                     && out.len() <= limit
                     && (out.len() > before || count == Some(0))
                     && out.len() - before == size;
@@ -473,7 +510,10 @@ async fn comments(
 fn comment(video: &str, c: &Value) -> Record {
     let said = str_at(c, "/properties/content/content");
     let by = str_at(c, "/author/displayName");
-    let count = |key| number(str_at(&c["toolbar"], key)).unwrap_or(0);
+    let count = |key| match c["toolbar"].pointer(key)?.as_str()? {
+        "" => Some(0),
+        text => number(text),
+    };
     Record {
         topic: SearchTopic::Post,
         title: format!("{by}: {}", headline(said)),
@@ -737,18 +777,26 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                     .and_then(Result::ok)
                     .unwrap_or_default()
             };
+            let deadline = Instant::now() + Duration::from_millis(1200);
             let count = async {
-                match counted {
-                    true => comments(&id, 0, http).await.unwrap_or_default().0,
-                    false => None,
+                if !counted {
+                    return None;
                 }
+                let page = timeout_at(deadline, comments(&id, 0, http)).await.ok()?;
+                page.ok()?.0
             };
             let (player, mut count) = futures_util::join!(details, count);
             // The player can refuse the exact time. The page still gives the day.
             let fallback = !timed && !player["microformat"].is_object();
             let mut page = None;
             if fallback || (counted && count.is_none()) {
-                let data = ask(http, "next", WATCH, about).await.unwrap_or_default();
+                let watch = ask(http, "next", WATCH, about);
+                let by = if fallback { until } else { deadline };
+                let data = timeout_at(by, watch)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 count = count.or_else(|| comments_off(&data).then_some(0));
                 if fallback {
                     page = video(&id, &data).ok();
@@ -884,6 +932,9 @@ async fn read_channel(
             None => fresh.clear(),
         }
     }
+    if first(&data, "channelMetadataRenderer")["externalId"] != id {
+        return Err(upstream("YouTube did not confirm the requested channel"));
+    }
     let about = find(&data["header"], "showEngagementPanelEndpoint");
     let about = about.into_iter().find_map(|e| first(e, "token").as_str());
     let about = async {
@@ -944,7 +995,8 @@ fn channel(data: &Value, about: &Value) -> SondeResult<Record> {
         text += &format!("\n\nLinks:\n\n{}", links.join("\n"));
     }
     let count = |key: &str| number(str_at(more, key));
-    let badge = find(&data["header"], "imageName");
+    let title = &first(&data["header"], "pageHeaderViewModel")["title"];
+    let badge = find(title, "imageName");
     let verified = badge.iter().any(|b| *b == "CHECK_CIRCLE_FILLED");
     let joined = label(&more["joinedDateText"]);
     Ok(Record {
@@ -1016,14 +1068,8 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
     });
     let since = relative.max(req.published_after);
     let widest = since.and_then(|t| WINDOWS.iter().position(|&s| (now - t).num_seconds() <= s));
-    let mut windows = vec![widest];
-    if req.newest_first {
-        for i in [1, 0] {
-            if widest.is_none_or(|last| i < last) {
-                windows.insert(0, Some(i));
-            }
-        }
-    }
+    let early = (0..widest.unwrap_or(2).min(2)).filter(|_| req.newest_first);
+    let windows = early.map(Some).chain([widest]);
     let wanted = req.max_results.min(100);
     let counted = req.search_depth == SearchDepth::Advanced;
     let mut seen = HashSet::new();
@@ -1038,15 +1084,14 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
         let (mut rows, cut) = all("search", &start, wanted, http).await?;
         partial |= cut;
         rows.retain(|r| !seen.contains(&r.url));
-        // A date filter can drop several of the first results. Fill the gaps from the
-        // rest of this page without asking the player about every video by default.
         let mut rows = rows.into_iter();
         let lower = window
             .filter(|w| Some(*w) != widest)
             .and_then(|i| DateTime::from_timestamp(now.timestamp() - WINDOWS[i], 0))
             .or(since);
         for _ in 0..3 {
-            let count = wanted.saturating_sub(hits.len());
+            let left = wanted.saturating_sub(hits.len());
+            let count = if req.newest_first { rows.len() } else { left };
             let mut batch: Vec<_> = rows.by_ref().take(count).collect();
             if batch.is_empty() {
                 break;
@@ -1055,17 +1100,12 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
             for row in batch {
                 if let Some(after) = lower {
                     let date = row.published_date.as_deref().unwrap_or_default();
-                    if let Ok(t) = DateTime::parse_from_rfc3339(date) {
-                        if t < after {
-                            continue;
-                        }
-                    } else {
-                        // A day alone cannot prove a match on the boundary.
-                        let day = after.format("%Y-%m-%d").to_string();
-                        if date <= day.as_str() {
-                            partial |= window == widest && (date.is_empty() || date == day);
-                            continue;
-                        }
+                    let day = after.format("%Y-%m-%d").to_string();
+                    let exact = DateTime::parse_from_rfc3339(date);
+                    partial |=
+                        exact.is_err() && window == widest && (date.is_empty() || date == day);
+                    if exact.map_or(date <= day.as_str(), |time| time < after) {
+                        continue;
                     }
                 }
                 seen.insert(row.url.clone());
@@ -1079,6 +1119,7 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
     }
     if req.newest_first {
         hits.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+        hits.truncate(wanted);
     }
     if partial && hits.len() < wanted {
         let first = hits
