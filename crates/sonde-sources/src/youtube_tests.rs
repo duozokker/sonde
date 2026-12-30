@@ -137,6 +137,7 @@ impl Fetcher for Site {
             "player" => json!({
                 "microformat": { "playerMicroformatRenderer": {
                     "publishDate": match id {
+                        "aaaaaaaaaa2" => "2026-12-22T20:00:02Z",
                         "searchhit01" => "2017-10-06T03:11:24Z",
                         "searchhit02" => "2017-10-06T03:11:25Z",
                         "searchhit03" => "2017-10-06T03:11:26Z",
@@ -222,6 +223,8 @@ async fn a_video_with_transcript_and_comments() {
     assert_eq!(got.len(), 3);
     let said = &got[0].fields;
     assert_eq!(got[0].title, "Original");
+    assert_eq!(said["rounded"], json!(["followers"]));
+    assert_eq!(got[1].fields["rounded"], json!(["likes"]));
     assert_eq!(said["automatic_captions"], true);
     assert_eq!(said["comments_end"], true);
     assert_eq!(
@@ -306,6 +309,10 @@ async fn a_channel_and_its_videos() {
     let got = read("https://www.youtube.com/@example", None, true).await;
     assert_eq!(got.len(), 3);
     let said = &got[0].fields;
+    assert_eq!(said["rounded"], json!(["followers"]));
+    assert!(!got[1].fields.contains_key("rounded"));
+    assert_eq!(got[2].fields["rounded"], json!(["views"]));
+    assert!(marked(&got[2], "missing", "description"));
     assert_eq!(
         (&said["followers"], &said["posts"]),
         (&json!(40_300), &json!(265))
@@ -576,7 +583,11 @@ async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
     assert_eq!(list[1].fields["comments_disabled"], true);
     assert_eq!(list[1].fields["comments"], 0);
     let rounded = json!({"engagementPanelSectionListRenderer":panel("46K")});
-    assert_eq!(panel_count(&rounded), None);
+    let mut video = page_record("aaaaaaaa111");
+    engagement(&mut video, panel_count(&rounded), false);
+    assert_eq!(video.fields["comments"], 46_000);
+    assert!(marked(&video, "rounded", "comments"));
+    assert!(!marked(&video, "missing", "comments"));
 }
 
 fn page_record(id: &str) -> Record {
@@ -651,7 +662,8 @@ async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
     let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
     let started = Instant::now();
     let got = YouTube.read(&url, Some(1), &site).await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() <= Duration::from_secs(2));
+    assert!(marked(&got[0], "missing", "unchecked order"));
     assert_eq!(
         got[1].published_date.as_deref(),
         Some("2026-12-23T20:00:01Z")
@@ -681,6 +693,10 @@ impl Fetcher for Hidden {
             }
             let own = json!({ "metadata": { "channelMetadataRenderer": self.own } });
             response.body = own.to_string().into_bytes().into();
+        }
+        if self.feed.is_empty() && body.contains(r#""continuation":"about""#) {
+            let about = json!({"aboutChannelViewModel":{"videoCountText":"3 videos"}});
+            response.body = about.to_string().into_bytes().into();
         }
         if feed {
             let entry = |(id, day, views): &(&str, &str, &str)| {
@@ -748,7 +764,8 @@ async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
     let (_, ids) = listed_with(site("UULF1"), 2).await;
     assert_eq!(ids, ["hidden00000", "aaaaaaaaaa1"]);
     // The feed of another list, and one that shares nothing with the page.
-    let (_, ids) = listed_with(site("UUSH1"), 2).await;
+    let (got, ids) = listed_with(site("UUSH1"), 2).await;
+    assert_eq!(got[0].fields["missing"], json!(["unchecked order"]));
     assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
     // Nor one that has them in another order.
     for feed in [
@@ -761,7 +778,8 @@ async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
     ] {
         let mut strange = site("UULF1");
         strange.feed = feed;
-        let (_, ids) = listed_with(strange, 2).await;
+        let (got, ids) = listed_with(strange, 2).await;
+        assert_eq!(got[0].fields["missing"], json!(["unchecked order"]));
         assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
     }
 }
@@ -904,6 +922,7 @@ async fn a_feed_behind_the_page_does_not_set_the_counts() {
     let (got, _) = listed_with(site("2350", true), 1).await;
     let old = &got[1].fields;
     // The page rounds down: there are at least as many.
+    assert_eq!(old["rounded"], json!(["views"]));
     assert_eq!((&old["views"], &old["likes"]), (&json!(2400), &json!(12)));
 }
 
@@ -974,4 +993,141 @@ async fn a_refusing_player_leaves_the_counts_of_the_feed() {
     let mut list = [video];
     complete(&mut list, false, &HashSet::new(), &Site { proxy: false }).await;
     assert_eq!(list[0].fields["views"], 26_000);
+}
+
+#[test]
+fn exact_labels_and_counts_replace_abbreviations() {
+    let c = json!({"toolbar":{"likeCountNotliked":"2.1K","likeCountA11y":"2,135 likes","replyCount":"87"}});
+    let got = comment("aaaaaaaaaa1", &c);
+    assert_eq!(got.fields["likes"], 2135);
+    assert_eq!(got.fields["replies"], 87);
+    assert!(!got.fields.contains_key("rounded"));
+    let c = json!({"toolbar":{"likeCountNotliked":"2K","likeCountA11y":"2 thousand likes","replyCount":"1.2K"}});
+    let got = comment("aaaaaaaaaa1", &c);
+    assert_eq!(got.fields["rounded"], json!(["likes", "replies"]));
+    let mut data = channel_page();
+    data["header"]["accessibilityLabel"] = json!("2,134 subscribers");
+    let about = json!({"aboutChannelViewModel":{"subscriberCountText":"2.1K subscribers"}});
+    let got = channel(&data, &about).unwrap();
+    assert_eq!(got.fields["followers"], 2134);
+    assert!(!got.fields.contains_key("rounded"));
+
+    let mut video = page_record("aaaaaaaaaa1");
+    put(&mut video, "views", count("3K views"));
+    update(&mut video, fields([("views", 3000.into())]));
+    assert_eq!(video.fields["rounded"], json!(["followers"]));
+}
+
+#[test]
+fn a_missing_description_differs_from_an_empty_one() {
+    let mut data = channel_page();
+    let meta = &mut data["metadata"]["channelMetadataRenderer"];
+    meta.as_object_mut().unwrap().remove("description");
+    let got = channel(&data, &Value::Null).unwrap();
+    assert_eq!(got.fields["missing"], json!(["description"]));
+    data["metadata"]["channelMetadataRenderer"]["description"] = json!("");
+    let got = channel(&data, &Value::Null).unwrap();
+    assert_eq!(got.fields["description"], "");
+    assert!(!got.fields.contains_key("missing"));
+
+    let mut page = page_of("aaaaaaaaaa1");
+    page["contents"][1]["videoSecondaryInfoRenderer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("attributedDescription");
+    let mut got = video("aaaaaaaaaa1", &page).unwrap();
+    detail(&mut got, &json!({"videoDetails":{"title":"Title"}}));
+    assert_eq!(got.fields["missing"], json!(["description"]));
+    detail(&mut got, &json!({"videoDetails":{"shortDescription":""}}));
+    assert!(!got.fields.contains_key("missing"));
+
+    for tag in [
+        "",
+        "<media:description/>",
+        "<media:description></media:description>",
+    ] {
+        let xml = FEED.replace("<media:description>Two\nlines</media:description>", tag);
+        let got = feed(&xml);
+        assert!(got[0].text.is_empty());
+        assert_eq!(marked(&got[0], "missing", "description"), tag.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_empty_playlist_needs_the_full_page_total() {
+    for (list, limit, unchecked) in [("UULF1", 3, false), ("UULF1", 2, true), ("UUSH1", 3, true)] {
+        let site = Hidden {
+            proxy: true,
+            list,
+            feed: &[],
+            own: json!({}),
+        };
+        let (got, _) = listed_with(site, limit).await;
+        assert_eq!(marked(&got[0], "missing", "unchecked order"), unchecked);
+    }
+}
+
+#[tokio::test]
+async fn a_dated_video_can_still_have_only_a_translated_description() {
+    let mut list = feed(&FEED.replace("<media:description>Two\nlines</media:description>", ""));
+    let stale = HashSet::from([list[0].url.clone()]);
+    complete(&mut list, false, &stale, &Site { proxy: false }).await;
+    assert_eq!(list[0].text, "Short.");
+    assert_eq!(
+        list[0].fields.get("missing"),
+        Some(&json!(["original text"]))
+    );
+}
+
+#[tokio::test]
+async fn two_videos_in_the_same_gap_need_exact_times_to_decide_their_order() {
+    // The page has 1, 2, 3. The playlist has 1, hidden, 3.
+    for proxy in [false, true] {
+        let site = Hidden {
+            proxy,
+            list: "UULF1",
+            feed: &[
+                ("aaaaaaaaaa1", "12-23", "2401"),
+                ("hidden00000", "12-22", "7"),
+                ("aaaaaaaaaa3", "12-21", "2401"),
+            ],
+            own: json!({}),
+        };
+        let (got, ids) = listed_with(site, 4).await;
+        // The player dates 2 one second after the hidden upload. The page gives only a day.
+        let mut expected = ["aaaaaaaaaa1", "hidden00000", "aaaaaaaaaa2", "aaaaaaaaaa3"];
+        if proxy {
+            expected.swap(1, 2);
+        }
+        assert_eq!(ids, expected);
+        assert_eq!(marked(&got[0], "missing", "unchecked order"), !proxy);
+    }
+}
+
+async fn limited_gap(limit: usize) -> Vec<Record> {
+    // The page and feed agree on the first video, but each has a different second one.
+    let site = Hidden {
+        proxy: false,
+        list: "UULF1",
+        feed: &[
+            ("aaaaaaaaaa1", "12-23", "2401"),
+            ("hidden00000", "12-22", "7"),
+        ],
+        own: json!({}),
+    };
+    listed_with(site, limit).await.0
+}
+
+#[tokio::test]
+async fn a_gap_after_the_last_result_does_not_affect_the_list() {
+    let got = limited_gap(1).await;
+    assert_eq!(got.len(), 2);
+    assert!(!marked(&got[0], "missing", "unchecked order"));
+}
+
+#[tokio::test]
+async fn a_gap_across_the_limit_can_change_the_last_result() {
+    let got = limited_gap(2).await;
+    assert_eq!(got.len(), 3);
+    assert!(marked(&got[0], "missing", "unchecked order"));
 }
