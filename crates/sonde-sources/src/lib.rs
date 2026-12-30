@@ -286,8 +286,7 @@ impl Sources {
                 Ok(found) => {
                     // Google knows the posts of these sites. With its answer it does not matter
                     // who else was blocked. Of other sites, one engine's nothing is no proof.
-                    let sure = ranked && by_web::from_google(&found);
-                    if found.results.is_empty() && !sure {
+                    if !(ranked && by_web::from_google(&found)) {
                         let failed = found.engines_failed.into_iter().next();
                         refused = refused.or(failed.map(|f| f.error));
                     }
@@ -297,9 +296,6 @@ impl Sources {
                 Err(_) if by_web::is_extra(ask) => {}
                 Err(error) => refused = refused.or(Some(error)),
             }
-        }
-        if let (true, Some(error)) = (lists.iter().all(Vec::is_empty), refused) {
-            return Err(error);
         }
         for hits in &mut lists {
             hits.retain(|hit| {
@@ -315,27 +311,28 @@ impl Sources {
             // The post alone, not what others say about it.
             let read = source.read(&url, ranked.then_some(0), &*self.http);
             let read = timeout(READING, read).await;
-            let snippet = Record {
-                topic: SearchTopic::Post,
-                title: hit.title,
-                url: hit.url,
-                text: hit.snippet,
-                published_date: hit.published_date,
-                ..Record::default()
-            };
             match read {
-                Ok(Ok(records)) => records
-                    .into_iter()
-                    .next()
-                    .map(|post| by_web::whole(post, snippet)),
+                Ok(Ok(records)) => {
+                    let post = records.into_iter().next()?;
+                    Some(by_web::whole(Some(post), hit, &url))
+                }
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
-                _ => Some(snippet),
+                _ => Some(by_web::whole(None, hit, &url)),
             }
         };
         let posts = stream::iter(posts).map(read).buffered(READERS);
-        let posts = posts.filter_map(|r| async { r.filter(|r| r.topic == SearchTopic::Post) });
-        let fits = |post: &Record| std::future::ready(!ranked || by_web::fits(post, req));
-        let mut posts: Vec<_> = posts.filter(fits).take(req.max_results).collect().await;
+        let fits = |found: &by_web::Found| {
+            found.0.topic == SearchTopic::Post
+                && is_new_enough(&found.0, req)
+                && (!ranked || by_web::fits(found, req))
+        };
+        let posts = posts.filter_map(|found| async { found.filter(fits) });
+        let posts = posts.map(|(post, _)| post).take(req.max_results);
+        let mut posts: Vec<_> = posts.collect().await;
+        if let (true, Some(error)) = (posts.is_empty(), refused) {
+            // What was not asked may have some.
+            return Err(error);
+        }
         if ranked {
             by_web::in_order(&mut posts, req);
         }
@@ -424,21 +421,24 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
     named && here && !asked(&req.exclude_domains)
 }
 
-/// Whether a post is as new as was asked for. One without a date may be.
+/// Whether a post is as new as was asked for. After an exact time only one that proves it, in
+/// a range also one without a date.
 fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
+    let date = record.published_date.as_deref();
+    if let Some(after) = req.published_after {
+        // A day may have begun before.
+        let start = date.map(|date| match date.len() {
+            10 => format!("{date}T00:00:00Z"),
+            _ => date.to_owned(),
+        });
+        let time = start.and_then(|start| DateTime::parse_from_rfc3339(&start).ok());
+        if time.is_none_or(|time| time < after) {
+            return false;
+        }
+    }
     let oldest = req.time_range.and_then(web::since);
-    let Some(date) = &record.published_date else {
-        return true;
-    };
-    if oldest.is_some_and(|oldest| *date < oldest) {
-        return false;
-    }
-    // A day without a time may be late enough.
-    match (DateTime::parse_from_rfc3339(date), req.published_after) {
-        (Ok(time), Some(after)) => time >= after,
-        (Err(_), Some(after)) => web::day(after.timestamp()).is_none_or(|day| *date >= day),
-        _ => true,
-    }
+    date.zip(oldest)
+        .is_none_or(|(date, oldest)| *date >= *oldest)
 }
 
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,

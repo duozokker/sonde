@@ -155,7 +155,12 @@ sentence. X is also looked up on Yahoo, which knows posts that are only hours ol
 Parallel if you set `SONDE_PARALLEL_SEARCH`. `newest_first` and `published_after` work here too.
 
 Such a list is never complete, and the answer says so. It depends on the search engines, at about
-twelve requests a search: a server they block finds little without a proxy or a search key.
+twelve requests a search: a server they block finds little without a proxy or a search key. When
+Google's results are blocked and no other engine finds a post, you get the error, not an empty list.
+
+A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
+`published_after` leaves out what does not prove that it is newer: posts without a date, and those
+of the same day whose hour is unknown.
 
 ## YouTube dates and counts
 

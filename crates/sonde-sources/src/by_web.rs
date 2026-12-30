@@ -1,6 +1,7 @@
 //! Posts of sites that show visitors no search: web search finds them, the site is read.
 
 use crate::web;
+use serde_json::json;
 use sonde_proto::{
     DateTime, Record, SearchHit, SearchRequest, SearchResponse, SearchTopic, TimeRange, Url,
 };
@@ -26,11 +27,11 @@ const DAY: i64 = 86_400;
 const ENOUGH: f64 = 0.6;
 /// Share of them that its excerpt has to have for the post to be read at all.
 const HINT: f64 = 0.33;
-/// Words that say nothing about what a post is about.
-const EMPTY: [&str; 17] = [
-    "and", "con", "das", "del", "der", "die", "for", "from", "für", "how", "las", "los", "that",
-    "the", "this", "und", "with",
-];
+/// Words that say nothing about what a post is about. Those of two letters in the languages of
+/// Europe, since `AI`, `HR` and `KI` do say something.
+const EMPTY: &str = " and con das del der die for from für how las los that the this und with \
+    ab al am an as at be by da de di do du el em en er es et he if il im in is it je la le lo me \
+    mi my ne no ob of on or os ou se si so su te to tu um un up us we wo zu ";
 
 /// The searches that find posts of the source, or `None` when no phrasing for it is known.
 /// `now` in Unix seconds.
@@ -164,19 +165,43 @@ pub(crate) fn candidates(
     posts
 }
 
-/// The post as its site shows it. One that comes without its time comes without its text too,
-/// so what the result page says of both is kept.
-pub(crate) fn whole(mut post: Record, found: Record) -> Record {
-    if post.published_date.is_none() {
-        post.published_date = found.published_date;
-        post.text = format!("{}\n\n{}", found.text, post.text);
+/// A post, and what the result page says about it if the site did not show all of it.
+pub(crate) type Found = (Record, Option<String>);
+
+/// The post as its site shows it, or as far as the result page knows it.
+pub(crate) fn whole(read: Option<Record>, hit: SearchHit, url: &Url) -> Found {
+    let known = read.is_some();
+    let mut post = read.unwrap_or_else(|| Record {
+        topic: SearchTopic::Post,
+        title: hit.title.clone(),
+        url: hit.url,
+        // Not the words of the post, which is said below.
+        text: hit.snippet.clone(),
+        ..Record::default()
+    });
+    // A post that comes without its time comes without most of its text.
+    let part = post.published_date.is_none();
+    if part {
+        let missing = post.fields.entry("missing").or_insert_with(|| json!([]));
+        if let Some(missing) = missing.as_array_mut() {
+            missing.push("text".into());
+        }
     }
-    post
+    let exact = |date: &String| DateTime::parse_from_rfc3339(date).is_ok();
+    if !post.published_date.as_ref().is_some_and(exact) {
+        let number = written(url).and_then(|at| DateTime::from_timestamp(at, 0));
+        let number = number.map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        let day = post.published_date.take().or(hit.published_date);
+        post.published_date = number.or(day);
+    }
+    let excerpt = (known && part).then(|| format!("{} {}", hit.title, hit.snippet));
+    (post, excerpt)
 }
 
 /// Whether a post has enough of the question to be about it.
-pub(crate) fn fits(post: &Record, req: &SearchRequest) -> bool {
-    share(&req.query, &said(post)) >= ENOUGH
+pub(crate) fn fits((post, excerpt): &Found, req: &SearchRequest) -> bool {
+    let excerpt = excerpt.as_deref().unwrap_or_default();
+    share(&req.query, &format!("{} {excerpt}", said(post))) >= ENOUGH
 }
 
 /// Puts the posts with all of the question first, or the newest.
@@ -207,6 +232,7 @@ fn said(post: &Record) -> String {
 /// Share of the words of the question that the text has in some form. None when it lacks what
 /// stands in quotes.
 fn share(query: &str, text: &str) -> f64 {
+    let said = tokens(text);
     let text = flat(text);
     let query = query.to_lowercase().replace(['“', '”', '„'], "\"");
     let mut parts = query.split('"');
@@ -219,23 +245,69 @@ fn share(query: &str, text: &str) -> f64 {
             None => words = words + " " + quoted,
         }
     }
-    // Two letters are a word only in scripts that need no more.
-    let says = |w: &&str| (w.len() > 2) && !EMPTY.contains(w);
+    let says = |w: &&str| w.chars().nth(1).is_some() && !EMPTY.contains(&format!(" {w} "));
     let words: Vec<_> = words
         .split(|c: char| !c.is_alphanumeric())
         .filter(says)
         .collect();
-    let has = words.iter().filter(|w| text.contains(stem(w))).count();
+    let found = words.iter().filter(|w| has(&said, &text, w)).count();
     if words.is_empty() {
         1.0
     } else {
-        has as f64 / words.len() as f64
+        found as f64 / words.len() as f64
     }
 }
-
 fn flat(text: &str) -> String {
     let words: Vec<_> = text.split_whitespace().collect();
     words.join(" ").to_lowercase()
+}
+
+/// The words of a text, and those that a hashtag like `#ColdEmail` is made of.
+fn tokens(text: &str) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let mut start = 0;
+        let mut small = false;
+        for (at, c) in word.char_indices() {
+            if small && c.is_uppercase() {
+                all.insert(word[start..at].to_lowercase());
+                start = at;
+            }
+            small = c.is_lowercase();
+        }
+        if start > 0 {
+            all.insert(word[start..].to_lowercase());
+        }
+        all.insert(word.to_lowercase());
+    }
+    all
+}
+
+/// Of a script that writes words without spaces, or puts `and` and `the` in front without one.
+fn is_joined(c: char) -> bool {
+    matches!(c,
+        '\u{590}'..='\u{6ff}'
+        | '\u{e00}'..='\u{eff}'
+        | '\u{1000}'..='\u{109f}'
+        | '\u{1780}'..='\u{17ff}'
+        | '\u{3040}'..='\u{30ff}'
+        | '\u{3400}'..='\u{9fff}')
+}
+
+/// Whether one of the words said is `word` in some form.
+fn has(said: &HashSet<String>, text: &str, word: &str) -> bool {
+    if word.chars().any(is_joined) {
+        return text.contains(stem(word));
+    }
+    let long = word.chars().count();
+    if long < 5 {
+        // `car` is in `scar`, and `ai` is everywhere.
+        return said.contains(word) || long > 2 && said.contains(&format!("{word}s"));
+    }
+    let start = stem(word);
+    // German writes `Lohnsteuer` for a kind of `Steuer`.
+    let within = |other: &String| other.starts_with(start) || long > 5 && other.contains(word);
+    said.iter().any(within)
 }
 
 /// The start of a word that its other forms share.
@@ -382,12 +454,26 @@ mod tests {
         );
         is("5\" pipe", "a pipe", 1.0);
         is("転職 エンジニア", "エンジニアの転職", 1.0);
+        is("AI", "Tea and cake", 0.0);
+        is("AI agent", "An agent for tea", 0.5);
+        is("ai", "What #OpenAI did", 1.0);
+        is("car winter", "Scar tissue in winter", 0.5);
+        is("used car", "Used cars", 1.0);
+        is("cold email", "#ColdEmail works", 1.0);
+        is("table", "A stable job, vegetables", 0.0);
+        is("steuer", "Die Lohnsteuer steigt", 1.0);
+        is("wärmepumpe", "Unsere Luftwärmepumpen", 1.0);
+        is("生成AI 活用", "生成AIの活用について", 1.0);
+        is("إدارة", "والإدارة الحديثة", 1.0);
         is("التسويق الرقمي", "ذكاء التسويق", 0.5);
         is("how to", "anything", 1.0);
 
         let mut req = SearchRequest::new("remote work burnout");
         let posts = ["remote", "remote work", "burnout at remote work"].map(post);
-        let mut posts: Vec<_> = posts.into_iter().filter(|p| fits(p, &req)).collect();
+        let mut posts: Vec<_> = posts
+            .into_iter()
+            .filter(|p| fits(&(p.clone(), None), &req))
+            .collect();
         assert_eq!(posts.len(), 2);
         in_order(&mut posts, &req);
         assert_eq!(posts[0].text, "burnout at remote work");
@@ -399,17 +485,39 @@ mod tests {
     }
 
     #[test]
-    fn a_post_without_its_time_keeps_what_the_result_page_says() {
-        let found = || Record {
+    fn an_excerpt_is_never_taken_for_the_post() {
+        let url = Url::parse("https://x.com/a/status/2137233076199588299").unwrap();
+        let hit = || SearchHit {
+            url: url.as_str().into(),
+            title: "Kim on X".into(),
+            snippet: "remote burnout …".into(),
             published_date: Some("2026-12-19".into()),
-            ..post("excerpt")
+            ..SearchHit::default()
         };
-        let bare = whole(post("title only"), found());
-        assert_eq!(bare.text, "excerpt\n\ntitle only");
-        assert_eq!(bare.published_date.as_deref(), Some("2026-12-19"));
-        let mut read = found();
-        read.text = "whole".into();
-        assert_eq!(whole(read, found()).text, "whole");
+        let at = "2026-12-27T17:04:07Z";
+        // Not read at all.
+        let unread = whole(None, hit(), &url).0;
+        assert_eq!(unread.text, "remote burnout …");
+        assert_eq!(unread.fields["missing"], json!(["text"]));
+        assert_eq!(unread.published_date.as_deref(), Some(at), "of its number");
+        // Read in part: its own words stay alone, the others only tell what it is about.
+        let part = whole(Some(post("A title")), hit(), &url);
+        assert_eq!(part.0.text, "A title");
+        assert_eq!(part.0.fields["missing"], json!(["text"]));
+        assert!(fits(&part, &SearchRequest::new("remote burnout")));
+        // Read whole.
+        let read = Record {
+            published_date: Some("2026-12-27T17:04:08Z".into()),
+            ..post("All of it")
+        };
+        let read = whole(Some(read), hit(), &url);
+        assert_eq!(read.0.text, "All of it");
+        assert_eq!(
+            read.0.published_date.as_deref(),
+            Some("2026-12-27T17:04:08Z")
+        );
+        assert!(!read.0.fields.contains_key("missing"));
+        assert!(!fits(&read, &SearchRequest::new("remote burnout")));
     }
 
     proptest! {
