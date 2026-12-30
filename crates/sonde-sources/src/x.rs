@@ -10,8 +10,8 @@ use crate::embedded::{date, find, first, headline, host, path, prose, unix, upst
 use crate::web::{api as json, between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive, SondeError,
-    SondeResult, Source, Url, async_trait,
+    DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
+    SondeError, SondeResult, Source, Url, async_trait,
 };
 use tokio::sync::Mutex;
 
@@ -116,6 +116,10 @@ impl X {
                 renewed = true;
                 continue;
             }
+            // An outdated query is 404 too, which says nothing about what was asked for.
+            if got.status == 404 {
+                return Err(upstream("X no longer knows this query"));
+            }
             return crate::web::parse(&crate::web::good(got)?.body);
         }
     }
@@ -126,6 +130,31 @@ impl X {
         thread(&self.ask(http, THREAD, switched(vars)).await?, id)
     }
 
+    /// A single repost comes as `RT @name: …` with no likes of its own. Only the embed names
+    /// the post it shares, which has the counts and the whole text.
+    async fn original(
+        &self,
+        found: Vec<Record>,
+        id: &str,
+        http: &dyn Fetcher,
+    ) -> SondeResult<Vec<Record>> {
+        let shown = embed(&found[0].url, http).await?;
+        let shown = str_at(&shown, "/html").rsplit_once("/status/");
+        let shared = shown.and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next());
+        let shared = shared.ok_or_else(|| upstream("the embed names no post"))?;
+        // Somebody typed these letters.
+        if shared == id {
+            return Ok(found);
+        }
+        let mut all = self.thread(shared, http).await?;
+        let own = &found[0];
+        let author = ["author", "author_url", "handle"];
+        let author = author.map(|k| (k, own.fields.get(k).cloned().unwrap_or_default()));
+        let post = std::mem::take(&mut all[0]);
+        all[0] = repost(post, author, own.url.clone(), own.published_date.clone());
+        Ok(all)
+    }
+
     async fn profile(
         &self,
         name: &str,
@@ -133,6 +162,10 @@ impl X {
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let user = self.ask(http, USER, json!({ "screen_name": name })).await?;
+        // X leaves out an account that does not exist, without an error.
+        if user["errors"].is_null() && user["data"].as_object().is_some_and(|d| d.is_empty()) {
+            return Err(SondeError::not_found("X account", name));
+        }
         let user = &user["data"]["user"]["result"];
         let mut about = profile(user)?;
         let private = user["legacy"]["protected"] == true;
@@ -296,6 +329,33 @@ fn media(tweet: &Value) -> (Vec<Value>, Option<u64>) {
     (all, length)
 }
 
+/// `shared` as the account in `author` passed it on.
+fn repost(
+    mut shared: Record,
+    author: [(&str, Value); 3],
+    url: String,
+    published_date: Option<String>,
+) -> Record {
+    let title = format!(
+        "{} shared {}",
+        author[0].1.as_str().unwrap_or_default(),
+        shared.title
+    );
+    let about = [
+        ("kind", "repost".into()),
+        ("original_author", shared.fields["handle"].clone()),
+        ("parent_url", shared.url.into()),
+    ];
+    let known = about.into_iter().chain(author);
+    shared.fields.extend(known.map(|(k, v)| (k.to_owned(), v)));
+    Record {
+        title,
+        url,
+        published_date,
+        ..shared
+    }
+}
+
 fn tweet(value: &Value) -> Option<Record> {
     // Some posts come wrapped together with who may answer them.
     let t = if value["tweet"].is_object() {
@@ -316,20 +376,8 @@ fn tweet(value: &Value) -> Option<Record> {
         ("handle", handle.into()),
     ];
     let shared = &t["legacy"]["retweeted_status_result"]["result"];
-    if let Some(mut shared) = tweet(shared) {
-        let about = [
-            ("kind", "repost".into()),
-            ("original_author", shared.fields["handle"].clone()),
-            ("parent_url", shared.url.clone().into()),
-        ];
-        let known = about.into_iter().chain(author);
-        shared.fields.extend(known.map(|(k, v)| (k.to_owned(), v)));
-        return Some(Record {
-            title: format!("{name} shared {}", shared.title),
-            url,
-            published_date: time(t),
-            ..shared
-        });
+    if let Some(shared) = tweet(shared) {
+        return Some(repost(shared, author, url, time(t)));
     }
     let note = &t["note_tweet"]["note_tweet_results"]["result"];
     let text = either(t, &["/details/full_text", "/legacy/full_text"]);
@@ -396,7 +444,24 @@ fn thread(answer: &Value, id: &str) -> SondeResult<Vec<Record>> {
     let end = format!("/status/{id}");
     let mut all = tweets(answer);
     let asked = all.iter().position(|p| p.url.ends_with(&end));
-    let mut asked = all.remove(asked.ok_or_else(|| SondeError::not_found("post", id))?);
+    let mut asked = all.remove(asked.ok_or_else(|| {
+        // A post that is protected or for adults only has a tombstone in its place. X repeats
+        // only the id of a post it does not have.
+        let said = find(answer, "tombstone").into_iter();
+        let said = said
+            .map(|t| str_at(t, "/text/text"))
+            .find(|t| !t.is_empty());
+        if let Some(said) = said {
+            return SondeError::new(ErrorCode::Forbidden, format!("X says: {said}"));
+        }
+        let shown = find(answer, "tweet_results");
+        let empty = |t: &&Value| t["rest_id"] == id && t["result"].is_null();
+        if answer["errors"].is_null() && !shown.is_empty() && shown.iter().all(empty) {
+            SondeError::not_found("X post", id)
+        } else {
+            upstream("X does not show this post")
+        }
+    })?);
     all.retain(|p| {
         let parent = p.fields.get("parent_url").and_then(Value::as_str);
         parent.is_some_and(|url| url.ends_with(&end))
@@ -418,11 +483,17 @@ fn profile(user: &Value) -> SondeResult<Record> {
     let known = &user["legacy"];
     let handle = str_at(known, "/screen_name");
     if handle.is_empty() {
-        // Suspended accounts have only a reason.
-        return Err(upstream("X shows no such profile"));
+        // Suspended and age-restricted accounts are there, but have only a message.
+        let why = str_at(user, "/message");
+        return Err(match why {
+            "" => upstream("X does not show this profile"),
+            _ => SondeError::new(ErrorCode::Forbidden, format!("X says: {why}")),
+        });
     }
     let links = [&known["entities"]["description"]["urls"]];
-    let verified = user["is_blue_verified"] == true || known["verified_type"].is_string();
+    // Businesses and governments are named, a paid badge is not.
+    let blue = user["is_blue_verified"] == true;
+    let badge = known["verified_type"].as_str().or(blue.then_some("Blue"));
     Ok(Record {
         title: str_at(known, "/name").to_owned(),
         url: format!("https://x.com/{handle}"),
@@ -442,11 +513,17 @@ fn profile(user: &Value) -> SondeResult<Record> {
                 "category",
                 first(&user["professional"]["category"], "name").clone(),
             ),
-            ("verified", verified.into()),
+            ("verified", badge.is_some().into()),
+            ("verified_type", badge.into()),
             ("joined", since(str_at(known, "/created_at")).into()),
         ]),
         ..Record::default()
     })
+}
+
+async fn embed(post: &str, http: &dyn Fetcher) -> SondeResult<Value> {
+    let query = [("url", post), ("omit_script", "1"), ("dnt", "1")];
+    json(http, link("https://publish.x.com/oembed", &query)?).await
 }
 
 /// `<blockquote><p>text</p>&mdash; Name (@name) <a href="…">October 28, 2022</a></blockquote>`
@@ -493,13 +570,27 @@ impl Source for X {
             Page::Profile(name) => return self.profile(name, limit, http).await,
             Page::Post { who, id } => (who, id),
         };
-        if let Ok(found) = self.thread(id, http).await {
-            return Ok(found);
+        let refused = match self.thread(id, http).await {
+            Ok(found) if found[0].text.starts_with("RT @") => {
+                let own = found[0].clone();
+                return Ok(self.original(found, id, http).await.unwrap_or_else(|_| {
+                    let mut own = Record { cut: true, ..own };
+                    own.fields.insert("kind".into(), "repost".into());
+                    // These zeros are not the counts of the post it shares.
+                    for unknown in ["likes", "comments", "views"] {
+                        own.fields.remove(unknown);
+                    }
+                    vec![own]
+                }));
+            }
+            Ok(found) => return Ok(found),
+            Err(e) => e,
+        };
+        // The embed has no private posts either, so its word alone does not mean there is none.
+        match embed(&format!("https://x.com/{who}/status/{id}"), http).await {
+            Ok(answer) => Ok(vec![embedded(&answer)?]),
+            Err(_) => Err(refused),
         }
-        let post = format!("https://x.com/{who}/status/{id}");
-        let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
-        let answer = json(http, link("https://publish.x.com/oembed", &query)?).await?;
-        Ok(vec![embedded(&answer)?])
     }
 }
 
@@ -633,6 +724,142 @@ mod tests {
         assert_eq!(got.text, "Hello & bye\nnow");
         assert_eq!(got.published_date.as_deref(), Some("2022-10-28"));
         assert!(embedded(&json!({ "html": "" })).is_err());
+    }
+
+    /// Answers the embed and the posts by the ids in their addresses.
+    struct Posts {
+        embed: Option<&'static str>,
+        known: Value,
+    }
+
+    #[async_trait]
+    impl Fetcher for Posts {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let url = req.url.to_string();
+            let (status, body) = if url.contains("activate") {
+                (200, json!({ "guest_token": "1" }))
+            } else if url.contains("oembed") {
+                let html = self.embed.map(|to| {
+                    format!("<a href=\"https://x.com/ada/status/{to}?ref_src=x\">Dec 1, 2026</a>")
+                });
+                (html.as_ref().map_or(404, |_| 200), json!({ "html": html }))
+            } else {
+                let vars = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "variables")
+                    .unwrap()
+                    .1;
+                let vars: Value = serde_json::from_str(&vars).unwrap();
+                let id = vars["focalTweetId"].as_str().unwrap();
+                (200, self.known.get(id).cloned().unwrap_or(Value::Null))
+            };
+            Ok(FetchResponse {
+                final_url: req.url,
+                status,
+                headers: HeaderList::default(),
+                body: Bytes::from(body.to_string()),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_repost_has_the_counts_of_the_post_it_shares() {
+        let mut shared = new("6", "bob", None, 1_798_212_600_000);
+        let own = &mut shared["tweet_results"]["result"];
+        own["details"]["full_text"] = "RT @ada: Tea &amp; cake".into();
+        own["counts"] = json!({ "favorite_count": 0, "reply_count": 0, "retweet_count": 2 });
+        let known = json!({ "6": shared, "5": new("5", "ada", None, 0) });
+        let read = async |embed| {
+            let http = Posts {
+                embed,
+                known: known.clone(),
+            };
+            let url = at("https://x.com/bob/status/6");
+            X::default()
+                .read(&url, None, &http)
+                .await
+                .unwrap()
+                .remove(0)
+        };
+        let got = read(Some("5")).await;
+        assert_eq!(got.url, "https://x.com/bob/status/6");
+        assert_eq!(got.published_date.as_deref(), Some("2026-12-25T15:30:00Z"));
+        assert_eq!(got.text, "Tea & cake https://a.example/");
+        for (key, value) in [
+            ("kind", json!("repost")),
+            ("handle", json!("bob")),
+            ("original_author", json!("ada")),
+            ("parent_url", json!("https://x.com/ada/status/5")),
+            ("likes", json!(7)),
+            ("comments", json!(9)),
+        ] {
+            assert_eq!(got.fields[key], value, "{key}");
+        }
+        assert_eq!(
+            read(Some("6")).await.fields["kind"],
+            "post",
+            "typed by hand"
+        );
+        let alone = read(None).await;
+        assert_eq!(alone.fields["kind"], "repost");
+        assert!(alone.cut && !alone.fields.contains_key("likes"));
+    }
+
+    #[tokio::test]
+    async fn only_the_word_of_x_means_that_there_is_nothing() {
+        let named = |result: Value| json!({ "7": { "tweet_results": result } });
+        let protected = json!({ "tombstone": { "text": { "text": "Not available" } } });
+        for (known, code) in [
+            (named(json!({ "rest_id": "7" })), ErrorCode::NotFound),
+            (
+                named(json!({ "rest_id": "7", "result": protected })),
+                ErrorCode::Forbidden,
+            ),
+            (
+                named(json!({ "rest_id": "7", "result": {} })),
+                ErrorCode::UpstreamFailed,
+            ),
+            (json!({}), ErrorCode::UpstreamFailed),
+        ] {
+            let http = Posts { embed: None, known };
+            let got = X::default()
+                .read(&at("https://x.com/ada/status/7"), None, &http)
+                .await;
+            assert_eq!(got.unwrap_err().code, code);
+        }
+        let gone = json!({ "__typename": "UserUnavailable", "reason": "Suspended",
+                           "message": "User is age-restricted" });
+        assert_eq!(profile(&gone).unwrap_err().code, ErrorCode::Forbidden);
+        assert_eq!(
+            profile(&json!({})).unwrap_err().code,
+            ErrorCode::UpstreamFailed
+        );
+    }
+
+    #[test]
+    fn the_kind_of_badge() {
+        let badge = |blue: bool, kind: Value| {
+            let known = json!({ "screen_name": "ada", "verified_type": kind });
+            let got = profile(&json!({ "is_blue_verified": blue, "legacy": known })).unwrap();
+            (
+                got.fields["verified"].clone(),
+                got.fields.get("verified_type").cloned(),
+            )
+        };
+        assert_eq!(
+            badge(false, json!("Business")),
+            (json!(true), Some(json!("Business")))
+        );
+        assert_eq!(badge(true, Value::Null), (json!(true), Some(json!("Blue"))));
+        assert_eq!(badge(false, Value::Null), (json!(false), None));
     }
 
     /// An account whose list has `pages` pages, or only popular posts when there are none.

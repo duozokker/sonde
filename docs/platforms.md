@@ -12,7 +12,7 @@ refused the direct request, or where the last column says so.
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
-| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
+| X | profile | Biography, exact followers and posts, kind of badge (`Government`, `Business`, `Blue`), the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -81,6 +81,14 @@ leaves out:
   years. Sonde leaves them out, because they would pass for the newest.
 
 When X refuses in the middle, `missing` names `older posts` or `newest posts` too.
+
+Of 40 accounts of public bodies and brands, 25 showed visitors a whole list on 30 December 2026.
+
+## A single post of X
+
+A repost has the text and counts of the post it shares, with `original_author` and `parent_url`.
+X does not name that post to visitors, so Sonde asks the embed for it, which takes two more
+requests. When the embed does not answer, likes, comments and views are left out.
 
 ## Search posts
 
