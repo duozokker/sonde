@@ -568,11 +568,28 @@ fn profile(user: &Value) -> SondeResult<Record> {
     })
 }
 
+/// The embed ends a long text with `…`, and puts the links to pictures and quotes behind it.
+fn is_cut(html: &str) -> bool {
+    let mut said = html.trim_end();
+    while let Some((before, _)) = said
+        .strip_suffix("</a>")
+        .and_then(|said| said.rsplit_once("<a "))
+    {
+        said = before.trim_end();
+    }
+    said.ends_with('…') || said.ends_with("&hellip;")
+}
+
 /// `<blockquote><p>text</p>&mdash; Name (@name) <a href="…">October 28, 2022</a></blockquote>`
 fn embedded(answer: &Value) -> SondeResult<Record> {
     let html = str_at(answer, "/html");
     let body = between(html, "<p", "</p>").and_then(|p| p.split_once('>'));
-    let body = body.map(|(_, body)| prose(body)).unwrap_or_default();
+    let body = body.map(|(_, body)| body).unwrap_or_default();
+    let mut missing = vec!["likes", "comments", "shares", "views"];
+    if is_cut(body) {
+        missing.push("text");
+    }
+    let body = prose(body);
     let author = str_at(answer, "/author_name");
     if author.is_empty() {
         return Err(upstream("the embed names no author"));
@@ -589,6 +606,7 @@ fn embedded(answer: &Value) -> SondeResult<Record> {
         fields: fields([
             ("author", author.into()),
             ("author_url", answer["author_url"].clone()),
+            ("missing", json!(missing)),
         ]),
         ..Record::default()
     })
@@ -769,6 +787,24 @@ mod tests {
         assert_eq!(got.title, "Ada: Hello & bye");
         assert_eq!(got.text, "Hello & bye\nnow");
         assert_eq!(got.published_date.as_deref(), Some("2022-10-28"));
+        let counts = json!(["likes", "comments", "shares", "views"]);
+        assert_eq!(got.fields["missing"], counts, "it shows none");
+        let link = "<a href=\"https://t.co/a\">pic.twitter.com/a</a>";
+        for (html, cut) in [
+            (format!("A long story and… {link}"), true),
+            (format!("A long story …{link} {link}"), true),
+            ("A long story and…".to_owned(), true),
+            (format!("Wait… what? {link}"), false),
+            (link.to_owned(), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(is_cut(&html), cut, "{html}");
+            let mut answer = answer.clone();
+            answer["html"] = format!("<p lang=\"en\">{html}</p>").into();
+            let missing = embedded(&answer).unwrap().fields["missing"].clone();
+            let missing = missing.as_array().unwrap().contains(&json!("text"));
+            assert_eq!(missing, cut, "{html}");
+        }
         assert!(embedded(&json!({ "html": "" })).is_err());
     }
 
