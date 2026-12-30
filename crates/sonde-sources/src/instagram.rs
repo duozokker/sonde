@@ -42,6 +42,9 @@ const SPARE: usize = 12;
 const EXTRAS_PATIENCE: Duration = Duration::from_secs(3);
 /// Requests at the same time for one answer.
 const AT_ONCE: usize = 12;
+/// The same for the posts of an account. With room for more than the twelve of one page, the
+/// next page is asked for while they load, and not only after the first of them.
+const TWO_PAGES: usize = 24;
 /// Accounts asked for the newest posts with a hashtag, and how long they may take together.
 const ACCOUNTS: usize = 36;
 const REELS: usize = 48;
@@ -542,7 +545,7 @@ async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<
             let read = async { Ok(whole(http, str_at(&post?, "/pk"), None).await?.0) };
             (at, read.await)
         })
-        .buffer_unordered(AT_ONCE)
+        .buffer_unordered(TWO_PAGES)
         .boxed();
     let patience = PATIENCE.saturating_sub(started.elapsed());
     let (mut posts, whole) = in_time(asked, patience).await;
@@ -1706,6 +1709,44 @@ mod tests {
         assert_eq!(
             got.unwrap().unwrap()[0].fields["missing"],
             json!(["more posts"])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_page_does_not_wait_for_the_posts_of_the_first() {
+        // Two pages of twelve posts, the usual case for ten wanted.
+        let page = |first: u8, next: bool| {
+            let edges = (first..first + 12).map(|n| {
+                let code = format!("Dh{}", char::from(b'A' + n));
+                json!({ "node": { "code": code, "pk": number_in(&code) } })
+            });
+            let edges: Vec<_> = edges.rev().collect();
+            json!({ "data": { "xig_user_by_username": { "polaris_ordered_timeline_connection": {
+                "edges": edges,
+                "page_info": { "has_next_page": next, "end_cursor": "two" } } } } })
+        };
+        let site = Says(|query: &str, variables: &Value| {
+            Some(match query {
+                TIMELINE if variables["after"].is_null() => page(12, true),
+                TIMELINE => page(0, true),
+                _ => {
+                    let id: u64 = variables["media_id"].as_str().unwrap().parse().unwrap();
+                    let code = format!("Dh{}", char::from(b'A' + (id % 64) as u8));
+                    json!({ "data": { "xig_polaris_media": { "if_not_gated_logged_out": {
+                        "code": code, "user": { "username": "example" },
+                        "taken_at": 1_798_000_000 + id % 64 } } } })
+                }
+            })
+        });
+        let started = Instant::now();
+        let site = Slow(site, Duration::from_secs(1));
+        let got = timeline(&site, "example", 10).await.unwrap();
+        assert_eq!(got.len(), 10);
+        assert!(!got[0].cut);
+        assert_eq!(
+            started.elapsed().as_secs(),
+            3,
+            "two pages, then all posts at once"
         );
     }
 
