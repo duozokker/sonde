@@ -270,7 +270,8 @@ struct Post {
 #[async_trait]
 impl Fetcher for Post {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-        let cookie = req.headers.get("cookie").map(str::to_owned);
+        let cookie = req.headers.get("cookie").filter(|c| c.contains("bcookie"));
+        let cookie = cookie.map(str::to_owned);
         let mut asked = self.asked.lock().unwrap();
         asked.push(cookie.clone());
         let fresh = asked.iter().filter(|c| c.is_none()).count();

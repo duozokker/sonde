@@ -3,7 +3,7 @@
 //! app, which about one visitor in seven gets, also says how often a post was passed on and how
 //! many replies a comment has. So one visitor of each kind is kept as long as it lasts.
 
-use crate::embedded::upstream;
+use crate::embedded::{number, upstream};
 use crate::web;
 use futures_util::{StreamExt, stream};
 use regex::Regex;
@@ -48,10 +48,9 @@ struct Page(String, Design, Option<String>);
 async fn ask(url: &Url, cookie: Option<&str>, http: &dyn Fetcher) -> SondeResult<Page> {
     let mut req = FetchRequest::new(url.clone());
     req.timeout_ms = 8_000;
-    if let Some(cookie) = cookie {
-        let cookie = format!("bcookie={cookie}; lang=v=2&lang=en-us");
-        req.headers.push("cookie", cookie);
-    }
+    let own = cookie.map(|c| format!("bcookie={c}; ")).unwrap_or_default();
+    req.headers
+        .push("cookie", format!("{own}lang=v=2&lang=en-us"));
     let got = web::good(http.fetch(req).await?)?;
     let mut set = got.headers.get_all("set-cookie");
     let new = set.find_map(|c| c.strip_prefix("bcookie=")?.split(';').next());
@@ -144,6 +143,12 @@ pub(crate) struct Counts {
 pub(crate) fn counts(html: &str) -> Counts {
     static SEAM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"',\s*'").expect("constant pattern"));
+    static SHARES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""repostCount-urn:li:\w+:\d+"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#)
+            .expect("constant pattern")
+    });
+    static SHOWN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r">([\d.,]+[KM]?)<").expect("constant pattern"));
     static REPLIES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""replyCountBinding-urn:li:comment:\([^)"]*,(\d+)\)"[^$]{0,80}"\$case":"intValue","intValue":(\d+)"#)
             .expect("constant pattern")
@@ -157,12 +162,23 @@ pub(crate) fn counts(html: &str) -> Counts {
         return Counts::default();
     };
     let state = SEAM.replace_all(state, "");
-    let shares = state.split_once("\"id\":\"repostCount-urn:li:");
-    let shares = shares.and_then(|(_, rest)| {
-        let near = rest.split("\"id\":").next()?;
-        let digits = near.split_once("\"intValue\":")?.1;
-        let end = digits.find(|c: char| !c.is_ascii_digit());
-        digits[..end.unwrap_or(digits.len())].parse().ok()
+    // The page counts for other posts too, and only the first button belongs to this one.
+    let shown = html.split_once("aria-label=\"Repost\"").map(|(_, rest)| {
+        let near = rest.split("aria-label=").next().unwrap_or_default();
+        // Nothing is written where nobody did.
+        SHOWN.captures(near).map_or("0", |c| c.extract::<1>().1[0])
+    });
+    let known = SHARES.captures_iter(&state);
+    let mut known = known.filter_map(|c| c[1].parse::<u64>().ok());
+    let shares = shown.and_then(|shown| {
+        // `12K` is one of the known ones, rounded.
+        let slack = match shown.chars().last()? {
+            'K' => 500,
+            'M' => 500_000,
+            _ => 0,
+        };
+        let shown = number(shown)?;
+        known.find(|n| n.abs_diff(shown) <= slack)
     });
     let own: HashSet<&str> = OWN
         .captures_iter(&state)
@@ -175,5 +191,28 @@ pub(crate) fn counts(html: &str) -> Counts {
     Counts {
         shares,
         replies: replies.collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_count_is_that_of_the_post_itself() {
+        let app = include_str!("../fixtures/linkedin_app.html");
+        let got = counts(app);
+        // The page counts 2 for another post first.
+        assert_eq!(got.shares, Some(1314));
+        assert_eq!(
+            got.replies,
+            HashMap::from([("7542574975000000001".to_owned(), 11)])
+        );
+        let shown = |text: &str| counts(&app.replace("1,314", text)).shares;
+        assert_eq!(shown("1.3K"), Some(1314));
+        // Two numbers that disagree are no answer.
+        assert_eq!(shown("77"), None);
+        assert_eq!(counts(&app.replace("Repost", "Other")).shares, None);
+        assert_eq!(counts("<article>"), Counts::default());
     }
 }
