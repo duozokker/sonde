@@ -278,7 +278,20 @@ impl Sources {
         });
         let mut lists = Vec::new();
         let mut refused = None;
-        let answers = join_all(asks.iter().map(|ask| self.web.search(ask))).await;
+        let mut answers = join_all(asks.iter().map(|ask| self.web.search(ask))).await;
+        let open = asks.iter().zip(&answers).enumerate();
+        let open = open.filter_map(|(i, (ask, answer))| Some((i, by_web::again(ask, answer)?)));
+        let open: Vec<_> = open.filter(|_| ranked).collect();
+        if open.len() <= by_web::AGAIN {
+            let more = join_all(open.iter().map(|(_, ask)| self.web.search(ask))).await;
+            for ((i, _), more) in open.into_iter().zip(more) {
+                if more.is_ok()
+                    && let Ok(first) = std::mem::replace(&mut answers[i], more)
+                {
+                    lists.push(first.results);
+                }
+            }
+        }
         for (ask, answer) in asks.iter().zip(answers) {
             match answer {
                 Ok(found) => {
