@@ -10,8 +10,8 @@ use crate::embedded::{date, find, first, headline, host, path, prose, unix, upst
 use crate::web::{between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    BrowserProfile, DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
-    SondeError, SondeResult, Source, Url, async_trait,
+    BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic,
+    Sensitive, SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::time::Duration;
 use tokio::{sync::Mutex, time::timeout};
@@ -637,9 +637,16 @@ impl Source for X {
         let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
         let mut req = FetchRequest::new(link("https://publish.x.com/oembed", &query)?);
         req.profile = BrowserProfile::Raw;
-        // It refuses posts that X shows to nobody without an account.
-        req.no_fallback = true;
-        let answer = crate::web::json(http, req).await?;
+        // Asked once: what it refuses, X shows to nobody without an account.
+        (req.no_fallback, req.max_redirects) = (true, 0);
+        let got = http.fetch(req).await?;
+        if matches!(got.status, 300..400 | 403) && !got.challenge.is_wall() {
+            return Err(SondeError::new(
+                ErrorCode::Forbidden,
+                "X withholds this post",
+            ));
+        }
+        let answer = crate::web::parse(&crate::web::good(got)?.body)?;
         Ok(vec![embedded(&answer)?])
     }
 }
@@ -648,7 +655,7 @@ impl Source for X {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use sonde_proto::{Bytes, ChallengeVerdict, ErrorCode, FetchResponse, HeaderList};
+    use sonde_proto::{Bytes, ChallengeKind, ChallengeVerdict, FetchResponse, HeaderList};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     fn at(url: &str) -> Url {
@@ -1004,9 +1011,10 @@ mod tests {
         }
     }
 
-    /// Shows no post, and its embed page has this status.
+    /// Shows no post, and its embed page has this status, or a wall in front of it.
     struct Withheld {
         embed: u16,
+        wall: ChallengeKind,
         asked: std::sync::Mutex<Vec<FetchRequest>>,
     }
 
@@ -1022,7 +1030,14 @@ mod tests {
                 body: Bytes::from(r#"{"guest_token":"1"}"#),
                 truncated: false,
                 redirects: Vec::new(),
-                challenge: ChallengeVerdict::default(),
+                challenge: ChallengeVerdict {
+                    kind: if embed {
+                        self.wall
+                    } else {
+                        ChallengeKind::None
+                    },
+                    ..ChallengeVerdict::default()
+                },
                 elapsed_ms: 0,
             })
         }
@@ -1034,13 +1049,20 @@ mod tests {
     #[tokio::test]
     async fn the_embed_page_is_asked_once_and_through_no_proxy() {
         let url = at("https://x.com/bob/status/6");
-        for (embed, want) in [
-            (403, ErrorCode::UpstreamFailed),
-            (429, ErrorCode::RateLimited),
+        let (open, wall) = (ChallengeKind::None, ChallengeKind::CloudflareTurnstile);
+        for (embed, wall, want) in [
+            (403, open, ErrorCode::Forbidden),
+            (302, open, ErrorCode::Forbidden),
+            (404, open, ErrorCode::NotFound),
+            // These are about us and not about the post.
+            (403, wall, ErrorCode::ChallengeBlocked),
+            (429, open, ErrorCode::RateLimited),
+            (503, open, ErrorCode::UpstreamFailed),
         ] {
             for limit in [Some(0), None] {
                 let http = Withheld {
                     embed,
+                    wall,
                     asked: Default::default(),
                 };
                 let got = X::default().read(&url, limit, &http).await;
@@ -1050,9 +1072,9 @@ mod tests {
                     .iter()
                     .filter(|r| r.url.host_str() == Some("publish.x.com"));
                 let embeds: Vec<_> = embeds
-                    .map(|r| (r.no_fallback, r.via_fallback, r.profile))
+                    .map(|r| (r.no_fallback, r.max_redirects, r.profile))
                     .collect();
-                assert_eq!(embeds, [(true, false, BrowserProfile::Raw)]);
+                assert_eq!(embeds, [(true, 0, BrowserProfile::Raw)]);
             }
         }
     }

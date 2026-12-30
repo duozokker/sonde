@@ -45,7 +45,7 @@ mod youtube;
 
 pub use email::email;
 
-use futures_util::{StreamExt as _, future::join_all, stream};
+use futures_util::{StreamExt as _, future::join_all, stream::FuturesOrdered};
 use serde_json::{Value, json};
 use sonde_proto::{
     Citation, DateTime, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit,
@@ -54,7 +54,6 @@ use sonde_proto::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -328,38 +327,59 @@ impl Sources {
             match read {
                 Ok(Ok(records)) => {
                     let post = records.into_iter().next()?;
-                    Some((by_web::whole(Some(post), hit, &url), true))
+                    Some((by_web::whole(Some(post), hit, &url), None))
                 }
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
-                _ => Some((by_web::whole(None, hit, &url), false)),
+                Ok(Err(e)) => Some((by_web::whole(None, hit, &url), Some(e.code))),
+                Err(_) => Some((by_web::whole(None, hit, &url), Some(ErrorCode::Timeout))),
             }
         };
-        let posts = stream::iter(posts).map(read).buffered(READERS);
         let fits = |found: &by_web::Found| {
             found.0.topic == SearchTopic::Post
                 && is_new_enough(&found.0, req)
                 && (!ranked || by_web::fits(found, req))
         };
-        let posts = posts.filter_map(|found| async { found.filter(|(found, _)| fits(found)) });
-        let mut posts = pin!(posts);
-        // X shows some posts to nobody without an account. Others take their place, unless it
-        // withholds so many that it is us whom it refuses.
-        let spare = if name == "x" { READERS } else { 0 };
-        let (mut found, mut shown) = (Vec::new(), 0);
-        while shown < req.max_results
-            && found.len() < req.max_results.saturating_add(spare)
-            && let Some(((post, _), read)) = posts.next().await
-        {
-            shown += usize::from(read);
-            found.push((post, read));
+        let mut waiting = posts.into_iter();
+        let mut reading = FuturesOrdered::new();
+        // No more are started than a list without gaps takes, which reads ahead.
+        let mut starts = req.max_results.saturating_add(READERS - 1);
+        let (mut found, mut full, mut limited) = (Vec::new(), 0, false);
+        while full < req.max_results {
+            while reading.len() < READERS
+                && starts > 0
+                && let Some(next) = waiting.next()
+            {
+                starts -= 1;
+                reading.push_back(read(next));
+            }
+            let Some(next) = reading.next().await else {
+                break;
+            };
+            let error = next.as_ref().and_then(|(_, error)| *error);
+            limited |= error == Some(ErrorCode::RateLimited);
+            let Some(((post, _), _)) = next.filter(|(found, _)| fits(found)) else {
+                starts += usize::from(found.len() < req.max_results);
+                continue;
+            };
+            // Shown to nobody without an account, so another post may take the place.
+            let withheld = error == Some(ErrorCode::Forbidden);
+            full += usize::from(!withheld);
+            found.push((post, withheld));
         }
-        let mut withheld = req.max_results.saturating_sub(shown);
-        found.retain(|(_, read)| {
-            let kept = *read || withheld > 0;
-            withheld -= usize::from(kept && !read);
-            kept
-        });
-        let mut posts: Vec<_> = found.into_iter().map(|(post, _)| post).collect();
+        // A site that has enough of us withholds nothing. Then the list stays as it came.
+        if limited {
+            found.truncate(req.max_results);
+        }
+        let mut spare = found.len().saturating_sub(req.max_results);
+        let mut posts = Vec::new();
+        for (post, withheld) in found.into_iter().rev() {
+            if withheld && spare > 0 {
+                spare -= 1;
+            } else {
+                posts.push(post);
+            }
+        }
+        posts.reverse();
         let mut gaps = vec![
             SondeError::new(
                 ErrorCode::LoginRequired,
