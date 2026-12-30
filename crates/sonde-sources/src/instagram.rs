@@ -971,17 +971,21 @@ fn embedded_profile(about: &Value) -> Option<Vec<Record>> {
     let items = about["graphql_media"].as_array().into_iter().flatten();
     out.extend(items.filter_map(|item| {
         let m = &item["shortcode_media"];
-        post(&json!({
+        let mut item = json!({
             "code": m["shortcode"],
             "user": { "username": about["username"] },
-            "caption": m["edge_media_to_caption"]["edges"][0]["node"],
             "taken_at": m["taken_at_timestamp"],
             "like_count": m["edge_liked_by"]["count"],
             "comment_count": m["edge_media_to_comment"]["count"],
             "like_and_view_counts_disabled": m["like_and_view_counts_disabled"],
             "display_uri": m["display_url"],
             "__typename": if m["is_video"] == true { "XIGPolarisVideoMedia" } else { "" },
-        }))
+        });
+        // An empty list is a post without words.
+        if let Some(edges) = m["edge_media_to_caption"]["edges"].as_array() {
+            item["caption"] = edges.first().map_or(Value::Null, |e| e["node"].clone());
+        }
+        post(&item)
     }));
     Some(out)
 }
@@ -1174,6 +1178,18 @@ mod tests {
         assert_eq!(got[1].url, "https://www.instagram.com/p/DhV6BgVjfta/");
         assert!(got[1].fields["likes"].is_u64() && got[1].published_date.is_some());
         assert!(context("<html></html>").is_none());
+        let caption = |shown: Value| {
+            let mut media = json!({ "shortcode": "Dh" });
+            if !shown.is_null() {
+                media["edge_media_to_caption"] = json!({ "edges": shown });
+            }
+            let about = json!({ "username": "example",
+                "graphql_media": [{ "shortcode_media": media }] });
+            let got = embedded_profile(&about).unwrap().remove(1);
+            let missing = got.fields.get("missing").cloned().unwrap_or_default();
+            missing.to_string().contains("text")
+        };
+        assert!(caption(Value::Null) && !caption(json!([])));
 
         let html = include_str!("../fixtures/instagram_post.html");
         let got = embedded_post(html, "Bs").unwrap();

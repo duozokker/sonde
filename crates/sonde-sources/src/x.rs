@@ -429,8 +429,8 @@ fn tweet(value: &Value) -> Option<Record> {
         });
     }
     let note = &t["note_tweet"]["note_tweet_results"]["result"];
-    let text = either(t, &["/details/full_text", "/legacy/full_text"]);
-    let text = note["text"].as_str().or(text.as_str())?;
+    let short = either(t, &["/details/full_text", "/legacy/full_text"]).as_str();
+    let text = note["text"].as_str().or(short)?;
     let links = [
         &note["entity_set"]["urls"],
         &t["url_entities"],
@@ -442,7 +442,12 @@ fn tweet(value: &Value) -> Option<Record> {
         "/quoted_status_result/result",
     ];
     let quoted = tweet(either(t, &quoted));
-    let own = usize::from(!media.is_empty()) + usize::from(quoted.is_some());
+    // The short form of a long text ends with X's own link, the long one mostly without.
+    let last = text.split_whitespace().last();
+    let own = match last.zip(short) {
+        Some((last, short)) if !short.trim_end().ends_with(last) => 0,
+        _ => usize::from(!media.is_empty()) + usize::from(quoted.is_some()),
+    };
     let mut text = full(text, &links, own);
     let title = format!("{name}: {}", headline(&text));
     if let Some(quoted) = quoted {
@@ -575,7 +580,8 @@ fn is_cut(html: &str) -> bool {
 fn embedded(answer: &Value) -> SondeResult<Record> {
     let html = str_at(answer, "/html");
     let body = between(html, "<p", "</p>").and_then(|p| p.split_once('>'));
-    let body = body.map(|(_, body)| body).unwrap_or_default();
+    let (tag, body) = body.unwrap_or_default();
+    let lang = between(tag, "lang=\"", "\"").filter(|lang| speaks(lang));
     let mut missing = vec!["likes", "comments", "shares", "views"];
     if is_cut(body) {
         missing.push("text");
@@ -597,6 +603,7 @@ fn embedded(answer: &Value) -> SondeResult<Record> {
         fields: fields([
             ("author", author.into()),
             ("author_url", answer["author_url"].clone()),
+            ("lang", lang.into()),
             ("missing", json!(missing)),
         ]),
         ..Record::default()
@@ -777,6 +784,16 @@ mod tests {
         assert_eq!(says(&post), "Read https://t.co/x");
         post["quoted_status_result"] = json!({ "result": old("4", "One", 1) });
         assert!(says(&post).starts_with("Read\n\n> One"));
+        // Only the short form of a long text ends with X's own link.
+        let mut long = old("5", "Read… https://t.co/y", 2);
+        long["legacy"]["extended_entities"] = json!({ "media": picture });
+        for (text, want) in [
+            ("Read all https://t.co/x", "Read all https://t.co/x"),
+            ("Read all https://t.co/y", "Read all"),
+        ] {
+            long["note_tweet"] = json!({ "note_tweet_results": { "result": { "text": text } } });
+            assert_eq!(says(&long), want);
+        }
         let bio = |text: &str| {
             let about = json!({ "screen_name": "ada", "name": "Ada", "description": text });
             profile(&json!({ "legacy": about })).unwrap().text
@@ -808,6 +825,7 @@ mod tests {
         let got = embedded(&answer).unwrap();
         assert_eq!(got.title, "Ada: Hello & bye");
         assert_eq!(got.text, "Hello & bye\nnow");
+        assert_eq!(got.fields["lang"], "en");
         assert_eq!(got.published_date.as_deref(), Some("2022-10-28"));
         let counts = json!(["likes", "comments", "shares", "views"]);
         assert_eq!(got.fields["missing"], counts, "it shows none");
