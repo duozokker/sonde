@@ -188,14 +188,6 @@ async fn carried(
     Err(upstream("the page carries no data"))
 }
 
-/// Names what the platform did not show.
-fn lacks(record: &mut Record, what: &[&str]) {
-    let missing = &mut record.fields.entry("missing").or_insert_with(|| json!([]));
-    if let Some(all) = missing.as_array_mut() {
-        all.extend(what.iter().map(|&w| w.into()));
-    }
-}
-
 fn nodes(list: &Value) -> impl Iterator<Item = &Value> {
     let edges = list["edges"].as_array().into_iter().flatten();
     edges.map(|e| &e["node"])
@@ -282,7 +274,10 @@ fn post(item: &Value) -> Option<Record> {
     let with = with.map(|other| str_at(other, "/username"));
     let with = with.filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(handle));
     let with: Vec<_> = with.map(home).collect();
-    Some(Record {
+    let media = media(item);
+    let shows = item["carousel_media"].as_array().map_or(0, Vec::len);
+    let unread = media.len() < shows;
+    let mut record = Record {
         topic: SearchTopic::Post,
         title: format!("{handle}: {}", headline(text)),
         url: format!("https://www.instagram.com/p/{code}/"),
@@ -297,10 +292,14 @@ fn post(item: &Value) -> Option<Record> {
             ("likes", shown("like_count")),
             ("comments", count(&item["comment_count"])),
             ("views", shown("play_count")),
-            ("media", media(item).into()),
+            ("media", media.into()),
         ]),
         ..Record::default()
-    })
+    };
+    if unread {
+        web::lacks(&mut record, &["media"]);
+    }
+    Some(record)
 }
 
 /// A number that may be written as text, or nothing.
@@ -396,7 +395,7 @@ fn listed(list: Value) -> SondeResult<Value> {
 /// Says that the comments of a post did not come, unless it has none or nobody asked for them.
 fn lacks_comments(record: &mut Record, limit: Option<usize>) {
     if limit != Some(0) && record.fields.get("comments") != Some(&json!(0)) {
-        lacks(record, &["comments"]);
+        web::lacks(record, &["comments"]);
     }
 }
 
@@ -462,7 +461,7 @@ async fn thread(
         } else {
             "more comments"
         };
-        lacks(&mut out[0], &[what]);
+        web::lacks(&mut out[0], &[what]);
     }
     Ok(out)
 }
@@ -676,16 +675,16 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
     let mut head = match head {
         Ok(mut head) => {
             if !head.fields.contains_key("business") {
-                lacks(&mut head, &["category"]);
+                web::lacks(&mut head, &["category"]);
             }
             if !head.fields.contains_key("posts") {
-                lacks(&mut head, &["number of posts"]);
+                web::lacks(&mut head, &["number of posts"]);
             }
             head
         }
         Err(e) => {
             let mut head = less.ok_or(e)?;
-            lacks(&mut head, &["biography", "following"]);
+            web::lacks(&mut head, &["biography", "following"]);
             head
         }
     };
@@ -694,13 +693,13 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
         (posts, _) if private => posts.unwrap_or_default(),
         (Ok(posts), _) => {
             if posts.first().is_some_and(|p| p.cut) {
-                lacks(&mut head, &["some posts"]);
+                web::lacks(&mut head, &["some posts"]);
             } else if posts.len() < wanted && total.is_some_and(|total| total > posts.len() as u64)
             {
                 // The list ended before the number that the profile tells.
                 head.cut = true;
                 let none = posts.is_empty();
-                lacks(&mut head, &[if none { "posts" } else { "older posts" }]);
+                web::lacks(&mut head, &[if none { "posts" } else { "older posts" }]);
             }
             posts
         }
@@ -710,7 +709,7 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
             if !all {
                 head.cut = true;
                 let short = few.len() < wanted;
-                lacks(
+                web::lacks(
                     &mut head,
                     &[if short { "older posts" } else { "some posts" }],
                 );
@@ -719,7 +718,7 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
             few
         }
         (Err(_), None) => {
-            lacks(&mut head, &["posts"]);
+            web::lacks(&mut head, &["posts"]);
             Vec::new()
         }
     };
@@ -899,7 +898,7 @@ async fn newest_of(
 fn part(mut found: Vec<Record>, whole_list: bool, what: &str) -> SondeResult<Vec<Record>> {
     if !whole_list {
         let first = found.first_mut();
-        lacks(first.ok_or_else(|| upstream(BROKEN_OFF))?, &[what]);
+        web::lacks(first.ok_or_else(|| upstream(BROKEN_OFF))?, &[what]);
     }
     Ok(found)
 }
@@ -940,7 +939,7 @@ async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeRe
         } else {
             "more posts"
         };
-        lacks(&mut head, &[what]);
+        web::lacks(&mut head, &[what]);
     }
     Ok([head].into_iter().chain(posts).collect())
 }
@@ -996,7 +995,7 @@ fn embedded_post(html: &str, code: &str) -> Option<Record> {
         "like_count": count("class=\"SocialProof\""),
         "comment_count": count("class=\"CaptionCommentsExpand\""),
     }))?;
-    lacks(&mut record, &["time", "media"]);
+    web::lacks(&mut record, &["time", "media"]);
     Some(record)
 }
 
@@ -1107,6 +1106,11 @@ mod tests {
         assert_eq!(got.fields["author"], "Example");
         assert_eq!(got.fields["likes"], 9);
         assert_eq!(got.fields["media"][1]["type"], "video");
+        assert!(!got.fields.contains_key("missing"));
+        item["carousel_media"][0] = json!({});
+        let got = post(&item).unwrap();
+        assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
+        assert_eq!(got.fields["missing"], json!(["media"]));
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);

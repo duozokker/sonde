@@ -90,14 +90,17 @@ fn video(item: &Value) -> Option<Record> {
         return None;
     }
     let text = caption(item);
-    let images = item["imagePost"]["images"].as_array();
-    let images: Vec<_> = images
+    let shown = item["imagePost"]["images"].as_array();
+    let images: Vec<_> = shown
         .into_iter()
         .flatten()
         .map(|i| str_at(i, "/imageURL/urlList/0"))
         .filter(|url| !url.is_empty())
         .map(|url| json!({ "type": "image", "url": url }))
         .collect();
+    // One without its address would be gone without a word.
+    let unread = images.len() < shown.map_or(0, Vec::len);
+    let missing = unread.then(|| json!(["media"]));
     let (kind, part) = match item["imagePost"].is_object() {
         true => ("post", "photo"),
         false => ("video", "video"),
@@ -128,6 +131,7 @@ fn video(item: &Value) -> Option<Record> {
             ("lang", lang.into()),
             ("duration_s", seconds.into()),
             ("media", images.into()),
+            ("missing", missing.into()),
         ]),
         ..Record::default()
     })
@@ -442,7 +446,7 @@ async fn thread(
     let incomplete = wanted > 0 && (asked.is_err() || short);
     record.cut = incomplete || said.len() > wanted || (wanted > 0 && count > Some(wanted as u64));
     if incomplete {
-        record.fields.insert("missing".into(), json!(["comments"]));
+        web::lacks(&mut record, &["comments"]);
     }
     let said: Vec<_> = said
         .iter()
@@ -611,14 +615,19 @@ mod tests {
 
     #[test]
     fn photos_are_posts() {
-        let item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
+        let mut item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
             "author": { "uniqueId": "ada" }, "textLanguage": "un",
             "imagePost": { "images": [{ "imageURL": { "urlList": ["https://a.example/1.jpg"] } }] } });
         let got = video(&item).unwrap();
         assert_eq!(got.url, "https://www.tiktok.com/@ada/photo/71");
         assert_eq!(got.fields["kind"], "post");
         assert_eq!(got.fields["media"][0]["type"], "image");
-        assert!(!got.fields.contains_key("lang"));
+        assert!(!got.fields.contains_key("lang") && !got.fields.contains_key("missing"));
+        let images = item["imagePost"]["images"].as_array_mut().unwrap();
+        images.push(json!({ "imageURL": { "urlList": [] } }));
+        let got = video(&item).unwrap();
+        assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
+        assert_eq!(got.fields["missing"], json!(["media"]));
     }
 
     #[test]

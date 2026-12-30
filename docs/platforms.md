@@ -92,6 +92,9 @@ there when it has no other at all. With `sort=lowest` or `highest` only the list
 `reviews_read` in the place says how many Sonde looked through. Fewer than asked for, without the
 line that Google has more, are all there are.
 
+A review that Google lists in a form Sonde cannot read is left out, and `missing` in the place names
+`some reviews`. A gallery on Instagram or TikTok that lacks one of its pictures names `media`.
+
 ## Places
 
 `sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and

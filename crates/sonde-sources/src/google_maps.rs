@@ -650,6 +650,11 @@ fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
     if let Some(since) = list.since {
         place.fields.insert("reviews_since".into(), since.into());
     }
+    if list.unread {
+        place
+            .fields
+            .insert("missing".into(), json!(["some reviews"]));
+    }
     place.cut |= list.more;
     [place].into_iter().chain(list.found).collect()
 }
@@ -676,6 +681,8 @@ struct Reviews {
     found: Vec<Record>,
     /// Whether Google has more of what was asked for.
     more: bool,
+    /// Whether Google listed one that is in a form we do not know.
+    unread: bool,
     /// How many were looked through for the stars asked for.
     read: Option<usize>,
     /// From then on none with these stars is missing. Older ones may be. `None` when none is.
@@ -701,6 +708,7 @@ struct Review {
 #[derive(Default)]
 struct Page {
     list: Vec<Review>,
+    unread: bool,
     /// The mark of the next page.
     next: Option<String>,
 }
@@ -739,35 +747,38 @@ async fn listed(place: u64, order: u8, wanted: usize, http: &dyn Fetcher) -> Son
     let mut found: Vec<Record> = Vec::new();
     let (mut seen, mut marks) = (HashSet::new(), HashSet::new());
     let mut next: Option<String> = None;
-    let so_far = |found, more| Reviews {
+    let mut unread = false;
+    let so_far = |found, more, unread| Reviews {
         found,
         more,
+        unread,
         ..Reviews::default()
     };
     for _ in 0..REVIEW_PAGES {
         if found.len() >= wanted {
-            return Ok(so_far(found, false));
+            return Ok(so_far(found, false, unread));
         }
         let got = page(place, order, REVIEWS, next.as_deref(), http).await;
         let got = match got {
             // What is there already counts more than a page that fails.
-            Err(_) if !found.is_empty() => return Ok(so_far(found, true)),
+            Err(_) if !found.is_empty() => return Ok(so_far(found, true, unread)),
             got => got?,
         };
+        unread |= got.unread;
         let new = got.list.into_iter();
         let new = new.filter(|r| r.id.is_empty() || seen.insert(r.id.clone()));
         found.extend(new.map(|r| r.record));
         // Without a mark Google starts again at the first review.
         let Some(more) = got.next else {
-            return Ok(so_far(found, false));
+            return Ok(so_far(found, false, unread));
         };
         // One that was there already leads in a circle, not to the end.
         if !marks.insert(more.clone()) {
-            return Ok(so_far(found, true));
+            return Ok(so_far(found, true, unread));
         }
         next = Some(more);
     }
-    Ok(so_far(found, true))
+    Ok(so_far(found, true, unread))
 }
 
 /// Reviews with these stars, the newest of those looked through first. Google sorts by stars but
@@ -823,6 +834,7 @@ async fn rated(
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_millis() as i64);
     let since = newest.list.iter().map(|r| r.millis).min().unwrap_or(now);
+    let unread = newest.unread || ranked.unread;
     let mut found = newest.list;
     found.extend(ranked.list);
     let mut seen = HashSet::new();
@@ -836,6 +848,7 @@ async fn rated(
     found.sort_by_key(|r| Reverse(r.millis));
     Ok(Reviews {
         more: !all || found.len() > wanted,
+        unread,
         found: found.into_iter().map(|r| r.record).collect(),
         read: Some(read),
         since: (!all).then(|| unix(&json!(since / 1000))).flatten(),
@@ -863,6 +876,7 @@ async fn older(place: u64, recent: &mut Page, http: &dyn Fetcher) -> bool {
             return false;
         }
         reached = page.list.last().map_or(reached, |r| r.millis.min(reached));
+        recent.unread |= page.unread;
         recent.list.extend(page.list);
         if page.next.is_none() {
             return true;
@@ -893,11 +907,13 @@ fn review_list(answer: &Value, place: u64) -> SondeResult<Page> {
     // A place without reviews has the list too, with nothing in it.
     let list = answer.pointer("/1/10").filter(|l| l.is_array());
     let list = list.ok_or_else(|| upstream("the answer holds no list of reviews"))?;
-    let found = list[2].as_array().into_iter().flatten();
+    let found: Vec<_> = list[2].as_array().into_iter().flatten().collect();
+    let read: Vec<_> = found.iter().filter_map(|r| review(r, place)).collect();
     // Empty after the last one.
     let next = Some(web::text(list, "/6")).filter(|m| !m.is_empty());
     Ok(Page {
-        list: found.filter_map(|r| review(r, place)).collect(),
+        unread: read.len() < found.len(),
+        list: read,
         next: next.map(str::to_owned),
     })
 }
@@ -905,6 +921,10 @@ fn review_list(answer: &Value, place: u64) -> SondeResult<Page> {
 fn review(r: &Value, place: u64) -> Option<Review> {
     let stars = r[1].as_u64()?;
     let millis: i64 = web::text(r, "/2/2").parse().ok()?;
+    // Without words there is none. Words in another form would be lost without a word.
+    if !(r[27].is_null() || r[27].is_string()) {
+        return None;
+    }
     let text = prose(web::text(r, "/27"));
     let images = r[14].as_array().into_iter().flatten();
     let images: Vec<_> = images
@@ -1129,6 +1149,9 @@ mod tests {
         full[27] = json!("Gute Lage ~<br>und ruhig, 50 $");
         let mut bare = full.clone();
         (bare[1], bare[27]) = (json!(1), json!(""));
+        let mut strange = full.clone();
+        strange[27] = json!(["words", "in another form"]);
+        assert!(review(&json!(strange), 255).is_none());
         let list = json!([
             null,
             [
@@ -1147,6 +1170,7 @@ mod tests {
         ]);
         let got = review_list(&list, 255).unwrap();
         assert_eq!((got.list.len(), got.next.as_deref()), (2, Some("next")));
+        assert!(got.unread, "the third is in no form we know");
         assert_eq!(got.list[0].id, "Ci9");
         let got: Vec<_> = got.list.into_iter().map(|r| r.record).collect();
         assert_eq!(got[0].text, "Gute Lage ~\nund ruhig, 50 $");
@@ -1170,7 +1194,7 @@ mod tests {
         let holds =
             |list: Value| review_list(&json!([[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]), 1);
         let none = holds(json!([null, null, null, null, null, null, ""])).unwrap();
-        assert!(none.list.is_empty() && none.next.is_none());
+        assert!(none.list.is_empty() && none.next.is_none() && !none.unread);
         assert!(holds(Value::Null).is_err());
         assert!(review_list(&json!([null, []]), 1).is_err());
         assert!(review_list(&json!({"error": {"code": 500}}), 1).is_err());
