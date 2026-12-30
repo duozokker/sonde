@@ -510,7 +510,11 @@ async fn comments(
 fn comment(video: &str, c: &Value) -> Record {
     let said = str_at(c, "/properties/content/content");
     let by = str_at(c, "/author/displayName");
-    let count = |key| number(str_at(&c["toolbar"], key));
+    // The accessible label for an empty counter reads zero.
+    let count = |key| match c["toolbar"].pointer(key)?.as_str()?.trim() {
+        "" => Some(0),
+        text => number(text),
+    };
     Record {
         topic: SearchTopic::Post,
         title: format!("{by}: {}", headline(said)),

@@ -33,7 +33,7 @@ fn comment_page(first: bool) -> Value {
     let entity = json!({
         "properties": { "commentId": id, "content": { "content": "Invented." }, "publishedTime": "2 years ago" },
         "author": { "displayName": "@somebody" },
-        "toolbar": { "likeCountNotliked": "2.1K", "replyCount": "0" },
+        "toolbar": { "likeCountNotliked": "2.1K", "replyCount": "" },
     });
     json!({
         "countText": { "runs": [{ "text": "9,886" }, { "text": " Comments" }] },
@@ -510,10 +510,12 @@ async fn no_count_is_not_zero_without_the_message_on_the_video() {
     assert!(!unknown[0].fields.contains_key("comments_end"));
     assert_eq!(unknown[0].fields["missing"], json!(["comments"]));
     assert!(!unknown[0].fields.contains_key("captions_available"));
-    let toolbar = json!({"likeCountNotliked":"Hidden","replyCount":""});
+    let toolbar = json!({"likeCountNotliked":"Hidden"});
     let hidden = comment("id", &json!({"toolbar":toolbar}));
     assert!(!hidden.fields.contains_key("likes"));
     assert!(!hidden.fields.contains_key("replies"));
+    let zero = comment("id", &json!({"toolbar":{"likeCountNotliked":" "}}));
+    assert_eq!(zero.fields["likes"], 0);
 }
 
 #[test]
