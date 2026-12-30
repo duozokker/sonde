@@ -562,6 +562,12 @@ fn a_repost_does_not_pass_for_the_original() {
         own["original_published_date"].as_str(),
         born("7540441598204186624").as_deref()
     );
+    // Neither its text decides whose numbers they are, nor the date in the data when it was made.
+    let like_a_quote = passed_on(POST)
+        .replace("An invented post.", "&gt; Example: An invented post.")
+        .replacen("2026-12-26T13:00:01.492Z", "2026-12-20T17:35:51.000Z", 1);
+    let own = on_its_page(&like_a_quote);
+    assert!(own["original_likes"] == 138 && like_a_quote.contains("2026-12-20"));
     // Between two pages of one owner only the line above says so.
     let older = format!("data-attributed-urn=\"urn:li:ugcPost:7536068661476913153\" {tag}");
     let planned = POST.replacen(tag, &older, 1);
@@ -580,6 +586,7 @@ fn a_repost_does_not_pass_for_the_original() {
         json!(["likes", "comments", "published_date"])
     );
     assert_eq!(person[3].fields["original_likes"], 8404);
+    assert_eq!(person[3].fields["original_url"], person[3].url);
 }
 
 #[test]
@@ -743,14 +750,22 @@ async fn two_comments_of_one_second_share_no_count() {
 
 #[test]
 fn a_number_nobody_can_read_is_not_zero() {
-    let odd = COMPANY.replacen("data-num-comments=\"27\"", "data-num-comments=\"viele\"", 1);
-    assert_ne!(odd, COMPANY);
-    let got = records(&odd).remove(1).fields;
-    assert_eq!(
-        (&got["likes"], &got["missing"]),
-        (&json!(136), &json!(["comments"]))
-    );
-    assert!(!got.contains_key("comments"));
+    for said in ["viele", "1.3K"] {
+        let said = format!("data-num-comments=\"{said}\"");
+        let odd = COMPANY.replacen("data-num-comments=\"27\"", &said, 1);
+        assert_ne!(odd, COMPANY);
+        let got = records(&odd).remove(1).fields;
+        assert_eq!(
+            (&got["likes"], &got["missing"]),
+            (&json!(136), &json!(["comments"]))
+        );
+        assert!(!got.contains_key("comments"));
+        // Nor does it make a zero of the one that is not there.
+        let alone = odd.replacen("data-num-reactions=\"136\"", "", 1);
+        let got = records(&alone).remove(1).fields;
+        assert_eq!(got["missing"], json!(["likes", "comments"]));
+        assert!(!got.contains_key("likes"));
+    }
 }
 
 #[test]
@@ -777,11 +792,12 @@ fn the_larger_number_of_comments_counts_and_each_comment_once() {
 
 #[test]
 fn a_quote_without_words_on_its_card_has_those_of_the_data() {
-    let quote = |said: &str| {
+    let quote_of = |quoted: &str, said: &str| {
         let shared = "<article data-test-id=\"feed-reshare-content\">\
              <a href=\"https://www.linkedin.com/company/partner?trk=x\" data-x=\"feed-actor-name\">\
              Partner GmbH</a><p data-test-id=\"feed-reshare-content__commentary\">We make parts.</p>\
-             </article>";
+             </article>"
+            .replace("We make parts.", quoted);
         let (tag, by) = (
             "data-id=\"main-feed-card\">",
             "data-x=\"feed-actor-name\">Example</a>",
@@ -792,6 +808,15 @@ fn a_quote_without_words_on_its_card_has_those_of_the_data() {
         let (_, html) = html.split_once("<article").unwrap();
         super::card(&format!("href=\"x\" {html}"), None, said).unwrap()
     };
+    let quote = |said: &str| quote_of("We make parts.", said);
+    // A quoted picture says nothing, so the words can only be those of the post itself.
+    let own = quote_of("", "Our words, all of them.");
+    assert!(
+        own.text.starts_with("Our words, all of them."),
+        "{}",
+        own.text
+    );
+    assert_eq!(own.fields["kind"], "post");
     let own = quote("Our words, all of them.");
     assert_eq!(
         own.text,
@@ -826,6 +851,20 @@ fn two_people_of_one_name_keep_their_own_addresses() {
     let got = records(&html);
     assert_eq!(got[1].fields["handle"], "ada-example");
     assert!(!got[2].fields.contains_key("author_url"));
+}
+
+#[test]
+fn a_name_alone_is_no_proof_when_the_times_differ() {
+    let handle = |html: &str| records(html)[1].fields.get("handle").cloned();
+    let (id, time) = (",7542574975000000001)", "\"2026-12-26T13:00:08.217Z\"");
+    assert!(POST.contains(id) && POST.contains(time));
+    let known = Some(json!("ada-example"));
+    assert_eq!(handle(POST), known);
+    // One of the two does not say when.
+    assert_eq!(handle(&POST.replace(id, ")")), known);
+    assert_eq!(handle(&POST.replace(time, "null")), known);
+    let later = POST.replace(time, "\"2026-12-26T15:00:00.000Z\"");
+    assert_eq!(handle(&later), None);
 }
 
 #[test]
@@ -897,4 +936,45 @@ async fn one_lost_answer_does_not_end_the_search_but_a_refusal_does() {
         let shown = got.unwrap()[0].fields.get("shares").and_then(Value::as_u64);
         assert_eq!(shown, shares, "{status}");
     }
+}
+
+/// Every answer takes a second and is the classic page.
+#[derive(Default)]
+struct Slow(Mutex<usize>);
+
+#[async_trait]
+impl Fetcher for Slow {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        *self.0.lock().unwrap() += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Site::answer(req.url, 200, POST.to_owned())
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_ends_when_another_page_of_the_read_is_refused() {
+    let asked = async |refused_after: Option<u64>, budget: Budget| {
+        let (site, reader, url) = (Slow::default(), LinkedIn::default(), post_url());
+        let search = reader.visitors.page(&url, Design::App, &budget, &site);
+        let other = budget.step(async {
+            tokio::time::sleep(Duration::from_millis(refused_after.unwrap_or(0))).await;
+            match refused_after {
+                Some(_) => Err(SondeError::slow_down(Duration::from_secs(30))),
+                None => Ok(()),
+            }
+        });
+        let (found, _) = tokio::join!(search, other);
+        (found.unwrap_err().code, site.0.into_inner().unwrap())
+    };
+    let long = || Budget::new(Duration::from_secs(60));
+    assert_eq!(asked(None, long()).await, (ErrorCode::UpstreamFailed, 24));
+    // Four are on the way already when the other page is refused, and four came before.
+    let got = asked(Some(1_500), long()).await;
+    assert_eq!(got, (ErrorCode::RateLimited, 8));
+    // Nor is anything asked when the time is over.
+    let got = asked(None, Budget::new(Duration::ZERO)).await;
+    assert_eq!(got, (ErrorCode::Timeout, 0));
 }

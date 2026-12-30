@@ -7,7 +7,7 @@ use crate::budget::Budget;
 use crate::embedded::{find, headline, host, json_after, number, page, path, send, unix};
 use crate::html::text;
 use crate::linkedin_jobs;
-use crate::linkedin_visitor::{Counts, Design, Visitors, counts};
+use crate::linkedin_visitor::{Counts, Design, Visitors, counts, whole};
 use crate::web::{self, between, fields, markdown, plain, text as str_at};
 use futures_util::{StreamExt, stream};
 use regex::Regex;
@@ -178,15 +178,15 @@ fn inside(html: &str, mark: &str, end: &str) -> String {
 }
 
 /// How many likes and comments the card names. It leaves out a zero, but only beside the other
-/// number: a card without both does not say, and neither does a number nobody can read.
+/// number: a card without a number in full does not say.
 /// `of_original` is a card that shows the numbers of a post that was passed on.
 fn tally(post: &mut Record, card: &str, of_original: bool) {
     let said =
         ["reactions", "comments"].map(|what| between(card, &format!("data-num-{what}=\""), "\""));
-    let any = said.iter().any(Option::is_some);
+    let any = said.iter().flatten().any(|said| whole(said).is_some());
     for (key, said) in ["likes", "comments"].into_iter().zip(said) {
         let known = match said {
-            Some(said) => number(said),
+            Some(said) => whole(said),
             None => any.then_some(0),
         };
         if let Some(known) = known {
@@ -206,11 +206,12 @@ fn of(key: &str, of_original: bool) -> String {
     }
 }
 
-/// Whether the numbers beside a post are those of the one that it passes on. A quote without a
-/// word of its own is a post with its own numbers.
+/// Whether the numbers beside a post are those of the one that it passes on, whose address or
+/// author's address it then has. A quote without a word of its own names only an author: it is a
+/// post with its own numbers.
 fn borrows(post: &Record) -> bool {
-    let original = post.fields.get("original_author").and_then(Value::as_str);
-    original.is_some_and(|name| !post.text.starts_with(&format!("> {name}: ")))
+    let original = ["original_url", "original_author_url"];
+    original.iter().any(|k| post.fields.contains_key(*k))
 }
 
 fn media(card: &str) -> Value {
@@ -280,7 +281,8 @@ fn card(card: &str, owner: Option<(&str, &str)>, full: &str) -> Option<Record> {
     // A card of only a video has no place for the text. That of the data may be the quoted one.
     let of_quote = |full: &str| {
         let quoted = quoted.as_deref().map(|q| words(preview(q).unwrap_or(q)));
-        quoted.is_some_and(|q| words(full).starts_with(&q))
+        // Every text starts with the empty one of a quoted picture.
+        quoted.is_some_and(|q| !q.is_empty() && words(full).starts_with(&q))
     };
     if said.trim().is_empty() && !of_quote(full) {
         let start = preview(full);
@@ -435,6 +437,7 @@ fn activity(html: &str, name: &str, home: &str) -> Vec<Record> {
                 ("author_url", home.into()),
                 ("handle", handle(home).into()),
                 ("original_author", original.into()),
+                ("original_url", original.map(|_| url.as_str()).into()),
                 ("media", media(link)),
             ]),
             url,
@@ -542,7 +545,11 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
             }
         }
     }
-    own.published_date = time(p).or(own.published_date);
+    // The data of a repost may be that of the original, its number is its own.
+    own.published_date = match of_original {
+        true => own.published_date.or_else(|| time(p)),
+        false => time(p).or(own.published_date),
+    };
     let homes = comment_cards(html);
     let all = p["comment"].as_array().map(Vec::as_slice);
     let all = all.unwrap_or_default();
@@ -566,7 +573,9 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
     let comments = all.iter().map(|c| {
         let (by, at) = (author(c), time(c));
         let home = at.as_deref().and_then(|at| card_of(&by, Some(at)));
-        let home = home.or_else(|| card_of(&by, None));
+        // The name alone is enough only when a time is missing, not when the two differ.
+        let timeless = |h: &&Comment| at.is_none() || h.id.as_deref().and_then(born).is_none();
+        let home = home.or_else(|| card_of(&by, None).filter(timeless));
         let said = Comment {
             by,
             home: home.and_then(|h| h.home.clone()),
@@ -896,7 +905,7 @@ impl LinkedIn {
         let link = format!("{SITE}/feed/update/{urn}");
         let url = web::url(&link)?;
         let classic = async {
-            let html = self.visitors.page(&url, Design::Classic, http);
+            let html = self.visitors.page(&url, Design::Classic, budget, http);
             match budget.step(html).await {
                 // The site has enough, so the other design is not waited for either.
                 Err(e) if e.code == ErrorCode::RateLimited => Err(e),
@@ -905,7 +914,7 @@ impl LinkedIn {
         };
         let app = async {
             Ok(budget
-                .step(self.visitors.page(&url, Design::App, http))
+                .step(self.visitors.page(&url, Design::App, budget, http))
                 .await)
         };
         let (html, app) = futures_util::try_join!(classic, app)?;
@@ -973,7 +982,7 @@ impl LinkedIn {
         });
         let ask = |of: Option<(Url, String)>| async move {
             let (url, id) = of?;
-            let html = self.visitors.page(&url, Design::App, http);
+            let html = self.visitors.page(&url, Design::App, budget, http);
             let html = budget.step(html).await.ok()?;
             let names = names.get(&id).map(Vec::as_slice).unwrap_or_default();
             Some(counts(&html, &id, names))

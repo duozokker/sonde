@@ -28,7 +28,8 @@ impl Budget {
         enough.clone()
     }
 
-    /// Does this step if there is time left and the site did not ask to be left alone.
+    /// Does this step if there is time left and the site did not ask to be left alone. A step
+    /// may consist of others: then each of them asks again.
     pub(crate) async fn step<T>(
         &self,
         work: impl Future<Output = SondeResult<T>>,
@@ -36,8 +37,12 @@ impl Budget {
         if let Some(enough) = self.enough() {
             return Err(enough);
         }
-        let late = |_| Err(SondeError::timeout("reading", self.of.as_millis() as u64));
-        let got = timeout_at(self.end, work).await.unwrap_or_else(late);
+        let late = || Err(SondeError::timeout("reading", self.of.as_millis() as u64));
+        if Instant::now() >= self.end {
+            return late();
+        }
+        let got = timeout_at(self.end, work).await;
+        let got = got.unwrap_or_else(|_| late());
         if let Err(e) = &got
             && e.code == ErrorCode::RateLimited
         {

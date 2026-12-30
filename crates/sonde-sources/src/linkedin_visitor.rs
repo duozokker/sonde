@@ -3,6 +3,7 @@
 //! app, which about one visitor in seven gets, also says how often a post was passed on and how
 //! many replies a comment has. So one visitor of each kind is kept as long as it lasts.
 
+use crate::budget::Budget;
 use crate::embedded::{number, upstream};
 use crate::web;
 use futures_util::{StreamExt, stream};
@@ -85,11 +86,13 @@ impl Visitors {
         self.slot(design).lock().await.cookie = Some(cookie.to_owned());
     }
 
-    /// The page in this design.
+    /// The page in this design. Every single request asks the budget first: another page of the
+    /// same read may have been refused meanwhile.
     pub(crate) async fn page(
         &self,
         url: &Url,
         design: Design,
+        budget: &Budget,
         http: &dyn Fetcher,
     ) -> SondeResult<String> {
         let slot = self.slot(design);
@@ -101,7 +104,7 @@ impl Visitors {
                 break kept;
             };
             drop(kept);
-            let Page(html, shown, _) = ask(url, Some(&cookie), http).await?;
+            let Page(html, shown, _) = budget.step(ask(url, Some(&cookie), http)).await?;
             if shown == design {
                 return Ok(html);
             }
@@ -117,7 +120,8 @@ impl Visitors {
             Design::Classic => 1,
             Design::App => AT_ONCE,
         };
-        let tries = stream::iter(0..at_once * ROUNDS).map(|_| ask(url, None, http));
+        let tries = stream::iter(0..at_once * ROUNDS);
+        let tries = tries.map(|_| budget.step(ask(url, None, http)));
         let mut tries = tries.buffer_unordered(at_once);
         let end = Instant::now() + SEARCH;
         let mut rest = BREATH;
@@ -163,13 +167,17 @@ pub(crate) struct Counts {
     pub(crate) live: Option<String>,
 }
 
-/// The number a button shows. Nobody is an invisible character, and a form that nobody has seen
-/// yet, such as `1.3K`, is no number.
+/// A number written in full. A form that nobody has seen yet, such as `1.3K`, is none.
+pub(crate) fn whole(said: &str) -> Option<u64> {
+    static WHOLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\d+|\d{1,3}(,\d{3})+)$").expect("constant pattern"));
+    WHOLE.is_match(said).then(|| number(said)).flatten()
+}
+
+/// The number a button shows. Nobody is an invisible character.
 fn shown(button: &str) -> Option<u64> {
     static TAG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("<[^>]*>").expect("constant pattern"));
-    static WHOLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(\d+|\d{1,3}(,\d{3})+)$").expect("constant pattern"));
     let (_, inner) = button.split_once('>')?;
     // The next button begins in the last tag.
     let inner = &inner[..inner.rfind('<').unwrap_or(inner.len())];
@@ -177,8 +185,7 @@ fn shown(button: &str) -> Option<u64> {
     let said = said.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}');
     match said {
         "" => Some(0),
-        said if WHOLE.is_match(said) => number(said),
-        _ => None,
+        said => whole(said),
     }
 }
 
