@@ -43,6 +43,7 @@ Germany. Of the four profiles, two are for adults only and ask visitors to log i
 one has no embed page to tell its number of posts. 37 posts were compared with
 another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
 Likes are missing where the account hides them.
+The time for 10 posts is from before 12 more were read to find the newest.
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
 compared with what the page or another reader shows. YouTube and LinkedIn were read twice too
@@ -145,7 +146,14 @@ embed page shows. An answer that has less than usual says so in `missing`, for e
 A profile page may send the address of a server to the login form, and then needs the proxy. The
 page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
 queries were blocked on purpose: Instagram itself refused none of 410 from one address that day.
-A hashtag takes about 50 requests, an account with 10 posts about 14.
+A hashtag takes about 50 requests, an account with 10 posts about 28: its list is only roughly by
+time, so 12 more posts are read before the newest are chosen.
+
+The list of an account is what Instagram counts. On 30 December 2026 it refused that query to one
+address after roughly 2,000 of them within 13 minutes, while posts and profiles still answered. A
+hashtag needs up to 36 lists, an account with 10 posts two. Posts that come from the embed page
+instead are always named in `missing`, as `older posts` when there are fewer than asked for, else
+as `some posts`.
 
 ## Terms and personal data
 
