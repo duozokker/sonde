@@ -28,7 +28,8 @@ use serde_json::{Map, Value};
 ///   `kind` (`post`, `video`, `reel`, `short`, `live`, `article`, `thread`, `reply`,
 ///   `repost`), `media` (a list of
 ///   `{type, url}` with `image`, `video`, `audio` or `link`), `lang`, `community`, `duration_s`,
-///   `original_author` of a repost
+///   `original_author` of a repost, `with` (the profile URLs of the others who published it
+///   together, where the platform names them)
 /// - from an archive instead of the site itself: `archive` (its name), `counted_at` (when it took
 ///   the counts)
 /// - comment and review, with the topic `post`: `parent_url` (what it is about), `author`,
