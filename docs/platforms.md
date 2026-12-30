@@ -55,8 +55,8 @@ in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platfor
 
 A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
 without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
-2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
-the right one may be close: `company/lego-group`, not `company/the-lego-group`.
+2 of 42 reads on 29 December 2026. A company address that does not exist answers with the error
+`not_found`, and the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 
 ## Reviews
 

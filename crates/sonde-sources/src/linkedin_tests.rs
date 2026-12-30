@@ -282,6 +282,38 @@ async fn a_post_without_data_is_asked_for_again() {
     );
 }
 
+/// Answers 404, but the addresses that contain the text with 500.
+struct Gone(&'static str);
+
+#[async_trait]
+impl Fetcher for Gone {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let broken = !self.0.is_empty() && req.url.path().contains(self.0);
+        Site::answer(req.url, if broken { 500 } else { 404 }, String::new())
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test]
+async fn a_company_is_gone_only_when_no_address_has_it() {
+    let code = async |path: &str, broken| {
+        let url = Url::parse(&format!("https://www.linkedin.com/{path}")).unwrap();
+        let read = LinkedIn.read(&url, None, &Gone(broken)).await;
+        read.unwrap_err().code
+    };
+    assert_eq!(code("company/none", "").await, ErrorCode::NotFound);
+    for one in ["guest/company", "guest/school", "/company/none"] {
+        let code = code("company/none", one).await;
+        assert_eq!(code, ErrorCode::UpstreamFailed, "{one}");
+    }
+    // One address only: no proof.
+    for path in ["in/none", "feed/update/urn:li:activity:7542574946422579201"] {
+        assert_eq!(code(path, "").await, ErrorCode::LoginRequired, "{path}");
+    }
+}
+
 proptest! {
     #[test]
     fn a_page_cut_anywhere_is_survived(at in 0usize..6000, from in 0usize..200) {
