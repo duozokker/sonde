@@ -183,8 +183,11 @@ address after roughly 2,000 of them within 13 minutes, while posts and profiles 
 hashtag needs up to 36 lists, an account with 10 posts two. Posts that come from the embed page
 instead are always named in `missing`, as `older posts` when there are fewer than asked for, else
 as `some posts`. A list that ends before the number of posts that the profile tells is named too,
-comments that only the post itself brought are `more comments`, and a hashtag whose accounts or reels
-broke off has `posts of some accounts`, or is an error when nothing was found.
+fewer comments than asked for and than the post tells are `more comments`, and a hashtag whose accounts or reels
+broke off has `posts of some accounts`, or is an error when nothing was found. The number of
+comments counts replies too, which visitors do not get and no answer tells apart. So a list can be
+called short although it is whole: this was so for 3 of 38 posts, with 17 of 39, 12 of 13 and 17 of
+20 comments.
 
 ## Terms and personal data
 
