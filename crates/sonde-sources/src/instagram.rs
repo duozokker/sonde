@@ -271,6 +271,11 @@ fn post(item: &Value) -> Option<Record> {
         _ => "post",
     };
     let name = Some(str_at(item, "/user/full_name")).filter(|n| !n.is_empty());
+    // It stands in the lists of these too, under the name of the first.
+    let with = item["coauthor_producers"].as_array().into_iter().flatten();
+    let with = with.map(|other| str_at(other, "/username"));
+    let with = with.filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(handle));
+    let with: Vec<_> = with.map(home).collect();
     Some(Record {
         topic: SearchTopic::Post,
         title: format!("{handle}: {}", headline(text)),
@@ -281,6 +286,7 @@ fn post(item: &Value) -> Option<Record> {
             ("author", name.unwrap_or(handle).into()),
             ("handle", handle.into()),
             ("author_url", home(handle).into()),
+            ("with", with.into()),
             ("kind", kind.into()),
             ("likes", shown("like_count")),
             ("comments", count(&item["comment_count"])),
@@ -1749,6 +1755,47 @@ mod tests {
             assert_eq!(got[0].fields["private"], true);
             assert_eq!(got[0].fields["missing"], json!(["category"]));
         }
+    }
+
+    #[tokio::test]
+    async fn a_joint_post_names_the_others_and_nothing_is_guessed() {
+        let site = Says(|query: &str, variables: &Value| {
+            Some(match query {
+                PROFILE => json!({ "data": { "xig_user_by_username": {
+                    "pk": "1", "username": "example" } } }),
+                TIMELINE => list_of(&CODES, ""),
+                POST => {
+                    let code = asked_for(variables);
+                    let mut answer = whole_post(code, "");
+                    let shown = &mut answer["data"]["xig_polaris_media"]["if_not_gated_logged_out"];
+                    let (owner, others) = match code {
+                        // Made together, under the name of the other account.
+                        "DhC" => (
+                            "other",
+                            json!([
+                            { "username": "example", "pk": "1" }, { "username": "Other" }]),
+                        ),
+                        "DhB" => ("example", json!([])),
+                        _ => ("other", Value::Null),
+                    };
+                    shown["user"]["username"] = owner.into();
+                    shown["coauthor_producers"] = others;
+                    answer
+                }
+                _ => refusal(),
+            })
+        });
+        let got = ask_for(&site, "example/", Some(3)).await.unwrap();
+        assert_eq!(codes(&got), CODES);
+        assert_eq!(got[1].fields["handle"], "other");
+        let page = json!(["https://www.instagram.com/example/"]);
+        assert_eq!(got[1].fields["with"], page);
+        assert!(!got[2].fields.contains_key("with"), "its own");
+        assert_eq!(got[3].fields["handle"], "other");
+        assert!(
+            !got[3].fields.contains_key("with"),
+            "in the list, but without proof"
+        );
     }
 
     #[tokio::test]
