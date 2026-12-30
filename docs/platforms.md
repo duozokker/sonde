@@ -185,14 +185,21 @@ and may omit recent uploads.
 Basic search skips the extra request for each comment count. Advanced search, video pages and
 channel lists with a limit report zero and `comments_disabled: true` when the page says
 comments are off. Lists retry a missing total once within the same time budget. Sonde also
-checks the comment panel for an exact count, ignoring rounded labels such as 46K.
+checks the comment panel for a count. Each record lists abbreviated counts in `rounded`.
+For example, 2.1K likes gives `"likes": 2100, "rounded": ["likes"]`. An exact label like
+2,135 likes takes precedence when available in the same response.
 The `missing` list names unknown totals and absent channel IDs, and `original text` where YouTube
-gave a title or description only in its own translation. Views and likes come from several places
-of different age; Sonde keeps the highest of each. When comments were requested,
+gave a title or description only in its own translation. A missing `description` means no
+full description was supplied. An explicitly empty description counts as present.
+Views and likes come from several snapshots. Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
 Channel profiles include `channel_id`, the original `description` and the creation date
 in `joined`, with the UTC time when the channel feed supplies it.
+On a channel list, `unchecked order` in the channel's `missing` means the playlist feed
+could not confirm the sequence. A video may be missing between two results. This differs
+from `older posts`, which concerns the end of the list. An empty feed needs no check when
+the page already lists every video in its exact total.
 
 ## Transcripts
 

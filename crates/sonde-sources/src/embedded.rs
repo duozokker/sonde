@@ -82,6 +82,26 @@ pub(crate) fn first<'a>(value: &'a Value, key: &str) -> &'a Value {
 
 /// `25,922,284 views`, `1.2M` and `576 thousand likes` as numbers.
 pub(crate) fn number(text: &str) -> Option<u64> {
+    count(text).map(|n| n.value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Count {
+    pub value: u64,
+    pub rounded: bool,
+}
+
+impl Count {
+    pub fn exact(value: u64) -> Self {
+        Self {
+            value,
+            rounded: false,
+        }
+    }
+}
+
+/// Keep the precision of counts abbreviated with a scale, even for an integer like 2K.
+pub(crate) fn count(text: &str) -> Option<Count> {
     let text = text.trim();
     let end = text
         .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
@@ -94,8 +114,15 @@ pub(crate) fn number(text: &str) -> Option<u64> {
         "b" | "billion" => 1e9,
         _ => 1.0,
     };
-    let value: f64 = digits.replace(',', "").parse().ok()?;
-    Some((value * factor).round() as u64)
+    let digits = digits.replace(',', "");
+    if factor == 1.0 && !digits.contains('.') {
+        return digits.parse().ok().map(Count::exact);
+    }
+    let value: f64 = digits.parse().ok()?;
+    Some(Count {
+        value: (value * factor).round() as u64,
+        rounded: factor != 1.0,
+    })
 }
 
 /// `Oct 5, 2017` and `Premiered October 28, 2022` as `2017-10-05`.
