@@ -665,7 +665,7 @@ impl LinkedIn {
         if found.is_empty() {
             // Some posts, such as those that quote another, come without data.
             let page = match &html {
-                Err(e) if e.code == ErrorCode::NotFound => return Err(e.clone()),
+                Err(e) if e.code == ErrorCode::NotFound => return Err(hidden()),
                 Ok(html) if html.contains("<article") => html.clone(),
                 _ => page(http, web::url(&format!("{SITE}/embed/feed/update/{urn}"))?).await?,
             };
@@ -728,7 +728,12 @@ impl LinkedIn {
                 let mut req = FetchRequest::new(web::url(&format!("{SITE}/in/{name}"))?);
                 req.via_fallback = true;
                 req.timeout_ms = 8_000;
-                let found = records(&send(http, req).await?);
+                let html = match send(http, req).await {
+                    // One address without a page proves nothing.
+                    Err(e) if e.code == ErrorCode::NotFound => return Err(hidden()),
+                    html => html?,
+                };
+                let found = records(&html);
                 return (!found.is_empty()).then_some(found).ok_or_else(hidden);
             }
             Target::Organization(kind, name) => (kind, name),
@@ -742,12 +747,16 @@ impl LinkedIn {
             false => name,
         };
         let mut last = hidden();
+        // An organisation is gone when none of its addresses has a page.
+        let mut gone = Vec::new();
         // A school is also known as a company, but not under that address.
-        for path in [
+        let paths = [
             format!("/organization-guest/{kind}/{name}"),
             format!("/organization-guest/school/{name}"),
             format!("/{kind}/{name}"),
-        ] {
+        ];
+        let addresses = paths.len();
+        for path in paths {
             match page(http, web::url(&format!("{SITE}{path}"))?).await {
                 Ok(html) => {
                     let mut found = records(&html);
@@ -758,11 +767,12 @@ impl LinkedIn {
                         return Ok(found);
                     }
                 }
-                Err(e) if e.code == ErrorCode::NotFound => return Err(e),
+                Err(e) if e.code == ErrorCode::NotFound => gone.push(e),
                 Err(e) => last = e,
             }
         }
-        Err(last)
+        let sure = gone.len() == addresses;
+        Err(gone.pop().filter(|_| sure).unwrap_or(last))
     }
 }
 

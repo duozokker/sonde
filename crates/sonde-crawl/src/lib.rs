@@ -537,7 +537,7 @@ impl Crawler for DefaultCrawler {
             })?;
         let known = match &inner.sources {
             Some(sources) if reads_site(&req) => {
-                sources.read(&req.url, req.options.max_items).await
+                sources.read(&req.url, req.options.max_items).await?
             }
             _ => None,
         };

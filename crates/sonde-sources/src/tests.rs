@@ -140,10 +140,20 @@ async fn web_topics_go_to_the_web_and_empty_topics_say_so() {
 async fn a_failed_or_unknown_site_falls_back_to_the_page() {
     let url = |host: &str| Url::parse(&format!("https://{host}/1")).unwrap();
     let ok = Fixed("a.example", Ok(vec![record("x", ("author", "Kim"))]));
-    let s = sources(vec![ok, Fixed("b.example", Err(ErrorCode::UpstreamFailed))]);
-    assert!(s.read(&url("a.example"), None).await.is_some());
-    assert!(s.read(&url("b.example"), None).await.is_none());
-    assert!(s.read(&url("c.example"), None).await.is_none());
+    let gone = || Err(ErrorCode::NotFound);
+    let s = sources(vec![
+        ok,
+        Fixed("b.example", Err(ErrorCode::UpstreamFailed)),
+        Fixed("d.example", gone()),
+        Fixed("linkedin", gone()),
+    ]);
+    assert!(s.read(&url("a.example"), None).await.unwrap().is_some());
+    for host in ["b.example", "c.example", "d.example"] {
+        assert!(s.read(&url(host), None).await.unwrap().is_none(), "{host}");
+    }
+    // A source that is sure of it is believed.
+    let gone = s.read(&url("linkedin"), None).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
 }
 
 #[tokio::test]
@@ -152,7 +162,7 @@ async fn a_limit_counts_what_the_page_lists() {
     let s = sources(vec![Fixed("a.example", Ok(list.to_vec()))]);
     let url = Url::parse("https://a.example/").unwrap();
     for (limit, want) in [(None, 4), (Some(2), 3), (Some(0), 1), (Some(usize::MAX), 4)] {
-        assert_eq!(s.read(&url, limit).await.unwrap().1.len(), want);
+        assert_eq!(s.read(&url, limit).await.unwrap().unwrap().1.len(), want);
     }
 }
 
