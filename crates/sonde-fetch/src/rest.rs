@@ -43,7 +43,7 @@ impl Resting {
     /// After a `429`. Never shortens a pause.
     pub(crate) fn add(&self, url: &Url, headers: &HeaderList) {
         let mut pause = pause_after_429(headers);
-        if url.path() == CAPTIONS {
+        if key(url).ends_with(CAPTIONS) {
             pause = pause.max(CAPTIONS_REST);
         }
         let until = Instant::now() + pause;
@@ -127,6 +127,9 @@ mod tests {
         resting.add(&site, &after("7"));
         let left = resting.check(&site).unwrap_err().retry_after_ms.unwrap();
         assert!((590_000..=600_000).contains(&left), "{left}");
+        let other = url("https://a.test/api/timedtext");
+        resting.add(&other, &after("7"));
+        assert!(resting.check(&other).unwrap_err().retry_after_ms.unwrap() <= 7_000);
     }
 
     #[test]
