@@ -137,6 +137,8 @@ pub(crate) struct Counts {
     pub(crate) shares: Option<u64>,
     /// By the id of the comment. Only comments to the post itself, not replies.
     pub(crate) replies: HashMap<String, u64>,
+    /// The recording of a live event, which the other design leaves out.
+    pub(crate) live: Option<String>,
 }
 
 /// The state that the app starts from, a script in pieces: `[ '…', '…' ]`.
@@ -158,6 +160,12 @@ pub(crate) fn counts(html: &str) -> Counts {
         Regex::new(r#"createdRepliesAnchor-urn:li:comment:\([^)"]*,(\d+)\)"#)
             .expect("constant pattern")
     });
+    static LIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#""src":"(https://dms\.licdn\.com/playlist/vid/[^"\\]*/live-[^"\\]*)","type":"video/mp4""#,
+        )
+        .expect("constant pattern")
+    });
     let Some((_, state)) = html.split_once(STATE) else {
         return Counts::default();
     };
@@ -168,6 +176,9 @@ pub(crate) fn counts(html: &str) -> Counts {
         // Nothing is written where nobody did.
         SHOWN.captures(near).map_or("0", |c| c.extract::<1>().1[0])
     });
+    let own = html.split("aria-label=\"Repost\"").next();
+    let live = own.is_some_and(|own| own.contains("id=\"liveVideoUpdate"));
+    let live = live.then(|| LIVE.captures(&state)).flatten();
     let known = SHARES.captures_iter(&state);
     let mut known = known.filter_map(|c| c[1].parse::<u64>().ok());
     let shares = shown.and_then(|shown| {
@@ -191,6 +202,7 @@ pub(crate) fn counts(html: &str) -> Counts {
     Counts {
         shares,
         replies: replies.collect(),
+        live: live.map(|c| c[1].to_owned()),
     }
 }
 
@@ -214,5 +226,15 @@ mod tests {
         assert_eq!(shown("77"), None);
         assert_eq!(counts(&app.replace("Repost", "Other")).shares, None);
         assert_eq!(counts("<article>"), Counts::default());
+
+        let video = "https://dms.licdn.com/playlist/vid/v2/D4/live-vod/0/1?e=1&t=x";
+        let state = format!(r#"[ '{{"src":"{video}","type":"video/mp4"}},"#);
+        let app = app.replacen("[ '", &state, 1);
+        assert_eq!(counts(&app).live, None);
+        let event = r#"<div id="liveVideoUpdateReplaceableSlot:1"></div><a aria-label="Comment">"#;
+        let own = app.replacen("<a aria-label=\"Comment\">", event, 1);
+        assert_eq!(counts(&own).live.as_deref(), Some(video));
+        let of_another = format!("{app}{event}");
+        assert_eq!(counts(&of_another).live, None);
     }
 }

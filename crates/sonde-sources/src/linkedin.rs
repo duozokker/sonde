@@ -6,7 +6,7 @@
 use crate::embedded::{find, headline, host, json_after, number, page, path, send, unix};
 use crate::html::text;
 use crate::linkedin_jobs;
-use crate::linkedin_visitor::{Design, Visitors, counts};
+use crate::linkedin_visitor::{Counts, Design, Visitors, counts};
 use crate::web::{self, between, fields, markdown, plain, text as str_at};
 use futures_util::{StreamExt, stream};
 use regex::Regex;
@@ -651,6 +651,20 @@ async fn more(html: &str, limit: usize, known: &mut Vec<Record>, http: &dyn Fetc
     }
 }
 
+/// What only the rarer design tells of a post.
+fn complete(post: &mut Record, counts: &Counts) {
+    match counts.shares {
+        Some(shares) => drop(post.fields.insert("shares".into(), shares.into())),
+        None => lacks(post, "shares"),
+    }
+    if let Some(live) = &counts.live
+        && !post.fields.contains_key("media")
+    {
+        let video = json!([{"type": "video", "url": live}]);
+        post.fields.insert("media".into(), video);
+    }
+}
+
 impl LinkedIn {
     async fn post(&self, urn: &str, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let link = format!("{SITE}/feed/update/{urn}");
@@ -679,10 +693,7 @@ impl LinkedIn {
             found.extend(shown.into_iter().map(|c| c.record(&link)));
         }
         let counts = app.as_deref().map(counts).unwrap_or_default();
-        match counts.shares {
-            Some(shares) => drop(found[0].fields.insert("shares".into(), shares.into())),
-            None => lacks(&mut found[0], "shares"),
-        }
+        complete(&mut found[0], &counts);
         // Only where each comment has its card, they are surely the same.
         let same = ids.len() + 1 == found.len();
         for (at, comment) in found.iter_mut().skip(1).enumerate() {
@@ -704,16 +715,13 @@ impl LinkedIn {
         });
         let ask = |url: Option<Url>| async move {
             let html = self.visitors.page(&url?, Design::App, http).await.ok()?;
-            counts(&html).shares
+            Some(counts(&html))
         };
         let urls: Vec<_> = urls.collect();
         let found = stream::iter(urls).map(ask).buffered(AT_ONCE);
         let found: Vec<_> = found.collect().await;
-        for (post, shares) in posts.iter_mut().zip(found) {
-            match shares {
-                Some(n) => drop(post.fields.insert("shares".into(), n.into())),
-                None => lacks(post, "shares"),
-            }
+        for (post, counts) in posts.iter_mut().zip(found) {
+            complete(post, &counts.unwrap_or_default());
         }
     }
 
