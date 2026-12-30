@@ -87,11 +87,8 @@ Of 40 accounts of public bodies and brands, 25 showed visitors a whole list on 3
 ## A single post of X
 
 A repost has the text and counts of the post it shares, with `original_author` and `parent_url`.
-X does not name that post to visitors, so Sonde asks the embed for it, which takes two more
-requests. When the embed does not answer, likes, comments and views are left out.
-
-`not_found` means that X itself has no such account or post. Suspended, age-restricted and
-protected ones are there: Sonde does not call them missing, and has no text of them.
+This takes one more request. When X does not answer it within 2 s, `missing` names `kind`, and
+the counts too where they may be those of the repost, which X writes as 0.
 
 ## Search posts
 
