@@ -439,6 +439,7 @@ async fn scrape_stays_on_http_when_a_browser_would_not_help() {
             Reply {
                 status: 429,
                 challenge: ChallengeKind::RateLimited,
+                headers: vec![("Retry-After".into(), "7".into())],
                 ..reply("slow down")
             },
         ),
@@ -452,15 +453,13 @@ async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     ]);
     let chromium = Chromium::new(Ok("rendered"));
     let with = builder(&web).browser(chromium.clone()).build().unwrap();
-    for u in ["https://a.test/", "https://a.test/limited"] {
-        assert!(
-            !with
-                .scrape(ScrapeRequest::new(url(u)))
-                .await
-                .unwrap()
-                .rendered
-        );
-    }
+    let plain = ScrapeRequest::new(url("https://a.test/"));
+    assert!(!with.scrape(plain).await.unwrap().rendered);
+    let limited = ScrapeRequest::new(url("https://a.test/limited"));
+    let error = with.scrape(limited.clone()).await.unwrap_err();
+    assert_eq!(error, SondeError::slow_down(Duration::from_secs(7)));
+    let map = with.map(MapRequest::new(limited.url)).await.unwrap_err();
+    assert_eq!(map, error);
     let mut never = ScrapeRequest::new(url("https://a.test/spa"));
     never.options.render = RenderMode::Never;
     assert!(!with.scrape(never).await.unwrap().rendered);
@@ -550,10 +549,13 @@ async fn refused_renders_go_through_the_fallback_proxy() {
             .unwrap();
         let mut req = ScrapeRequest::new(url("https://a.test/"));
         req.options.proxy = own_proxy.then(|| "http://93.184.215.14:1".parse().unwrap());
-        let got = c.scrape(req).await.unwrap();
+        let got = c.scrape(req).await;
         let renders = chromium.renders.lock().unwrap();
-        assert_eq!(got.rendered, !renders.is_empty());
-        assert_eq!(got.status == 429, limited || html.starts_with("too-many"));
+        if limited || html.starts_with("too-many") {
+            assert_eq!(got.unwrap_err().code, ErrorCode::RateLimited);
+        } else {
+            assert!(got.unwrap().rendered);
+        }
         renders.iter().map(|r| r.via_fallback).collect::<Vec<_>>()
     };
     let (shell, wall) = (
@@ -1121,7 +1123,7 @@ fn delayed(secs: u64, reply: Reply) -> Reply {
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(200), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -2275,14 +2277,22 @@ async fn a_crawl_waits_for_a_site_that_is_left_alone() {
     let job = crawler.start(request("https://a.test/")).await.unwrap();
     until("the refusal", || web.count(limited) > 0).await;
     let asked = tokio::time::Instant::now();
+    // Only what reached the site counts as a try.
+    until("a long pause", || web.count(limited) > 4).await;
+    let refused = Reply {
+        headers: vec![("Retry-After".into(), "120".into())],
+        ..status(429)
+    };
+    web.pages.lock().unwrap().insert(limited.into(), refused);
+    until("a real refusal", || web.count(limited) > 5).await;
     web.pages.lock().unwrap().insert(limited.into(), page(&[]));
     while !crawler.job(&job.id).await.unwrap().status.is_terminal() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(crawler.job(&job.id).await.unwrap().completed, 2);
-    assert_eq!(web.count(limited), 2);
+    assert_eq!(web.count(limited), 7, "not once during the pause");
     let waited = asked.elapsed();
-    assert!(waited >= Duration::from_secs(29), "{waited:?}");
+    assert!(waited >= Duration::from_secs(5 * 30 + 119), "{waited:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -270,10 +270,8 @@ async fn load_page(
         match loaded {
             Ok(scraped) => {
                 let response = &scraped.response;
-                if response.status == 429 || response.challenge.kind == ChallengeKind::RateLimited {
+                if let Some(pause) = scraped.retry_after {
                     throttled = true;
-                    let backoff = Duration::from_secs(1 << attempt);
-                    let pause = scraped.retry_after.unwrap_or(backoff);
                     // Who refused may be another host than the one that led there.
                     let refused = scraped.final_url.host_str().unwrap_or(&host);
                     ctx.inner.limiter.penalize(refused, pause);
@@ -282,7 +280,7 @@ async fn load_page(
                         sleep(pause).await;
                         continue;
                     }
-                    let error = SondeError::new(ErrorCode::RateLimited, "target is rate limiting")
+                    let error = SondeError::slow_down(pause)
                         .with_fix("Raise delay_ms or lower concurrency.");
                     return done(Outcome::Failed(error), throttled, spaced);
                 }
@@ -311,10 +309,9 @@ async fn load_page(
                 };
                 return done(outcome, throttled, spaced);
             }
-            // Not asked: this host, or one it leads to, wanted a pause before.
-            Err(e) if e.code == ErrorCode::RateLimited && attempt < RATE_LIMIT_RETRIES => {
+            // Not asked, so no attempt: this host, or one it leads to, wanted a pause before.
+            Err(e) if e.code == ErrorCode::RateLimited => {
                 sleep(Duration::from_millis(e.retry_after_ms.unwrap_or(1000))).await;
-                attempt += 1;
             }
             Err(e) if e.is_retryable() && attempt == 0 => attempt += 1,
             Err(e) => return done(Outcome::Failed(e), throttled, spaced),

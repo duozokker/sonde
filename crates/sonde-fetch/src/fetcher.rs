@@ -31,8 +31,6 @@ use wreq_util::{Emulation, Platform, Profile};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_PER_HOST: usize = 32;
-/// The page of a `429` is worth no longer wait.
-const PAGE_OF_429: Duration = Duration::from_secs(2);
 /// How long a host that refused a direct request is asked through the fallback proxy.
 const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
@@ -258,6 +256,7 @@ impl WreqFetcher {
         let eligible = req.proxy.is_none()
             && default.is_none()
             && req.trust == EgressTrust::Untrusted
+            && !req.by_key
             && (req.only_asks
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
@@ -391,8 +390,9 @@ impl WreqFetcher {
             let host = url.host_str().unwrap_or_default().to_owned();
             // Trust covers the configured origin only, not wherever it redirects.
             let trusted = req.trust == EgressTrust::Operator && url.origin() == req.url.origin();
+            let keyed = req.by_key && url.origin() == req.url.origin();
             // Who brings a proxy or a key is counted by the site on their own.
-            let shared = req.proxy.is_none() && !trusted;
+            let shared = req.proxy.is_none() && !trusted && !keyed;
             let _target_pin = if trusted {
                 None
             } else {
@@ -469,18 +469,12 @@ impl WreqFetcher {
             self.resting.add(&url, &headers);
         }
         let has_body = method != Method::HEAD && !matches!(status, 204 | 304);
-        let (body, truncated) = if has_body {
+        let (body, truncated) = if status == 429 {
+            // An answer already, and its page says nothing more.
+            (Bytes::new(), has_body)
+        } else if has_body {
             let host = url.host_str().unwrap_or_default();
-            let read = read_body(response, req.max_bytes, host);
-            if status == 429 {
-                // An answer already, whatever becomes of its page.
-                let read = tokio::time::timeout(PAGE_OF_429, read).await;
-                read.ok()
-                    .and_then(Result::ok)
-                    .unwrap_or((Bytes::new(), true))
-            } else {
-                read.await?
-            }
+            read_body(response, req.max_bytes, host).await?
         } else {
             (Bytes::new(), false)
         };

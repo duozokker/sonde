@@ -82,6 +82,9 @@ impl Collector {
             Ok(page) => page,
             Err(e) => return Some(e),
         };
+        if let Some(pause) = page.retry_after {
+            return Some(SondeError::slow_down(pause));
+        }
         // `example.com` -> `docs.example.com` must not filter out every link.
         self.scope.add(&page.final_url);
         self.section.add(&page.final_url);

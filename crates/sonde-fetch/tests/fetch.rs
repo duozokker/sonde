@@ -734,10 +734,9 @@ async fn a_429_counts_without_its_page() {
         .unwrap()
         .with_fallback_proxies(proxies);
     for (n, path) in ["/broken", "/stalled"].into_iter().enumerate() {
-        let got = fetcher
-            .fetch(FetchRequest::new(site.url_for("a.test", path)))
-            .await
-            .unwrap();
+        let mut req = FetchRequest::new(site.url_for("a.test", path));
+        req.timeout_ms = 1_500;
+        let got = fetcher.fetch(req).await.unwrap();
         assert_eq!((got.status, got.truncated), (429, true), "{path}");
         let asked = all.iter().flat_map(Server::seen);
         let asked = asked.filter(|seen| seen.method != "CONNECT").count();
@@ -787,31 +786,40 @@ async fn a_pause_holds_for_who_is_on_the_way_already() {
 }
 
 #[tokio::test]
-async fn the_operators_key_is_counted_apart_but_not_after_a_redirect() {
+async fn a_key_is_counted_apart_but_not_after_a_redirect() {
     let site = Server::start(|seen| match seen.target.as_str() {
         "/away" => {
-            let host = seen.header("host").unwrap().replace("localhost", "b.test");
+            let host = seen.header("host").unwrap().replace("a.test", "b.test");
             Reply::redirect(302, &format!("http://{host}/"))
         }
         "/ok" => Reply::html("ok"),
+        "/refused" => Reply::new(403, "no"),
         _ => Reply::new(429, ""),
     })
     .await;
-    let guard = TestGuard::with(&[("localhost", site.addr), ("b.test", site.addr)]);
-    let fetcher = WreqFetcher::new(guard, None).unwrap();
-    let ask = |host: &str, path: &str, trust| {
+    let proxy = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let guard = TestGuard::with(&[("a.test", site.addr), ("b.test", site.addr)]);
+    let proxies = [ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap()];
+    let fetcher = WreqFetcher::new(guard, None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |host: &str, path: &str, by_key| {
         let mut req = FetchRequest::new(site.url_for(host, path));
-        req.trust = trust;
+        req.by_key = by_key;
         fetcher.fetch(req)
     };
-    let (key, visitor) = (EgressTrust::Operator, EgressTrust::Untrusted);
-    assert_eq!(ask("localhost", "/", key).await.unwrap().status, 429);
-    assert_eq!(ask("localhost", "/ok", visitor).await.unwrap().body, "ok");
-    assert_eq!(ask("localhost", "/", visitor).await.unwrap().status, 429);
-    assert_eq!(ask("localhost", "/ok", key).await.unwrap().body, "ok");
+    let (key, visitor) = (true, false);
+    let private = ask("localhost", "/ok", key).await.unwrap_err();
+    assert_eq!(private.code, ErrorCode::EgressBlocked);
+    assert_eq!(ask("a.test", "/refused", key).await.unwrap().status, 403);
+    assert!(proxy.seen().is_empty(), "nobody else sees the key");
+    assert_eq!(ask("a.test", "/", key).await.unwrap().status, 429);
+    assert_eq!(ask("a.test", "/ok", visitor).await.unwrap().body, "ok");
+    assert_eq!(ask("a.test", "/", visitor).await.unwrap().status, 429);
+    assert_eq!(ask("a.test", "/ok", key).await.unwrap().body, "ok");
 
     assert_eq!(ask("b.test", "/", visitor).await.unwrap().status, 429);
-    let error = ask("localhost", "/away", key).await.unwrap_err();
+    let error = ask("a.test", "/away", key).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::RateLimited);
 }
 

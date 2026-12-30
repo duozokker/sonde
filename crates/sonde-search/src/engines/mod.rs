@@ -229,14 +229,24 @@ impl Client {
                 .get(name)
                 .and_then(|v| v.trim().parse::<i64>().ok())
         };
-        let quota_spent = number("x-ratelimit-remaining") == Some(0);
         let status = resp.status;
-        if status == 429 || (status == 403 && quota_spent) {
-            let reset = number("x-ratelimit-reset").filter(|_| quota_spent);
-            let left = reset.map(|at| at.saturating_sub(chrono::Utc::now().timestamp()));
-            let left = left.and_then(|s| u64::try_from(s).ok());
-            let said = sonde_proto::retry_after(&resp.headers).or(left.map(Duration::from_secs));
-            let wait = said.unwrap_or_else(|| sonde_proto::pause_after_429(&resp.headers));
+        let wait = if status == 429 {
+            Some(sonde_proto::pause_after_429(&resp.headers))
+        } else if status == 403 && number("x-ratelimit-remaining") == Some(0) {
+            // How GitHub says that the quota is used up.
+            let left = number("x-ratelimit-reset").map(|at| {
+                let left = at.saturating_sub(chrono::Utc::now().timestamp());
+                Duration::from_secs(left.try_into().unwrap_or(0))
+            });
+            Some(
+                sonde_proto::retry_after(&resp.headers)
+                    .or(left)
+                    .unwrap_or_else(|| sonde_proto::pause_after_429(&resp.headers)),
+            )
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
             let mut error = SondeError::slow_down(wait);
             error.message = format!("{} is rate limiting", self.engine);
             return error;
@@ -407,13 +417,7 @@ mod tests {
             wait(&[("Retry-After", "soon"), ("Retry-After", "7")]),
             7_000
         );
-        let reset = (chrono::Utc::now().timestamp() + 900).to_string();
-        let spent = [
-            ("x-ratelimit-remaining", "0"),
-            ("x-ratelimit-reset", &reset),
-        ];
-        assert!((890_000..=900_000).contains(&wait(&spent)));
-        assert_eq!(wait(&[spent[0], spent[1], ("Retry-After", "7")]), 7_000);
+        assert_eq!(wait(&[("Retry-After", "86400")]), 3_600_000);
         let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(90)).to_rfc2822();
         assert!((80_000..=90_000).contains(&wait(&[("Retry-After", &date)])));
     }

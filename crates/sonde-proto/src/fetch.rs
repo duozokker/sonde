@@ -159,6 +159,10 @@ pub struct FetchRequest {
     /// request goes its normal way.
     #[serde(skip)]
     pub via_fallback: bool,
+    /// Carries the operator's own key, by which the API counts: neither shares the pause after
+    /// a `429` nor goes through `fallback_proxies`. Ends with a redirect to another origin.
+    #[serde(skip)]
+    pub by_key: bool,
     /// Not settable through JSON.
     #[serde(skip)]
     pub trust: EgressTrust,
@@ -188,6 +192,7 @@ impl FetchRequest {
             max_redirects: default_max_redirects(),
             only_asks: false,
             via_fallback: false,
+            by_key: false,
             trust: EgressTrust::Untrusted,
         }
     }

@@ -11,7 +11,7 @@ use sonde_proto::{
     BrowserPool, Bytes, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
     ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
     ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
-    SondeError, SondeResult, retry_after,
+    SondeError, SondeResult, pause_after_429,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
@@ -19,7 +19,6 @@ use url::Url;
 
 /// Slack on top of the fetcher's own timeout before we give up on it.
 const FETCH_GRACE: Duration = Duration::from_secs(1);
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Whatever a caller asks for: a page holds one of few slots meanwhile.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
 const MAX_WAIT_MS: u64 = 60_000;
@@ -42,6 +41,7 @@ pub(crate) struct Scraped {
     pub final_url: Url,
     /// As received, or as Chromium left it.
     pub body: Bytes,
+    /// After a `429`: how long the site wants to be left alone.
     pub retry_after: Option<Duration>,
     pub validators: Validators,
 }
@@ -212,7 +212,7 @@ impl Pipeline {
             }
         };
 
-        let retry_after = retry_after(&got.headers).map(|pause| pause.min(MAX_RETRY_AFTER));
+        let retry_after = (got.status == 429).then(|| pause_after_429(&got.headers));
         // A rendered page is more than the document they stand for.
         let validators = if rendered {
             Validators::default()
