@@ -2,7 +2,7 @@
 //! plugin that shows a page on other sites.
 
 use crate::embedded::{
-    find, first, headline, host, json_after, meta, number, open, path, send, unix, upstream,
+    find, first, headline, host, json_after, landed, meta, number, open, path, send, unix, upstream,
 };
 use crate::web::{self, fields, text as str_at};
 use futures_util::join;
@@ -55,11 +55,12 @@ fn read_page(html: &str, url: &Url) -> SondeResult<Vec<Record>> {
     // "Siemens, Munich. 1,719,038 followers · 1,680 talking about this. What it does."
     let about = meta(html, "og:description");
     // A login has none, while a page always does, in whatever language it tells its numbers.
+    let login = SondeError::new(
+        ErrorCode::LoginRequired,
+        "Facebook shows this page only after a login",
+    );
     if title.is_empty() {
-        return Err(SondeError::new(
-            ErrorCode::LoginRequired,
-            "Facebook shows this page only after a login",
-        ));
+        return Err(login);
     }
     let followers = about
         .split_once(" followers")
@@ -125,6 +126,10 @@ fn read_page(html: &str, url: &Url) -> SondeResult<Vec<Record>> {
             ]),
             ..Record::default()
         });
+    }
+    // "Log into Facebook", unless it is the name of a page that shows something.
+    if title.to_lowercase().starts_with("log in") && followers.is_none() && out.len() == 1 {
+        return Err(login);
     }
     Ok(out)
 }
@@ -249,7 +254,7 @@ impl Source for Facebook {
             http.login(&site, PAUSE)?;
             let mut again = FetchRequest::new(url.clone());
             again.via_fallback = true;
-            read_page(&send(http, again).await?, url)
+            read_page(&landed(web::good(http.fetch(again).await?)?)?, url)
         };
         let (whole, plugin) = join!(timeout(PATIENCE, whole), plugin(http, name));
         let late = |_| Err(SondeError::timeout("page", PATIENCE.as_millis() as u64));
@@ -407,6 +412,7 @@ mod tests {
     }
 
     const ENGLISH: &str = r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 9 followers · 1 talking about this. Tea.">"#;
+    const TITLED: &str = r#"<meta property="og:title" content="Log in or sign up to view"><meta property="og:description" content="See posts, photos and more on Facebook.">"#;
     const GERMAN: &str = r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 1,719,038 Follower · 1 Person spricht darüber. Tea.">"#;
 
     #[tokio::test]
@@ -416,6 +422,7 @@ mod tests {
             (ENGLISH, "", "shown"),
             (GERMAN, "", "shown"),
             ("Log in", "", "login"),
+            (TITLED, "", "login"),
             (ENGLISH, "/login/?next=example", "login"),
         ] {
             let site = Known {
@@ -430,6 +437,41 @@ mod tests {
                 Err(e) => assert_eq!((want, e.code), ("login", ErrorCode::RateLimited)),
             }
         }
+    }
+
+    #[test]
+    fn a_page_may_be_named_like_the_login() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        let named = ENGLISH.replacen("Example", "Log Into Nature", 1);
+        assert_eq!(read_page(&named, &url).unwrap()[0].fields["followers"], 9);
+        let post = r#"<script data-sjs>{"comet_sections":{"message":{"text":"Tea"}}}</script>"#;
+        let posts = TITLED.to_owned() + post;
+        assert_eq!(read_page(&posts, &url).unwrap().len(), 2);
+    }
+
+    /// Shows this address its login, and the proxy a page that ended there.
+    struct Away;
+
+    #[async_trait]
+    impl Fetcher for Away {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let (proxy, plugin) = (req.via_fallback, req.url.path().starts_with("/plugins/"));
+            let mut got = MockRuntime::default().fetcher().fetch(req).await?;
+            got.status = if plugin { 500 } else { 200 };
+            got.body = if proxy { ENGLISH } else { "Log in" }.into();
+            got.final_url = got.final_url.join("/login/?next=example").unwrap();
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_at_the_proxy_is_not_a_page() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        let got = Facebook.read(&url, Some(0), &Away).await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::LoginRequired);
     }
 
     #[tokio::test]
