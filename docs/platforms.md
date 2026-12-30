@@ -226,6 +226,9 @@ for every dub; these come last. Where people wrote all captions, YouTube does no
 spoken. Then the owner's description decides, `lang` is missing, and a song described in another
 language may come with a translation. Sonde never asks YouTube to translate captions.
 
+Add `&cc_load_policy=0` to a watch URL when the transcript is not needed: `lang` still comes, and
+YouTube limits the text of captions sooner than anything else.
+
 Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
 regional variant. Human captions come first, then automatic ones, including those of a dub.
 Without a match the normal choice applies. `automatic_captions` identifies an automatic
