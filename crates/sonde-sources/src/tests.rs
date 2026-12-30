@@ -210,7 +210,8 @@ impl Source for Closed {
     }
 }
 
-struct Web(Vec<&'static str>);
+/// The addresses it finds, and the engines that answered; one more is always blocked.
+struct Web(Vec<&'static str>, Vec<&'static str>);
 
 #[async_trait]
 impl SearchEngine for Web {
@@ -220,6 +221,10 @@ impl SearchEngine for Web {
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
         let quoted = req.query.contains(r#""x.com" "status""#);
         assert!(quoted || req.engines == ["yahoo"], "{}", req.query);
+        // Only the parts of a time window ask one engine alone.
+        if quoted && !req.engines.is_empty() && self.1 == ["tonline", "not its parts"] {
+            return Err(SondeError::new(ErrorCode::ChallengeBlocked, "blocked"));
+        }
         let hit = |url: &&str| SearchHit {
             url: (*url).to_owned(),
             snippet: "an example".into(),
@@ -227,6 +232,7 @@ impl SearchEngine for Web {
         };
         Ok(SearchResponse {
             results: self.0.iter().map(hit).collect(),
+            engines_used: self.1.iter().map(|e| (*e).to_owned()).collect(),
             engines_failed: vec![EngineFailure {
                 engine: "other".into(),
                 error: SondeError::new(ErrorCode::Forbidden, "blocked"),
@@ -240,13 +246,16 @@ impl SearchEngine for Web {
 async fn posts_of_a_site_without_search_come_from_the_web() {
     let mut s = sources(Vec::new());
     s.list = vec![Box::new(Closed)];
-    s.web = Arc::new(Web(vec![
-        "https://x.com/a",
-        "https://x.com/a/status/2",
-        "https://x.com/a/status/1",
-        "https://x.com/a/status/3",
-        "https://other.example/a/status/1",
-    ]));
+    s.web = Arc::new(Web(
+        vec![
+            "https://x.com/a",
+            "https://x.com/a/status/2",
+            "https://x.com/a/status/1",
+            "https://x.com/a/status/3",
+            "https://other.example/a/status/1",
+        ],
+        Vec::new(),
+    ));
     let mut req = SearchRequest::new("example");
     req.topic = SearchTopic::Post;
     assert_eq!(
@@ -269,8 +278,18 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
     assert_eq!(s.search(&req).await.unwrap().results.len(), 2);
     req.time_range = Some(sonde_proto::TimeRange::Year);
     assert_eq!(s.search(&req).await.unwrap().results.len(), 1);
-    s.web = Arc::new(Web(Vec::new()));
-    assert_eq!(s.search(&req).await.unwrap_err().code, ErrorCode::Forbidden);
+    for (answered, want) in [
+        (vec!["bing"], Err(ErrorCode::Forbidden)),
+        (vec!["tonline"], Ok(0)),
+        (
+            vec!["tonline", "not its parts"],
+            Err(ErrorCode::ChallengeBlocked),
+        ),
+    ] {
+        s.web = Arc::new(Web(Vec::new(), answered));
+        let got = s.search(&req).await;
+        assert_eq!(got.map(|r| r.results.len()).map_err(|e| e.code), want);
+    }
 }
 
 #[test]

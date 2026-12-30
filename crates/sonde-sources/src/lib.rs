@@ -284,17 +284,18 @@ impl Sources {
         for (ask, answer) in asks.iter().zip(answers) {
             match answer {
                 Ok(found) => {
-                    // Nothing from one engine while others are blocked does not mean that
-                    // there is nothing.
-                    if found.results.is_empty() {
-                        refused =
-                            refused.or(found.engines_failed.into_iter().next().map(|f| f.error));
+                    // Google knows the posts of these sites. With its answer it does not matter
+                    // who else was blocked. Of other sites, one engine's nothing is no proof.
+                    let sure = ranked && by_web::from_google(&found);
+                    if found.results.is_empty() && !sure {
+                        let failed = found.engines_failed.into_iter().next();
+                        refused = refused.or(failed.map(|f| f.error));
                     }
                     lists.push(found.results);
                 }
-                // A single engine asked besides all of them adds what it can.
-                Err(_) if !ask.engines.is_empty() => {}
-                Err(error) => refused = Some(error),
+                // An index of its own adds what it can. A missing part of the time does matter.
+                Err(_) if by_web::is_extra(ask) => {}
+                Err(error) => refused = refused.or(Some(error)),
             }
         }
         if let (true, Some(error)) = (lists.iter().all(Vec::is_empty), refused) {

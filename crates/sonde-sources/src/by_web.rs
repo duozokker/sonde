@@ -1,7 +1,9 @@
 //! Posts of sites that show visitors no search: web search finds them, the site is read.
 
 use crate::web;
-use sonde_proto::{DateTime, Record, SearchHit, SearchRequest, SearchTopic, TimeRange, Url};
+use sonde_proto::{
+    DateTime, Record, SearchHit, SearchRequest, SearchResponse, SearchTopic, TimeRange, Url,
+};
 use std::{cmp::Reverse, collections::HashSet};
 
 /// How result pages show the address of a post, by source. In quotes this finds as much as
@@ -13,6 +15,8 @@ const SHOWN: [(&str, &str); 3] = [
 ];
 /// Parts a time window is asked in at once, because each brings a page of its own.
 const PARTS: i64 = 10;
+/// The engine that shows Google's results.
+const GOOGLE: &str = "tonline";
 const PER_PAGE: usize = 10;
 /// Hits of a question that is not asked in parts.
 const MANY: usize = 30;
@@ -51,7 +55,7 @@ pub(crate) fn questions(source: &str, req: &SearchRequest, now: i64) -> Option<V
             _ => format!(" before:{}", day(now - long / parts * i + DAY)),
         };
         SearchRequest {
-            engines: vec!["tonline".into()],
+            engines: vec![GOOGLE.into()],
             ..ask(&format!(" after:{after}{before}"), PER_PAGE)
         }
     };
@@ -83,6 +87,16 @@ pub(crate) fn questions(source: &str, req: &SearchRequest, now: i64) -> Option<V
         _ => {}
     }
     Some(all)
+}
+
+/// Whether Google's results are among what was found, even if it had none.
+pub(crate) fn from_google(found: &SearchResponse) -> bool {
+    found.engines_used.iter().any(|engine| engine == GOOGLE)
+}
+
+/// Asked besides Google, and never missed.
+pub(crate) fn is_extra(ask: &SearchRequest) -> bool {
+    !ask.engines.is_empty() && ask.engines != [GOOGLE]
 }
 
 /// The start of the time asked for, in Unix seconds.
