@@ -68,7 +68,11 @@ pub(crate) fn lacks(record: &mut Record, what: &[&str]) {
     let missing = record.fields.entry("missing");
     let missing = missing.or_insert_with(|| Value::Array(Vec::new()));
     if let Some(all) = missing.as_array_mut() {
-        all.extend(what.iter().map(|&w| w.into()));
+        for what in what {
+            if all.iter().all(|known| known != what) {
+                all.push((*what).into());
+            }
+        }
     }
 }
 
@@ -161,6 +165,15 @@ pub(crate) fn day(seconds: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_gap_is_named_once() {
+        let mut record = Record::default();
+        lacks(&mut record, &["text"]);
+        lacks(&mut record, &["text", "media"]);
+        assert_eq!(record.fields["missing"], json!(["text", "media"]));
+    }
 
     #[test]
     fn domains_and_other_queries() {

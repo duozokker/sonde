@@ -324,6 +324,10 @@ fn post(item: &Value) -> Option<Record> {
     if unread {
         web::lacks(&mut record, &["media"]);
     }
+    // Null is a post without words.
+    if item.get("caption").is_none() {
+        web::lacks(&mut record, &["text"]);
+    }
     Some(record)
 }
 
@@ -373,7 +377,7 @@ async fn whole(http: &dyn Fetcher, id: &str, code: Option<&str>) -> SondeResult<
 fn comment(item: &Value, post: &str) -> Record {
     let name = str_at(item, "/user/username");
     let text = str_at(item, "/text");
-    Record {
+    let mut record = Record {
         topic: SearchTopic::Post,
         title: format!("{name}: {}", headline(text)),
         url: format!("{post}c/{}/", str_at(item, "/pk")),
@@ -398,7 +402,11 @@ fn comment(item: &Value, post: &str) -> Record {
             ),
         ]),
         ..Record::default()
+    };
+    if text.trim().is_empty() && !record.fields.contains_key("media") {
+        web::lacks(&mut record, &["text"]);
     }
+    record
 }
 
 async fn comments(http: &dyn Fetcher, id: &str, after: Value) -> SondeResult<Value> {
@@ -985,17 +993,21 @@ fn embedded_profile(about: &Value) -> Option<Vec<Record>> {
     let items = about["graphql_media"].as_array().into_iter().flatten();
     out.extend(items.filter_map(|item| {
         let m = &item["shortcode_media"];
-        post(&json!({
+        let mut item = json!({
             "code": m["shortcode"],
             "user": { "username": about["username"] },
-            "caption": m["edge_media_to_caption"]["edges"][0]["node"],
             "taken_at": m["taken_at_timestamp"],
             "like_count": m["edge_liked_by"]["count"],
             "comment_count": m["edge_media_to_comment"]["count"],
             "like_and_view_counts_disabled": m["like_and_view_counts_disabled"],
             "display_uri": m["display_url"],
             "__typename": if m["is_video"] == true { "XIGPolarisVideoMedia" } else { "" },
-        }))
+        });
+        // An empty list is a post without words.
+        if let Some(edges) = m["edge_media_to_caption"]["edges"].as_array() {
+            item["caption"] = edges.first().map_or(Value::Null, |e| e["node"].clone());
+        }
+        post(&item)
     }));
     Some(out)
 }
@@ -1143,10 +1155,24 @@ mod tests {
             assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
             assert_eq!(got.fields["missing"], json!(["media"]));
         }
+        item["caption"].take();
+        assert_eq!(post(&item).unwrap().fields["missing"], json!(["media"]));
+        item.as_object_mut().unwrap().remove("caption");
+        let gone = json!(["media", "text"]);
+        assert_eq!(post(&item).unwrap().fields["missing"], gone);
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);
         assert!(post(&json!({})).is_none());
+    }
+
+    #[test]
+    fn a_comment_without_words_or_a_picture_says_so() {
+        let mut said = json!({ "pk": "1", "text": null, "user": { "username": "example" } });
+        assert_eq!(comment(&said, "p/").fields["missing"], json!(["text"]));
+        said["giphy_media_info"] = json!({ "first_party_cdn_proxied_images": {
+            "fixed_height": { "url": "https://a.example/1.gif" } } });
+        assert!(!comment(&said, "p/").fields.contains_key("missing"));
     }
 
     #[test]
@@ -1174,6 +1200,18 @@ mod tests {
         assert_eq!(got[1].url, "https://www.instagram.com/p/DhV6BgVjfta/");
         assert!(got[1].fields["likes"].is_u64() && got[1].published_date.is_some());
         assert!(context("<html></html>").is_none());
+        let caption = |shown: Value| {
+            let mut media = json!({ "shortcode": "Dh" });
+            if !shown.is_null() {
+                media["edge_media_to_caption"] = json!({ "edges": shown });
+            }
+            let about = json!({ "username": "example",
+                "graphql_media": [{ "shortcode_media": media }] });
+            let got = embedded_profile(&about).unwrap().remove(1);
+            let missing = got.fields.get("missing").cloned().unwrap_or_default();
+            missing.to_string().contains("text")
+        };
+        assert!(caption(Value::Null) && !caption(json!([])));
 
         let html = include_str!("../fixtures/instagram_post.html");
         let got = embedded_post(html, "Bs").unwrap();
@@ -1222,7 +1260,7 @@ mod tests {
                         "biography": "All about\nexamples.", "follower_count": 9, "following_count": 3 } } })),
                 "/p/DhV6BgVjfta/" if page => script(json!({ "data": { "xig_polaris_media": {
                     "if_not_gated_logged_out": { "code": "DhV6BgVjfta", "taken_at": 1_798_212_600,
-                        "user": { "username": "example" }, "display_uri": "https://a.example/1.jpg" },
+                        "user": { "username": "example" }, "caption": null, "display_uri": "https://a.example/1.jpg" },
                     "comments_connection": { "edges": [{ "node": {
                         "pk": "5", "text": "Nice", "user": { "username": "someone" } } }] } } } })),
                 _ => "<html>Log in</html>".to_owned(),
@@ -1438,7 +1476,7 @@ mod tests {
     async fn comments_that_did_not_come_are_missing() {
         // The query for the comments fails, and the post brings none.
         const OPEN: &str = r#"{"data":{"xig_polaris_media":{"if_not_gated_logged_out":{
-            "code":"DhV6BgVjfta","user":{"username":"example"},"comment_count":COUNT}LIST}}}"#;
+            "code":"DhV6BgVjfta","user":{"username":"example"},"caption":null,"comment_count":COUNT}LIST}}}"#;
         let url = Url::parse("https://www.instagram.com/p/DhV6BgVjfta/").unwrap();
         for (count, list, limit, missing) in [
             ("7", "", Some(3), true),

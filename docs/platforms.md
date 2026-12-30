@@ -108,6 +108,11 @@ A review that Google lists in a form Sonde cannot read is left out, and `missing
 `some reviews`. A review or a gallery on Instagram or TikTok that lacks one of its pictures names
 `media`, and a TikTok video whose captions did not load names `transcript`.
 
+TikTok gives many counts twice, once exact and once rounded like 1.2 million. Only exact ones are
+handed on: where the exact one is absent and the other could be rounded, `missing` names the count.
+A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
+Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
+
 ## Places
 
 `sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and
@@ -148,6 +153,10 @@ Of 40 accounts of public bodies and brands, 25 showed visitors a whole list on 3
 A repost has the text and counts of the post it shares, with `original_author` and `parent_url`.
 This takes one more request. When X does not answer it within 2 s, `missing` names `kind`, and
 the counts too where they may be those of the repost, which X writes as 0.
+
+X adds a short link to its own pictures and to a quoted post at the end of the text. Sonde takes
+those out, one for the pictures and one for the quote, and leaves every other link. `lang` is what X
+says about the text, and is not there when X names no language.
 
 ## Search posts
 
