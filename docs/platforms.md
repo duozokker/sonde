@@ -199,8 +199,8 @@ When posts were found although a part of the search failed, `engines_failed` has
 next to the `login_required` that every such list carries.
 
 X lets a visitor read about 500 posts in 15 minutes, which is some 20 to 25 searches for 25 posts.
-Then it wants to be left alone for a while. Sonde reads no further post: those that are left keep
-their excerpt, and `engines_failed` has `rate_limited` with the time to wait.
+Then it wants to be left alone for a while, and Sonde does not go on with its other addresses: until
+the pause is over, posts keep the excerpt of the result page, and `missing` names `text`.
 
 A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
 `published_after` leaves out what does not prove that it is newer: posts without a date, and those

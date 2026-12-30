@@ -84,6 +84,11 @@ fn target(url: &Url) -> Option<Page<'_>> {
     }
 }
 
+/// X counts each of its addresses apart. When one has enough of us, none is asked further.
+fn limited(error: &SondeError) -> bool {
+    error.code == ErrorCode::RateLimited
+}
+
 /// The number of the post at this address.
 pub(crate) fn number(url: &Url) -> Option<&str> {
     match target(url)? {
@@ -197,7 +202,12 @@ impl X {
         let refused = popular && newest.is_err();
         if popular {
             // Failing both is a failure. Knowing neither, the popular ones are no answer.
-            add(&mut posts, &newest.or(list.map(|_| Value::Null))?, handle);
+            let newest = match (newest, list) {
+                (Err(e), Err(_)) if limited(&e) => return Err(e),
+                (Err(_), Err(e)) => return Err(e),
+                (newest, _) => newest.unwrap_or_default(),
+            };
+            add(&mut posts, &newest, handle);
         } else if let Ok(list) = &list {
             add(&mut posts, list, handle);
         }
@@ -625,8 +635,6 @@ impl Source for X {
             Page::Profile(name) => return self.profile(name, limit, http).await,
             Page::Post { who, id } => (who, id),
         };
-        // X counts each of its addresses apart. When one has enough of us, none is asked further.
-        let limited = |e: &SondeError| e.code == ErrorCode::RateLimited;
         if limit == Some(0) {
             match self.alone(id, http).await {
                 Ok(post) => return Ok(vec![post]),
@@ -1014,10 +1022,11 @@ mod tests {
         }
     }
 
-    /// Shows no post. Its addresses for one alone, for a thread and for the embed page have these
-    /// statuses, and the last may have a wall in front.
+    /// Shows no post, or this thread. Its addresses for one alone, for a thread and for the embed
+    /// page have these statuses, and the last may have a wall in front.
     struct Shut {
         status: [u16; 3],
+        thread: Option<Value>,
         wall: ChallengeKind,
         asked: std::sync::Mutex<Vec<FetchRequest>>,
     }
@@ -1027,6 +1036,8 @@ mod tests {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
             let url = req.url.to_string();
             let embed = url.contains("publish.x.com");
+            let thread = self.thread.as_ref().filter(|_| url.contains("TweetDetail"));
+            let body = thread.map_or(r#"{"guest_token":"1"}"#.into(), Value::to_string);
             let status = match () {
                 () if url.contains("activate") => 200,
                 () if embed => self.status[2],
@@ -1038,7 +1049,7 @@ mod tests {
                 final_url: at(&url),
                 status,
                 headers: [("retry-after", "77")].into_iter().collect(),
-                body: Bytes::from(r#"{"guest_token":"1"}"#),
+                body: body.into(),
                 truncated: false,
                 redirects: Vec::new(),
                 challenge: ChallengeVerdict {
@@ -1072,6 +1083,7 @@ mod tests {
         ] {
             let http = Shut {
                 status,
+                thread: None,
                 wall,
                 asked: Default::default(),
             };
@@ -1088,6 +1100,30 @@ mod tests {
                 assert_eq!(how, (true, 0, BrowserProfile::Raw));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_was_read_is_kept_and_says_what_it_lacks() {
+        let mut thread = new("6", "bob", None, 1_798_212_600_000);
+        let own = &mut thread["tweet_results"]["result"];
+        own["details"]["full_text"] = "RT @ada: Tea".into();
+        own["counts"] = json!({ "favorite_count": 0, "reply_count": 0, "retweet_count": 2 });
+        let http = Shut {
+            status: [429, 200, 200],
+            thread: Some(thread),
+            wall: ChallengeKind::None,
+            asked: Default::default(),
+        };
+        let url = at("https://x.com/bob/status/6");
+        let got = X::default().read(&url, None, &http).await.unwrap();
+        assert_eq!(
+            (got.len(), &*got[0].text, got[0].cut),
+            (1, "RT @ada: Tea", true)
+        );
+        let missing = json!(["likes", "comments", "shares", "views", "kind"]);
+        assert_eq!(got[0].fields["missing"], missing);
+        let asked = http.asked.lock().unwrap().len();
+        assert_eq!(asked, 3, "the token, the thread and the post alone");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1145,8 +1181,9 @@ mod tests {
     /// An account whose list has `pages` pages, or only popular posts when there are none.
     struct Site {
         pages: u8,
-        /// Part of the queries that are refused.
+        /// Part of the queries that are refused, and of those that fail.
         refused: &'static str,
+        down: &'static str,
         total: Option<u32>,
         tokens: AtomicU32,
     }
@@ -1156,6 +1193,7 @@ mod tests {
             Self {
                 pages,
                 refused: "none",
+                down: "none",
                 total: Some(500),
                 tokens: AtomicU32::new(0),
             }
@@ -1179,6 +1217,8 @@ mod tests {
                 status = 403;
             } else if url.contains(self.refused) {
                 status = 429;
+            } else if url.contains(self.down) {
+                status = 503;
             } else if url.contains("UserByScreenName") {
                 body = json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
                     "screen_name": "ada", "name": "Ada", "statuses_count": self.total } } } } });
@@ -1279,6 +1319,27 @@ mod tests {
         };
         let got = site.read(Some(3)).await;
         assert!(!got[0].cut && !got[0].fields.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_are_told_before_any_other_failure() {
+        use ErrorCode::{RateLimited, UpstreamFailed};
+        let url = at("https://x.com/ada");
+        let (list, newest, both) = ("UserTweets", "UserOriginalsTimeline", "count%22%3A40");
+        for (refused, down, want) in [
+            (newest, list, RateLimited),
+            (list, newest, RateLimited),
+            (both, "none", RateLimited),
+            ("none", both, UpstreamFailed),
+        ] {
+            let site = Site {
+                refused,
+                down,
+                ..Site::of(1)
+            };
+            let got = X::default().read(&url, None, &site).await;
+            assert_eq!(got.unwrap_err().code, want, "{refused} {down}");
+        }
     }
 
     proptest! {

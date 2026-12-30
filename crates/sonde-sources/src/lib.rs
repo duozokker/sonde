@@ -54,7 +54,7 @@ use sonde_proto::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -322,21 +322,10 @@ impl Sources {
         let mut posts = by_web::candidates(lists, req, now);
         // The rest fits even less.
         posts.truncate(req.max_results.saturating_mul(3));
-        let limited = OnceLock::new();
-        let enough = &limited;
         let read = |(url, hit): (Url, SearchHit)| async move {
-            // A site that has enough of us is asked for no other post, whichever read it told.
-            if enough.get().is_some() {
-                return Some(by_web::whole(None, hit, &url));
-            }
             // The post alone, not what others say about it.
             let read = source.read(&url, ranked.then_some(0), &*self.http);
             let read = timeout(READING, read).await;
-            if let Ok(Err(e)) = &read
-                && e.code == ErrorCode::RateLimited
-            {
-                enough.get_or_init(|| e.clone());
-            }
             match read {
                 Ok(Ok(records)) => {
                     let post = records.into_iter().next()?;
@@ -355,15 +344,14 @@ impl Sources {
         let posts = posts.filter_map(|found| async { found.filter(fits) });
         let posts = posts.map(|(post, _)| post).take(req.max_results);
         let mut posts: Vec<_> = posts.collect().await;
-        let limited = limited.into_inner();
-        let mut gaps = vec![limited.clone().unwrap_or_else(|| {
+        let mut gaps = vec![
             SondeError::new(
                 ErrorCode::LoginRequired,
                 "found by web search, not by the site's own; there are more",
             )
-            .with_fix("For the newest, scrape a profile, community or hashtag.")
-        })];
-        match refused.or(limited.filter(|_| posts.is_empty())) {
+            .with_fix("For the newest, scrape a profile, community or hashtag."),
+        ];
+        match refused {
             // What was not asked may have some.
             Some(error) if posts.is_empty() => return Err(error),
             refused => gaps.extend(refused.filter(|_| ranked)),
