@@ -158,8 +158,10 @@ to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cuto
 Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
 and may omit recent uploads.
 Basic search skips the extra request for each comment count. Advanced search, video pages and
-channel lists with a limit report zero when the page says comments are off. The `missing`
-list names unknown totals and absent channel IDs. When comments were requested,
+channel lists with a limit report zero and `comments_disabled: true` when the page says
+comments are off. Lists retry a missing total once within the same time budget. Sonde also
+checks the comment panel for an exact count, ignoring rounded labels such as 46K.
+The `missing` list names unknown totals and absent channel IDs. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
 Channel profiles include `channel_id`, the original `description` and the creation date
