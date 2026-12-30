@@ -106,7 +106,7 @@ line that Google has more, are all there are.
 
 A review that Google lists in a form Sonde cannot read is left out, and `missing` in the place names
 `some reviews`. A review or a gallery on Instagram or TikTok that lacks one of its pictures names
-`media`, and a TikTok video whose captions did not load names `transcript`.
+`media`, and a video on TikTok or YouTube whose captions did not load names `transcript`.
 
 ## Places
 

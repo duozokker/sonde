@@ -524,7 +524,10 @@ async fn no_count_is_not_zero_without_the_message_on_the_video() {
     assert_eq!(off[0].fields["captions_available"], false);
     let unknown = read("https://youtu.be/aaaaaaaa999", Some(10), true).await;
     assert!(!unknown[0].fields.contains_key("comments_end"));
-    assert_eq!(unknown[0].fields["missing"], json!(["comments"]));
+    assert_eq!(
+        unknown[0].fields["missing"],
+        json!(["transcript", "comments"])
+    );
     assert!(!unknown[0].fields.contains_key("captions_available"));
     let toolbar = json!({"likeCountNotliked":"Hidden"});
     let hidden = comment("id", &json!({"toolbar":toolbar}));

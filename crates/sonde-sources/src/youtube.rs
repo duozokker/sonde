@@ -689,6 +689,7 @@ async fn read_video(
         // The reader should not take a refusal for a silent video.
         Err(e) => {
             record.text += &format!("\n\n## Transcript\n\nNot loaded: {}.", e.message);
+            lacks(&mut record, "transcript");
         }
     }
     let (count, comments, end) = comments.unwrap_or_default();

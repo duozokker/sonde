@@ -44,11 +44,14 @@ impl Resting {
     }
 }
 
-/// X counts every query on its own, all others the requests to a host.
+/// X counts every query on its own, `YouTube` the captions, all others the requests to a host.
 fn key(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-    let query = if host == "api.x.com" { url.path() } else { "" };
-    format!("{host}{query}")
+    let alone = match (host, url.path()) {
+        ("api.x.com", path) | ("www.youtube.com", path @ "/api/timedtext") => path,
+        _ => "",
+    };
+    format!("{host}{alone}")
 }
 
 #[cfg(test)]
@@ -67,15 +70,20 @@ mod tests {
     fn nobody_else_rests() {
         let resting = Resting::default();
         let rests = |at: &str| resting.check(&url(at)).is_err();
-        // Only X counts by query, whatever others put into their headers.
+        // Only X counts by query and YouTube its captions, whatever others put into their headers.
         let limited = HeaderList::from_iter([("x-rate-limit-reset", "99999999999")]);
-        for at in ["https://a.test/x", "https://api.x.com/one?a=1"] {
+        for at in [
+            "https://a.test/x",
+            "https://api.x.com/one?a=1",
+            "https://www.youtube.com/api/timedtext?v=1",
+        ] {
             resting.add(&url(at), &limited);
         }
         for same in [
             "https://a.test/y",
             "https://a.test./x",
             "https://api.x.com/one?a=2",
+            "https://www.youtube.com/api/timedtext?v=2",
         ] {
             assert!(rests(same), "{same}");
         }
@@ -84,6 +92,7 @@ mod tests {
             "https://test/x",
             "https://api.x.com/two",
             "https://publish.x.com/one",
+            "https://www.youtube.com/youtubei/v1/next",
         ] {
             assert!(!rests(other), "{other}");
         }
