@@ -802,15 +802,20 @@ async fn list_count(id: &str, deadline: Instant, http: &dyn Fetcher) -> Option<u
 }
 
 /// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
-async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
+/// `stale` are addresses of dated videos whose counts are old.
+async fn complete(
+    records: &mut [Record],
+    counted: bool,
+    stale: &HashSet<String>,
+    http: &dyn Fetcher,
+) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
         let dated = record.published_date.is_some();
-        // What only the feed named still lacks its length, and one with an age its counts.
-        let timed =
-            dated && record.fields.contains_key("kind") && !record.fields.contains_key("age");
+        // What only the feed named still lacks its length.
+        let timed = dated && record.fields.contains_key("kind") && !stale.contains(&record.url);
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -818,7 +823,9 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                     return Value::Null;
                 }
                 let player = ask(http, "player", DETAILS, about.clone());
-                timeout_at(until, player)
+                // The page can stand in for the counts, if it is asked in time.
+                let by = if dated { until - PLAYERS / 2 } else { until };
+                timeout_at(by, player)
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -856,6 +863,7 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     let loads: Vec<_> = records.iter().map(load).collect();
     let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
     for (record, ((player, page), count, off)) in records.iter_mut().zip(got) {
+        let dated = record.published_date.is_some();
         if let Some(mut page) = page {
             // The list knows more about these.
             for known in ["kind", "followers"] {
@@ -865,13 +873,28 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 record.fields.remove("age");
             }
             // The feed's time is exact, its text not translated.
-            if record.published_date.is_none() {
+            if dated {
+                page.fields
+                    .retain(|key, _| matches!(key.as_str(), "likes" | "views"));
+            } else {
                 record.published_date = page.published_date;
                 record.text = page.text;
             }
             record.fields.append(&mut page.fields);
         }
-        detail(record, &player);
+        if dated {
+            // The rest is known from the feed.
+            let mut now = Record::default();
+            detail(&mut now, &player);
+            now.fields.retain(|key, _| match key.as_str() {
+                "likes" | "views" | "duration_s" => true,
+                "kind" => !record.fields.contains_key("kind"),
+                _ => false,
+            });
+            record.fields.append(&mut now.fields);
+        } else {
+            detail(record, &player);
+        }
         if counted {
             engagement(record, count, off);
         }
@@ -1054,16 +1077,17 @@ async fn read_channel(
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
+    let mut stale = HashSet::new();
     for video in &mut videos {
         if let Some(mut known) = fresh.iter().find(|f| f.url == video.url).cloned() {
             let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64).unwrap_or(0);
             // The feed lags by hours, which is most of the life of a new video. The page's count
             // is rounded, but never up. The player knows both, and the likes.
             if views(video) * 100 > views(&known) * 103 {
-                known.fields.clear();
-            } else {
-                video.fields.remove("age");
+                known.fields.remove("views");
+                stale.insert(video.url.clone());
             }
+            video.fields.remove("age");
             video.fields.extend(known.fields);
             // As its owner wrote it, not translated.
             (video.title, video.text) = (known.title, known.text);
@@ -1081,7 +1105,7 @@ async fn read_channel(
     }
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, true, &stale, http).await;
     }
     let kind = match listed {
         "shorts" => "short",
@@ -1153,7 +1177,7 @@ async fn read_list(
     };
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, true, &HashSet::new(), http).await;
     }
     let head = Record {
         title: title.to_owned(),
@@ -1212,7 +1236,7 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
             if batch.is_empty() {
                 break;
             }
-            complete(&mut batch, counted, http).await;
+            complete(&mut batch, counted, &HashSet::new(), http).await;
             for row in batch {
                 if let Some(after) = lower {
                     let date = row.published_date.as_deref().unwrap_or_default();

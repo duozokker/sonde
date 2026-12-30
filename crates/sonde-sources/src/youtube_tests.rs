@@ -571,7 +571,7 @@ async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
     assert!(!got[0].fields.contains_key("comments_disabled"));
     assert!(!got[0].fields.contains_key("comments_end"));
     let mut list = vec![page_record("aaaaaaaa111"), page_record("aaaaaaaa000")];
-    complete(&mut list, true, &Site { proxy: true }).await;
+    complete(&mut list, true, &HashSet::new(), &Site { proxy: true }).await;
     assert_eq!(list[0].fields["comments"], 1);
     assert_eq!(list[1].fields["comments_disabled"], true);
     assert_eq!(list[1].fields["comments"], 0);
@@ -630,7 +630,7 @@ async fn only_missing_totals_are_retried_within_the_original_deadline() {
     let site = SlowList::default();
     let mut videos = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"].map(page_record);
     let started = Instant::now();
-    complete(&mut videos, true, &site).await;
+    complete(&mut videos, true, &HashSet::new(), &site).await;
     assert!(started.elapsed() < Duration::from_millis(1210));
     assert_eq!(site.attempts.map(|n| n.into_inner()), [1, 2, 2, 2]);
     assert_eq!(videos[0].fields["comments"], 9886);
@@ -806,6 +806,17 @@ async fn a_feed_behind_the_page_does_not_set_the_counts() {
         (&json!(25_923), &json!(576_446))
     );
     assert!(!new.contains_key("age"));
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].title, "As & written");
+    // A mere profile asks nobody: the page's views, the feed's likes.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, None, &site("41", true)).await.unwrap();
+    let new = &got[1].fields;
+    assert_eq!((&new["views"], &new["likes"]), (&json!(2400), &json!(12)));
+    assert!(!new.contains_key("age"));
     // Without the player the video's page has them. The feed's time stays.
     let (got, _) = listed_with(site("41", false), 1).await;
     let new = &got[1].fields;
@@ -822,4 +833,19 @@ async fn a_feed_behind_the_page_does_not_set_the_counts() {
     let (got, _) = listed_with(site("2350", true), 1).await;
     let old = &got[1].fields;
     assert_eq!((&old["views"], &old["likes"]), (&json!(2350), &json!(12)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_player_leaves_time_for_the_page_with_the_counts() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.insert("likes".into(), 12.into());
+    let stale = HashSet::from([video.url.clone()]);
+    let mut list = [video];
+    complete(&mut list, false, &stale, &Stalled(Site { proxy: true })).await;
+    assert_eq!(list[0].fields["likes"], 576_445);
+    assert_eq!(
+        list[0].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
 }
