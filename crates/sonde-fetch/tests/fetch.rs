@@ -1027,3 +1027,38 @@ async fn chrome_names_the_system_the_browser_tier_runs_on() {
         assert_eq!(hint, platform);
     }
 }
+
+#[tokio::test]
+async fn a_login_after_an_answer_means_asked_too_often() {
+    let site = Server::start(|_| Reply::html("open")).await;
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let proxy = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let proxies = [ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap()];
+    let guard = TestGuard::with(&[("a.test", site.addr), ("wall.test", wall.addr)]);
+    let fetcher = WreqFetcher::new(guard, None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let hour = Duration::from_secs(3600 + 1800);
+
+    // Never let in: a refusal like any other.
+    let url = site.url_for("a.test", "/");
+    fetcher.login(&url, hour).unwrap();
+    assert_eq!(fetcher.may_ask(&url), Ok(()));
+    fetcher.shown(&url);
+    let error = fetcher.login(&url, hour).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    let mut by_proxy = FetchRequest::new(url);
+    by_proxy.via_fallback = true;
+    let error = fetcher.fetch(by_proxy).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert!(error.retry_after_ms.unwrap() > 5_000_000);
+    assert!(proxy.seen().is_empty());
+
+    // What a proxy got says nothing about this address, and neither does its login.
+    let url = wall.url_for("wall.test", "/");
+    fetcher.shown(&url);
+    let got = fetcher.fetch(FetchRequest::new(url.clone())).await.unwrap();
+    assert_eq!(got.body, "in");
+    fetcher.shown(&url);
+    fetcher.login(&url, hour).unwrap();
+}

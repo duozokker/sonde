@@ -17,6 +17,9 @@ use tokio::time::timeout;
 /// A proxy that stalls must not cost the posts of the plugin.
 const PATIENCE: Duration = Duration::from_secs(15);
 
+/// Short, as some pages always want a login, and nothing tells the two apart.
+const PAUSE: Duration = Duration::from_secs(60);
+
 pub(crate) struct Facebook;
 
 /// Parts of the site that look like the name of a page.
@@ -234,10 +237,14 @@ impl Source for Facebook {
         let name = name(url).ok_or_else(|| SondeError::invalid("not a page"))?;
         let whole = async {
             let direct = read_page(&page(http, url.clone()).await?, url);
+            let site = web::url("https://www.facebook.com/")?;
             if !matches!(&direct, Err(e) if e.code == ErrorCode::LoginRequired) {
+                http.shown(&site);
                 return direct;
             }
-            // After a few pages, Facebook asks an address for a login. Others still see the page.
+            // After a few pages, Facebook asks an address for a login. One that never sees any is
+            // not welcome, while others are.
+            http.login(&site, PAUSE)?;
             let mut again = FetchRequest::new(url.clone());
             again.via_fallback = true;
             read_page(&send(http, again).await?, url)
@@ -357,5 +364,47 @@ mod tests {
         // Three posts are all there are, so nothing is cut.
         assert_eq!((got.len(), got[0].cut), (4, false));
         assert_eq!(read(404).await.unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    /// Shows the page or its login, and nothing else. Nobody may ask through the proxy.
+    struct Known(bool, std::sync::Mutex<Vec<&'static str>>);
+
+    #[async_trait]
+    impl Fetcher for Known {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            assert!(!req.via_fallback);
+            let plugin = req.url.path().starts_with("/plugins/");
+            let mut got = MockRuntime::default().fetcher().fetch(req).await?;
+            got.status = if plugin { 500 } else { 200 };
+            got.body = match self.0 {
+                true => r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 9 followers · 1 talking about this. Tea.">"#,
+                false => "Log in",
+            }
+            .into();
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+        fn shown(&self, _: &Url) {
+            self.1.lock().unwrap().push("shown");
+        }
+        fn login(&self, _: &Url, pause: Duration) -> SondeResult<()> {
+            self.1.lock().unwrap().push("login");
+            Err(SondeError::slow_down(pause))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_after_pages_means_asked_too_often() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        for (open, want) in [(true, "shown"), (false, "login")] {
+            let site = Known(open, Default::default());
+            let got = Facebook.read(&url, Some(0), &site).await;
+            assert_eq!(*site.1.lock().unwrap(), [want]);
+            let code = got.map(|_| ()).map_err(|e| e.code);
+            assert_eq!(code.is_ok(), open);
+            assert!(open || code == Err(ErrorCode::RateLimited));
+        }
     }
 }
