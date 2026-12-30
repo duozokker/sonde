@@ -642,14 +642,20 @@ async fn programs_that_get_stuck_are_ended_and_leave_room_for_others() {
                 if stopped.contains(&pid) {
                     continue;
                 }
-                // Out of memory, the kernel should pick this one and not the server.
+                // Out of memory, the kernel should pick this one and not the server. The process
+                // says so itself, a moment after it is there.
                 #[cfg(target_os = "linux")]
-                assert_eq!(
-                    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
-                        .unwrap()
-                        .trim(),
-                    "1000"
-                );
+                {
+                    let score = format!("/proc/{pid}/oom_score_adj");
+                    let read = || std::fs::read_to_string(&score).unwrap();
+                    for _ in 0..100 {
+                        if read().trim() == "1000" {
+                            break;
+                        }
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    assert_eq!(read().trim(), "1000");
+                }
                 let stop = std::process::Command::new("kill")
                     .args(["-STOP", &pid.to_string()])
                     .status();

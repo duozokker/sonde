@@ -6,7 +6,8 @@ use crate::instagram::{PINS, graphql, newest_first};
 use crate::web::{fields, text as str_at, with_query as link};
 use serde_json::{Deserializer, Value};
 use sonde_proto::{
-    Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
+    BrowserProfile, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult, Source,
+    Url, async_trait,
 };
 use std::time::{Duration, Instant};
 
@@ -151,7 +152,7 @@ async fn latest(
         };
         variables["after"] = cursor;
         let site = "https://www.threads.com/api/graphql";
-        match graphql(http, site, &id, variables).await {
+        match graphql(http, site, BrowserProfile::default(), &id, variables).await {
             Ok(page) if started.elapsed() < PATIENCE => {
                 let known = found.len();
                 for new in posts(std::slice::from_ref(&page)).into_iter().flatten() {
