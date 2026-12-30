@@ -82,7 +82,7 @@ const LONG: &str = "In full: The channel explains here at length what the video 
     chapters, the sources, the licence and a word of thanks to everybody who watched until \
     the very end.\n\nSecond paragraph.";
 
-const FEED: &str = r#"<feed><entry><yt:videoId>aaaaaaaaaa1</yt:videoId><title>As &amp; written</title>
+const FEED: &str = r#"<feed><yt:playlistId>UULF1</yt:playlistId><entry><yt:videoId>aaaaaaaaaa1</yt:videoId><title>As &amp; written</title>
     <published>2026-12-23T20:00:01+00:00</published><media:description>Two
 lines</media:description><media:starRating count="12" average="5.00"/>
     <media:statistics views="2401"/></entry></feed>"#;
@@ -657,4 +657,129 @@ async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
         Some("2026-12-23T20:00:01Z")
     );
     assert_eq!(got[1].fields["comments"], 9886);
+}
+
+/// The feed of the channel's videos, in its order, and whose list it says it is.
+struct Hidden {
+    list: &'static str,
+    feed: &'static [(&'static str, &'static str, &'static str)],
+    own: Value,
+}
+
+#[async_trait]
+impl Fetcher for Hidden {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let own = req.headers.get("X-Goog-FieldMask") == Some(OWN_WORDS);
+        let feed = req.url.query().unwrap_or_default() == "playlist_id=UULF1";
+        let body = req.body.as_ref().map_or("", |b| b.expose()).to_owned();
+        let mut response = Site { proxy: true }.fetch(req).await?;
+        if own {
+            assert!(body.contains(r#""hl":"zu""#));
+            if self.own.is_null() {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            let own = json!({ "metadata": { "channelMetadataRenderer": self.own } });
+            response.body = own.to_string().into_bytes().into();
+        }
+        if feed {
+            let entry = |(id, day, views): &(&str, &str, &str)| {
+                let one = FEED.split_once("</yt:playlistId>").unwrap().1;
+                one.replace("</feed>", "")
+                    .replace("aaaaaaaaaa1", id)
+                    .replace("12-23", day)
+                    .replace("2401", views)
+            };
+            let all: String = self.feed.iter().map(entry).collect();
+            let feed = format!(
+                "<feed><yt:playlistId>{}</yt:playlistId>{all}</feed>",
+                self.list
+            );
+            response.body = feed.into_bytes().into();
+        }
+        Ok(response)
+    }
+
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+const WITH_HIDDEN: &[(&str, &str, &str)] = &[
+    ("premiere001", "12-24", "0"),
+    ("hidden00000", "12-20", "7"),
+    ("aaaaaaaaaa1", "12-21", "2401"),
+    // The order counts, not the dates.
+    ("hidden00001", "12-23", "7"),
+    ("aaaaaaaaaa2", "12-22", "2401"),
+];
+
+async fn listed_with(site: Hidden, limit: usize) -> (Vec<Record>, Vec<String>) {
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, Some(limit), &site).await.unwrap();
+    let ids = got[1..]
+        .iter()
+        .map(|r| r.url[r.url.len() - 11..].to_owned());
+    let ids = ids.collect();
+    (got, ids)
+}
+
+#[tokio::test]
+async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
+    let site = |list| Hidden {
+        list,
+        feed: WITH_HIDDEN,
+        own: json!({ "externalId": "UC1", "title": "Exemple", "description": "Tout sur les exemples." }),
+    };
+    let (got, ids) = listed_with(site("UULF1"), 4).await;
+    assert_eq!(
+        ids,
+        ["hidden00000", "aaaaaaaaaa1", "hidden00001", "aaaaaaaaaa2"]
+    );
+    assert_eq!(got[0].fields["description"], "Tout sur les exemples.");
+    let hidden = &got[3];
+    assert_eq!(hidden.topic, SearchTopic::Post);
+    assert_eq!(hidden.fields["kind"], "video");
+    assert_eq!(hidden.fields["author"], "Exemple");
+    assert_eq!(hidden.fields["comments"], 9886);
+    assert!(hidden.fields.contains_key("duration_s"));
+    let (_, ids) = listed_with(site("UULF1"), 2).await;
+    assert_eq!(ids, ["hidden00000", "aaaaaaaaaa1"]);
+    // The feed of another list, and one that shares nothing with the page.
+    let (_, ids) = listed_with(site("UUSH1"), 2).await;
+    assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    // Nor one that has them in another order.
+    for feed in [
+        &[("hidden00000", "12-20", "7")][..],
+        &[
+            ("aaaaaaaaaa2", "12-22", "7"),
+            ("hidden00000", "12-20", "7"),
+            ("aaaaaaaaaa1", "12-21", "7"),
+        ][..],
+    ] {
+        let mut strange = site("UULF1");
+        strange.feed = feed;
+        let (_, ids) = listed_with(strange, 2).await;
+        assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
+    for own in [
+        Value::Null,
+        json!({ "externalId": "UC1", "description": " " }),
+        json!({ "externalId": "UC2", "title": "Other", "description": "Other" }),
+        json!("text"),
+    ] {
+        let site = Hidden {
+            list: "UULF1",
+            feed: WITH_HIDDEN,
+            own,
+        };
+        let started = Instant::now();
+        let (got, _) = listed_with(site, 1).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(got[0].title, "Example Channel");
+        assert_eq!(got[0].fields["description"], "All about examples.");
+    }
 }

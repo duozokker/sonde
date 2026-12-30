@@ -15,10 +15,7 @@ use sonde_proto::{
     BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchDepth,
     SearchRequest, SearchTopic, Sensitive, SondeError, SondeResult, Source, Url, Utc, async_trait,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 const SITE: &str = "https://www.youtube.com";
@@ -53,6 +50,8 @@ const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItems
 const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
     isShortsEligible,ownerProfileUrl),videoDetails(videoId,title,author,channelId,shortDescription,lengthSeconds,\
     isLiveContent)";
+/// A channel in its owner's words. YouTube translates them where it can, but hardly into Zulu.
+const OWN_WORDS: &str = "metadata.channelMetadataRenderer(externalId,title,description)";
 const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(videoId,title,shortDescription),\
     captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
     audioTracks(audioTrackId,defaultCaptionTrackIndex))";
@@ -144,7 +143,8 @@ async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> So
     let client = if app {
         json!({ "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" })
     } else {
-        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": "en", "gl": "US" })
+        let hl = if parts == OWN_WORDS { "zu" } else { "en" };
+        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": hl, "gl": "US" })
     };
     body["context"] = json!({ "client": client });
     let url = format!("{SITE}/youtubei/v1/{what}");
@@ -742,13 +742,14 @@ async fn all(
 }
 
 /// The newest 15 of a list with exact times, the full description, likes and views.
-fn feed(xml: &str) -> HashMap<String, Record> {
+fn feed(xml: &str) -> Vec<Record> {
     let entries = xml.split("<entry>").skip(1).filter_map(|e| {
         let id = between(e, "<yt:videoId>", "</yt:videoId>")?;
         let count = |tag: &str| between(e, tag, "\"").and_then(number);
         let record = Record {
             title: html::text(between(e, "<title>", "</title>")?),
             url: watch(id),
+            topic: SearchTopic::Post,
             text: html::text(between(e, "<media:description>", "</").unwrap_or_default()),
             published_date: utc(between(e, "<published>", "<")?),
             fields: fields([
@@ -757,7 +758,7 @@ fn feed(xml: &str) -> HashMap<String, Record> {
             ]),
             ..Record::default()
         };
-        Some((record.url.clone(), record))
+        Some(record)
     });
     entries.collect()
 }
@@ -771,12 +772,16 @@ async fn feed_xml(key: &str, id: &str, http: &dyn Fetcher) -> Option<String> {
         .ok()
 }
 
-async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
-    feed_xml("playlist_id", list, http)
+async fn newest(list: &str, http: &dyn Fetcher) -> Vec<Record> {
+    let xml = feed_xml("playlist_id", list, http)
         .await
-        .as_deref()
-        .map(feed)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Another list's feed would bring its videos along.
+    let own = xml.split("<entry>").next();
+    match own.and_then(|head| between(head, "<yt:playlistId>", "<")) {
+        Some(id) if id == list => feed(&xml),
+        _ => Vec::new(),
+    }
 }
 
 /// Keep the first request alive if it is merely slow. A retry shares its deadline.
@@ -802,7 +807,9 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
-        let timed = record.published_date.is_some();
+        let dated = record.published_date.is_some();
+        // What only the feed named still lacks its length.
+        let timed = dated && record.fields.contains_key("kind");
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -825,7 +832,7 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
             };
             let (player, mut count) = futures_util::join!(details, count);
             // The player can refuse the exact time. The page still gives the day.
-            let fallback = !timed && !player["microformat"].is_object();
+            let fallback = !dated && !player["microformat"].is_object();
             let mut page = None;
             let mut off = false;
             if fallback || (counted && count.is_none()) {
@@ -867,11 +874,29 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     }
 }
 
+/// The page of a channel lacks videos depending on the exit, perhaps those its country may not
+/// see. The feed of the same list names them: put them where the feed has them, next to one that
+/// both have. One without views stays out, it may yet premiere. These have no `kind` yet.
+fn fill(videos: &mut Vec<Record>, feed: &[Record]) {
+    let place = |videos: &[Record], f: &Record| videos.iter().position(|v| v.url == f.url);
+    let shared: Vec<_> = feed.iter().filter_map(|f| place(videos, f)).collect();
+    // In another order the feed cannot tell a place.
+    if shared.is_empty() || !shared.is_sorted() {
+        return;
+    }
+    let mut at = shared[0];
+    for video in feed {
+        if let Some(there) = place(videos, video) {
+            at = there + 1;
+        } else if video.fields.get("views").is_some_and(|n| *n != 0) {
+            videos.insert(at, video.clone());
+            at += 1;
+        }
+    }
+}
+
 /// The channel feed dates the channel itself. Its uploads playlist dates the playlist.
-async fn channel_feed(
-    id: &str,
-    http: &dyn Fetcher,
-) -> Option<(Option<String>, HashMap<String, Record>)> {
+async fn channel_feed(id: &str, http: &dyn Fetcher) -> Option<(Option<String>, Vec<Record>)> {
     let xml = feed_xml("channel_id", id, http).await?;
     let header = xml.split("<entry>").next()?;
     // Only the feed header drops the UC prefix. The entries keep it.
@@ -959,6 +984,7 @@ async fn read_channel(
         channel_feed(id, http)
     );
     let mut data = data?;
+    let mut listed = tab;
     // A channel without long videos may have shorts or streams.
     let (shown, others) = tabs(&data);
     if shown != Some(tab) {
@@ -971,6 +997,7 @@ async fn read_channel(
         match other {
             Some((name, params)) => {
                 let feed = list(name);
+                listed = name;
                 let (tab, feed) = futures_util::join!(show(&params), newest(&feed, http));
                 (data, fresh) = (tab?, feed);
             }
@@ -989,21 +1016,42 @@ async fn read_channel(
             None => Value::Null,
         }
     };
+    // Without an answer in time the translated words stay.
+    let own = tokio::time::timeout(
+        Duration::from_millis(1500),
+        ask(http, "browse", OWN_WORDS, json!({ "browseId": id })),
+    );
     let grid = first(&data, "richGridRenderer");
-    let (about, videos) = futures_util::join!(about, all("browse", grid, limit.unwrap_or(0), http));
+    let (about, own, videos) =
+        futures_util::join!(about, own, all("browse", grid, limit.unwrap_or(0), http));
     let (mut videos, cut) = videos?;
+    // Another tab than asked for has another feed. The page puts live and coming streams first,
+    // the feed does not.
+    if listed != "streams" && tabs(&data).0 == Some(listed) {
+        fill(&mut videos, &fresh);
+    }
+    let own = own.ok().and_then(Result::ok).unwrap_or_default();
+    let own = &own["metadata"]["channelMetadataRenderer"];
+    let said = data.pointer_mut("/metadata/channelMetadataRenderer");
+    if let Some(said) = said.and_then(Value::as_object_mut)
+        && own["externalId"] == id
+    {
+        for key in ["title", "description"] {
+            if !str_at(own, &format!("/{key}")).trim().is_empty() {
+                said.insert(key.into(), own[key].clone());
+            }
+        }
+    }
     let mut out = vec![channel(&data, &about)?];
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());
-    let (created, mut recent) = channel_data.unwrap_or_default();
+    let (created, recent) = channel_data.unwrap_or_default();
+    fresh.extend(recent);
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
     for video in &mut videos {
-        if let Some(known) = fresh
-            .remove(&video.url)
-            .or_else(|| recent.remove(&video.url))
-        {
+        if let Some(known) = fresh.iter().find(|f| f.url == video.url).cloned() {
             video.fields.remove("age");
             video.fields.extend(known.fields);
             // As its owner wrote it, not translated.
@@ -1023,6 +1071,14 @@ async fn read_channel(
     if let Some(limit) = limit {
         videos.truncate(limit);
         complete(&mut videos, true, http).await;
+    }
+    let kind = match listed {
+        "shorts" => "short",
+        "streams" => "live",
+        _ => "video",
+    };
+    for video in &mut videos {
+        video.fields.entry("kind").or_insert(kind.into());
     }
     out.extend(videos);
     Ok(out)
