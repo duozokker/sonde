@@ -10,13 +10,15 @@ use crate::web::{self, between, fields, text as str_at};
 use futures_util::{StreamExt, TryStreamExt, join, stream};
 use serde_json::{Deserializer, Value, json};
 use sonde_proto::{
-    FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic, Sensitive, SondeError,
-    SondeResult, Source, Url, async_trait,
+    BrowserProfile, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest, SearchTopic,
+    Sensitive, SondeError, SondeResult, Source, Url, async_trait,
 };
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Numbers under which Instagram keeps the queries of its pages, `Polaris…Query` in their scripts.
 const PROFILE: &str = "27981003384861049";
+const ABOUT: &str = "29442174885450179";
 const TIMELINE: &str = "29483846714553007";
 const POST: &str = "40693347346977537";
 const COMMENTS: &str = "29066632289630283";
@@ -28,6 +30,12 @@ const PATIENCE: Duration = Duration::from_secs(12);
 pub(crate) const PINS: usize = 3;
 /// Posts of a profile when nobody said how many.
 const FEW: usize = 6;
+/// Requests at the same time for one answer.
+const AT_ONCE: usize = 12;
+/// Accounts asked for the newest posts with a hashtag, and how long they may take together.
+const ACCOUNTS: usize = 36;
+const REELS: usize = 48;
+const ACCOUNTS_PATIENCE: Duration = Duration::from_secs(4);
 
 pub(crate) struct Instagram;
 
@@ -81,6 +89,8 @@ async fn ask(http: &dyn Fetcher, query: &str, variables: Value) -> SondeResult<V
     graphql(
         http,
         "https://www.instagram.com/api/graphql",
+        // The query for the kind of an account is refused to a browser that has no session.
+        BrowserProfile::Raw,
         query,
         variables,
     )
@@ -91,6 +101,7 @@ async fn ask(http: &dyn Fetcher, query: &str, variables: Value) -> SondeResult<V
 pub(crate) async fn graphql(
     http: &dyn Fetcher,
     site: &str,
+    profile: BrowserProfile,
     query: &str,
     variables: Value,
 ) -> SondeResult<Value> {
@@ -99,9 +110,18 @@ pub(crate) async fn graphql(
     let mut req = FetchRequest::new(web::url(site)?);
     req.method = HttpMethod::Post;
     req.only_asks = true;
+    req.profile = profile;
     req.timeout_ms = 8_000;
-    req.headers
-        .push("content-type", "application/x-www-form-urlencoded");
+    // As the scripts of the page ask. Without the first of the `sec-` ones a page may come.
+    for (name, value) in [
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("accept", "*/*"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+    ] {
+        req.headers.push(name, value);
+    }
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
     if let Ok(got) = web::json(http, req.clone()).await
         && let Some(data) = told(got)
@@ -259,6 +279,17 @@ fn comment(item: &Value, post: &str) -> Record {
             ("author_url", home(name).into()),
             ("likes", item["comment_like_count"].clone()),
             ("replies", item["child_comment_count"].clone()),
+            // A comment without words is a moving picture.
+            (
+                "media",
+                Some(str_at(
+                    item,
+                    "/giphy_media_info/first_party_cdn_proxied_images/fixed_height/url",
+                ))
+                .filter(|url| !url.is_empty())
+                .map(|url| json!([{ "type": "image", "url": url }]))
+                .into(),
+            ),
         ]),
         ..Record::default()
     }
@@ -339,29 +370,60 @@ pub(crate) fn newest_first(mut posts: Vec<Record>, all: bool) -> Vec<Record> {
     posts
 }
 
+/// Twelve posts of an account with their captions but without their times, and where the next start.
+async fn page_of(
+    http: &dyn Fetcher,
+    name: &str,
+    after: Value,
+) -> SondeResult<(Vec<Value>, Option<Value>)> {
+    let variables = json!({ "username": name, "first": 12, "after": after,
+        "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false });
+    let mut data = ask(http, TIMELINE, variables).await?;
+    let user = &mut data["xig_user_by_username"];
+    let list = listed(user["polaris_ordered_timeline_connection"].take())?;
+    Ok((nodes(&list).cloned().collect(), next(&list)))
+}
+
+/// Ids grow with the time of the upload.
+fn number_of(post: &Value) -> u64 {
+    str_at(post, "/pk").parse().unwrap_or_default()
+}
+
+/// How many of the first posts may be pinned: those older than one below them.
+fn pinned(posts: &[Value]) -> usize {
+    let first = posts.iter().take(PINS).enumerate();
+    first
+        .filter(|(at, post)| {
+            let mut below = posts[at + 1..].iter();
+            below.any(|other| number_of(other) > number_of(post))
+        })
+        .count()
+}
+
 /// The newest posts of an account, also those it shares with another one. The list itself has
 /// no times, and the time in the id of a post is only when it was uploaded.
 async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<Vec<Record>> {
     let started = Instant::now();
-    let pages = stream::try_unfold(Some(Value::Null), |after| async move {
+    let first = page_of(http, name, Value::Null).await?;
+    let wanted_and_pinned = wanted.saturating_add(pinned(&first.0));
+    let more = stream::try_unfold(first.1, |after| async move {
         let Some(after) = after else {
             return SondeResult::Ok(None);
         };
-        let variables = json!({ "username": name, "first": 12, "after": after,
-            "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false });
-        let mut data = ask(http, TIMELINE, variables).await?;
-        let user = &mut data["xig_user_by_username"];
-        let list = listed(user["polaris_ordered_timeline_connection"].take())?;
-        let ids = nodes(&list).map(|p| Ok(str_at(p, "/pk").to_owned()));
-        let ids: Vec<SondeResult<String>> = ids.collect();
-        Ok(Some((stream::iter(ids), next(&list))))
+        let (posts, next) = page_of(http, name, after).await?;
+        Ok(Some((
+            stream::iter(posts.into_iter().map(SondeResult::Ok)),
+            next,
+        )))
     });
-    let posts = pages
-        .try_flatten()
-        .take(wanted.saturating_add(PINS))
-        .map(|id| async move { Ok(whole(http, &id?, None).await?.0) })
-        .buffered(4)
-        .take_until(tokio::time::sleep(PATIENCE))
+    let posts = stream::iter(first.0.into_iter().map(Ok))
+        .chain(more.try_flatten())
+        .take(wanted_and_pinned)
+        .map(|post| async move { Ok(whole(http, str_at(&post?, "/pk"), None).await?.0) })
+        .buffered(AT_ONCE)
+        .take_until(tokio::time::sleep(
+            PATIENCE.saturating_sub(started.elapsed()),
+        ))
         .boxed();
     let mut posts: Vec<SondeResult<Record>> = posts.collect().await;
     let late = started.elapsed() >= PATIENCE;
@@ -373,7 +435,7 @@ async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<
         return posts.remove(0).map(|post| vec![post]);
     }
     let missing = late || posts.iter().any(Result::is_err);
-    let all = !missing && posts.len() < wanted.saturating_add(PINS);
+    let all = !missing && posts.len() < wanted_and_pinned;
     let mut posts = newest_first(posts.into_iter().flatten().collect(), all);
     posts.truncate(wanted);
     if let Some(first) = posts.first_mut() {
@@ -406,9 +468,38 @@ fn account(user: &Value, posts: Value) -> Option<Record> {
             ("posts", posts),
             ("verified", user["is_verified"].clone()),
             ("website", str_at(user, "/bio_links/0/url").into()),
+            // 1 is a person, 2 a business, 3 a creator.
+            (
+                "business",
+                user["account_type"].as_u64().map(|kind| kind == 2).into(),
+            ),
+            ("category", str_at(user, "/category").into()),
         ]),
         ..Record::default()
     })
+}
+
+/// Category and kind of an account, which only the query by its number tells.
+async fn about(http: &dyn Fetcher, id: &str) -> Option<Value> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut variables = json!({ "id": id, "enable_integrity_filters": true });
+    // The query fails without these switches of the page.
+    for switch in [
+        "CannesGuardianExperienceEnabled",
+        "CASB976ProfileEnabled",
+        "ProfileInformTreatmentBannerEnabled",
+        "WebSchoolsEnabled",
+        "ProfileRingsGradientEnabled",
+        "LegalReportEnabled",
+        "RepostsConsumptionEnabled",
+        "ShortDramaEnabled",
+    ] {
+        variables[format!("__relay_internal__pv__Polaris{switch}relayprovider")] = false.into();
+    }
+    let mut data = ask(http, ABOUT, variables).await.ok()?;
+    Some(data["user"].take()).filter(Value::is_object)
 }
 
 async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
@@ -422,7 +513,14 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
     let embed = web::url(&format!("https://www.instagram.com/{name}/embed/"))?;
     let user = async {
         match ask(http, PROFILE, json!({ "username": name })).await {
-            Ok(mut data) => Ok(data["xig_user_by_username"].take()),
+            Ok(mut data) => {
+                let mut user = data["xig_user_by_username"].take();
+                if let Some(more) = about(http, str_at(&user, "/pk")).await {
+                    user["account_type"] = more["account_type"].clone();
+                    user["category"] = more["category"].clone();
+                }
+                Ok(user)
+            }
             Err(e) => {
                 let named = |user: &Value| !str_at(user, "/username").is_empty();
                 let page = carried(http, name, "xig_user_by_username", named).await;
@@ -441,7 +539,12 @@ async fn profile(http: &dyn Fetcher, name: &str, limit: Option<usize>) -> SondeR
         account(&user, count).ok_or_else(|| SondeError::not_found("profile", name))
     });
     let mut head = match head {
-        Ok(head) => head,
+        Ok(mut head) => {
+            if !head.fields.contains_key("business") {
+                lacks(&mut head, &["category"]);
+            }
+            head
+        }
         Err(e) => {
             let mut head = less.ok_or(e)?;
             lacks(&mut head, &["biography", "following"]);
@@ -520,14 +623,79 @@ async fn popular(
     Ok(out)
 }
 
+/// The newest of these posts, at most three of an account as long as others have some.
+fn shared_out(mut posts: Vec<(u64, &str)>, wanted: usize) -> Vec<u64> {
+    const SHARE: usize = 3;
+    posts.sort_unstable_by(|a, b| b.cmp(a));
+    posts.dedup_by_key(|(id, _)| *id);
+    let mut taken: HashMap<&str, usize> = HashMap::new();
+    let (first, rest): (Vec<_>, Vec<_>) = posts.into_iter().partition(|(_, account)| {
+        let count = taken.entry(account).or_default();
+        *count += 1;
+        *count <= SHARE
+    });
+    let all = first.into_iter().chain(rest);
+    all.map(|(id, _)| id).take(wanted).collect()
+}
+
+/// The newest posts with a hashtag from the accounts behind its popular reels. Visitors get no
+/// list of all posts with it, but whoever has a popular one mostly posts on.
+async fn recent(http: &dyn Fetcher, tag: &str, wanted: usize) -> SondeResult<Vec<Record>> {
+    let mut reels = popular(http, tag, REELS, |_| true).await?;
+    if reels.is_empty() {
+        // Some words have no page of their own, but one with a second word.
+        reels = popular(http, &format!("{tag} ideas"), REELS, |_| true).await?;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for name in reels.iter().filter_map(|r| r.fields["handle"].as_str()) {
+        if names.iter().all(|known| known != name) {
+            names.push(name.to_owned());
+        }
+    }
+    names.truncate(ACCOUNTS);
+    reels.retain(|r| tagged(&r.text, tag));
+    let lists = stream::iter(names)
+        .map(|name| async move { page_of(http, &name, Value::Null).await })
+        .buffer_unordered(AT_ONCE)
+        .take_until(tokio::time::sleep(ACCOUNTS_PATIENCE));
+    let lists: Vec<_> = lists.collect().await;
+    let posts = lists.iter().flatten().flat_map(|(posts, _)| posts);
+    let with_tag = posts.filter(|p| tagged(str_at(p, "/caption/text"), tag));
+    let mut found: Vec<(u64, &str)> = with_tag
+        .map(|p| (number_of(p), str_at(p, "/user/username")))
+        .collect();
+    found.extend(reels.iter().filter_map(|r| {
+        let id = media_id(r.url.rsplit('/').nth(1)?)?;
+        Some((id, r.fields["handle"].as_str()?))
+    }));
+    // Two more, in case one is gone or was published long after its upload.
+    let ids = shared_out(found, wanted.saturating_add(2));
+    let posts = stream::iter(ids)
+        .map(|id| async move { whole(http, &id.to_string(), None).await })
+        .buffered(AT_ONCE)
+        .take_until(tokio::time::sleep(ACCOUNTS_PATIENCE));
+    let posts: Vec<_> = posts.collect().await;
+    let mut posts: Vec<_> = posts.into_iter().flatten().map(|(post, _)| post).collect();
+    let spare: Vec<_> = reels
+        .into_iter()
+        .filter(|r| posts.iter().all(|p| p.url != r.url))
+        .take(wanted.saturating_sub(posts.len()))
+        .collect();
+    posts.extend(spare);
+    posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+    posts.truncate(wanted);
+    Ok(posts)
+}
+
 async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
     let tag = percent_encoding::percent_decode_str(tag).decode_utf8_lossy();
     let tag = tag.to_lowercase();
     let wanted = limit.unwrap_or(24);
     // `/popular/` also takes several words.
-    let words = tag.replace(['-', '+'], " ");
-    let keep = |r: &Record| !is_tag(&tag) || tagged(&r.text, &tag);
-    let mut posts = popular(http, &words, wanted, keep).await?;
+    let mut posts = match is_tag(&tag) {
+        true => recent(http, &tag, wanted).await?,
+        false => popular(http, &tag.replace(['-', '+'], " "), wanted, |_| true).await?,
+    };
     if posts.is_empty() {
         return Err(SondeError::not_found("public reels for", &tag));
     }
@@ -535,8 +703,8 @@ async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeRe
     let head = Record {
         title: format!("#{tag}"),
         url: format!("https://www.instagram.com/explore/tags/{tag}/"),
-        text: "Popular reels, newest first. Instagram shows the latest posts of a hashtag only \
-               after a login."
+        text: "The newest posts of the accounts behind its popular reels. Instagram shows the \
+               latest posts of everybody only after a login."
             .to_owned(),
         cut: true,
         ..Record::default()
@@ -607,15 +775,18 @@ impl Source for Instagram {
     fn topics(&self) -> &'static [SearchTopic] {
         &[SearchTopic::Post]
     }
-    /// Reels only. A single `#hashtag` finds those that carry it.
+    /// Popular reels, or for a single `#hashtag` the newest posts of the accounts behind them.
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let query = req.query.trim().to_lowercase();
         let tag = query.strip_prefix('#').filter(|t| is_tag(t));
         let since = req.time_range.and_then(web::since);
-        let keep = |r: &Record| {
-            tag.is_none_or(|t| tagged(&r.text, t)) && (since.is_none() || r.published_date >= since)
+        let keep = |r: &Record| since.is_none() || r.published_date >= since;
+        let Some(tag) = tag else {
+            return popular(http, &query.replace('#', ""), req.max_results, keep).await;
         };
-        popular(http, &query.replace('#', ""), req.max_results, keep).await
+        let mut found = recent(http, tag, req.max_results).await?;
+        found.retain(keep);
+        Ok(found)
     }
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()
@@ -824,7 +995,7 @@ mod tests {
         assert_eq!(got[0].text, "All about\nexamples.");
         assert_eq!(got[0].fields["following"], 3);
         assert_eq!(got[0].fields["posts"], 5070);
-        assert_eq!(got[0].fields["missing"], json!(["older posts"]));
+        assert_eq!(got[0].fields["missing"], json!(["category", "older posts"]));
         assert_eq!(got.len(), 2, "the post of the embed");
         let got = read(&site, "p/DhV6BgVjfta/").await;
         assert_eq!(
@@ -928,7 +1099,7 @@ mod tests {
         };
         let got = read(&site, "example/").await;
         assert_eq!(got.len(), 2, "the list came, its posts did not");
-        assert_eq!(got[0].fields["missing"], json!(["older posts"]));
+        assert_eq!(got[0].fields["missing"], json!(["category", "older posts"]));
     }
 
     fn dated(days: &[u8]) -> Vec<Record> {
@@ -942,6 +1113,90 @@ mod tests {
     fn days(posts: &[Record]) -> Vec<&str> {
         let dates = posts.iter().filter_map(|p| p.published_date.as_deref());
         dates.map(|d| &d[8..]).collect()
+    }
+
+    #[test]
+    fn a_pinned_post_is_older_than_one_below() {
+        let list = |ids: &[u64]| -> Vec<Value> {
+            let post = |id: &u64| json!({ "pk": id.to_string() });
+            ids.iter().map(post).collect()
+        };
+        assert_eq!(pinned(&list(&[9, 8, 7, 6, 5])), 0);
+        assert_eq!(pinned(&list(&[3, 1, 9, 8, 7])), 2);
+        // Only the first three can be pinned; one below was uploaded long before it came out.
+        assert_eq!(pinned(&list(&[9, 8, 7, 2, 6])), 0);
+        assert_eq!(pinned(&[]), 0);
+    }
+
+    #[test]
+    fn one_account_does_not_fill_the_list() {
+        let posts = vec![
+            (9, "a"),
+            (8, "a"),
+            (7, "a"),
+            (6, "a"),
+            (5, "b"),
+            (9, "a"),
+            (4, "c"),
+        ];
+        assert_eq!(shared_out(posts.clone(), 4), [9, 8, 7, 5]);
+        assert_eq!(shared_out(posts, 9), [9, 8, 7, 5, 4, 6], "none is lost");
+    }
+
+    /// Instagram for a hashtag: a popular reel of one account and its newer posts.
+    struct Tagged;
+
+    #[async_trait]
+    impl Fetcher for Tagged {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let form = req.body.as_ref().map_or("", |b| b.expose());
+            let media = |code: &str, time: u64| {
+                json!({ "code": code, "pk": media_id(code).unwrap().to_string(),
+                    "taken_at": time, "caption": { "text": "Bread #Rye" },
+                    "user": { "username": "example" } })
+            };
+            let data = if form.contains(POPULAR) {
+                json!({ "xig_logged_out_popular_search_media_info":
+                    { "edges": [{ "node": media("DaA", 1_780_000_000) }] } })
+            } else if form.contains(TIMELINE) {
+                let mut other = media("DhC", 1_798_300_000);
+                other["caption"]["text"] = "Wheat #ryebread".into();
+                json!({ "xig_user_by_username": { "polaris_ordered_timeline_connection": {
+                    "edges": [{ "node": other }, { "node": media("DhB", 1_798_200_000) }] } } })
+            } else {
+                let (code, time) = match form.contains(&media_id("DhB").unwrap().to_string()) {
+                    true => ("DhB", 1_798_200_000),
+                    false => ("DaA", 1_780_000_000),
+                };
+                json!({ "xig_polaris_media": { "if_not_gated_logged_out": media(code, time) } })
+            };
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: 200,
+                headers: HeaderList::default(),
+                body: json!({ "data": data }).to_string().into(),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hashtag_has_the_newest_posts_of_its_popular_accounts() {
+        let url = Url::parse("https://www.instagram.com/explore/tags/rye/").unwrap();
+        let got = Instagram.read(&url, Some(5), &Tagged).await.unwrap();
+        let urls: Vec<_> = got.iter().skip(1).map(|r| r.url.as_str()).collect();
+        let post = |code| format!("https://www.instagram.com/p/{code}/");
+        assert_eq!(
+            urls,
+            [post("DhB"), post("DaA")],
+            "not the one with another tag"
+        );
     }
 
     #[test]
