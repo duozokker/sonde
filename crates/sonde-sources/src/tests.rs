@@ -1,6 +1,7 @@
 use super::*;
 use proptest::prelude::*;
 use sonde_proto::{SondeRuntime, TimeRange, mock::MockRuntime};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 struct Fixed(&'static str, Result<Vec<Record>, ErrorCode>);
 
@@ -490,6 +491,86 @@ async fn no_usable_post_and_a_failure_is_an_error() {
                 assert_eq!(got, want, "{name} {range:?} {url} {google}");
             }
         }
+    }
+}
+
+/// Google fails to answer the first `down` questions, the one for all engines among them.
+struct Tired {
+    down: usize,
+    code: ErrorCode,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl SearchEngine for Tired {
+    fn name(&self) -> &str {
+        "web"
+    }
+    async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
+        let all = req.engines.is_empty();
+        if !all && req.engines != ["tonline"] {
+            return Ok(SearchResponse::default());
+        }
+        let down = self.asked.fetch_add(1, Relaxed) < self.down;
+        // Two posts of an hour ago.
+        let ago = Utc::now().timestamp_millis() - 3_600_000 - 1_288_834_974_657;
+        let hit = |n: i64| SearchHit {
+            url: format!(
+                "https://x.com/a/status/{}",
+                ((ago / 3_600_000 * 3_600_000) << 22) + n
+            ),
+            snippet: "an example".into(),
+            ..SearchHit::default()
+        };
+        let error = SondeError::new(self.code, "no answer");
+        Ok(match (down, all) {
+            (true, false) => return Err(error),
+            (true, true) => SearchResponse {
+                results: vec![hit(1)],
+                engines_used: vec!["bing".into()],
+                engines_failed: vec![EngineFailure {
+                    engine: "tonline".into(),
+                    error,
+                }],
+                ..SearchResponse::default()
+            },
+            (false, _) => SearchResponse {
+                results: vec![hit(2)],
+                engines_used: vec!["tonline".into()],
+                ..SearchResponse::default()
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn google_is_asked_once_more_where_it_did_not_answer() {
+    use ErrorCode::{LoginRequired, RateLimited, Timeout};
+    // A month is one question for all engines and ten for Google.
+    for (down, code, asked, posts, failed) in [
+        (0, Timeout, 11, 1, vec![LoginRequired]),
+        (1, Timeout, 12, 2, vec![LoginRequired]),
+        (3, Timeout, 14, 2, vec![LoginRequired]),
+        (4, Timeout, 11, 2, vec![LoginRequired, Timeout]),
+        (1, RateLimited, 11, 2, vec![LoginRequired, RateLimited]),
+    ] {
+        let web = Arc::new(Tired {
+            down,
+            code,
+            asked: AtomicUsize::new(0),
+        });
+        let mut s = sources(Vec::new());
+        s.list = vec![Box::new(Shut("x"))];
+        s.web = web.clone();
+        let mut req = SearchRequest::new("example");
+        req.topic = SearchTopic::Post;
+        req.include_domains = vec!["x.com".into()];
+        req.published_after = DateTime::from_timestamp(Utc::now().timestamp() - 30 * 86_400, 0);
+        let got = s.search(&req).await;
+        assert_eq!(web.asked.load(Relaxed), asked, "{down} {code}");
+        let got = got.unwrap();
+        let codes: Vec<_> = got.engines_failed.iter().map(|f| f.error.code).collect();
+        assert_eq!((got.results.len(), codes), (posts, failed), "{down} {code}");
     }
 }
 

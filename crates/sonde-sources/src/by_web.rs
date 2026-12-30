@@ -3,7 +3,8 @@
 use crate::{began, linkedin, web, x};
 use serde_json::json;
 use sonde_proto::{
-    DateTime, Record, SearchHit, SearchRequest, SearchResponse, SearchTopic, TimeRange, Url,
+    DateTime, ErrorCode, Record, SearchHit, SearchRequest, SearchResponse, SearchTopic, SondeError,
+    SondeResult, TimeRange, Url,
 };
 use std::{cmp::Reverse, collections::HashSet};
 
@@ -19,6 +20,9 @@ const PARTS: i64 = 10;
 /// The engine that shows Google's results.
 const GOOGLE: &str = "tonline";
 const PER_PAGE: usize = 10;
+/// Questions of a search that Google is asked once more. When it leaves more of them open, it is
+/// down or wants to be left alone.
+pub(crate) const AGAIN: usize = 3;
 /// Hits of a question that is not asked in parts.
 const MANY: usize = 30;
 const DAY: i64 = 86_400;
@@ -93,6 +97,27 @@ pub(crate) fn questions(source: &str, req: &SearchRequest, now: i64) -> Option<V
 /// Whether Google's results are among what was found, even if it had none.
 pub(crate) fn from_google(found: &SearchResponse) -> bool {
     found.engines_used.iter().any(|engine| engine == GOOGLE)
+}
+
+/// The same question for Google alone, when it failed to answer or the others were faster.
+/// None when it wants fewer questions.
+pub(crate) fn again(
+    ask: &SearchRequest,
+    answer: &SondeResult<SearchResponse>,
+) -> Option<SearchRequest> {
+    let error = match answer {
+        _ if is_extra(ask) => None,
+        Ok(found) => {
+            let mut failed = found.engines_failed.iter();
+            failed.find(|f| f.engine == GOOGLE).map(|f| &f.error)
+        }
+        Err(error) => Some(error),
+    };
+    let passing = |error: &&SondeError| error.code != ErrorCode::RateLimited;
+    error.filter(passing).map(|_| SearchRequest {
+        engines: vec![GOOGLE.into()],
+        ..ask.clone()
+    })
 }
 
 /// Asked besides Google, and never missed.
