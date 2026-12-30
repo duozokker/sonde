@@ -185,7 +185,7 @@ fn utc(time: &str) -> Option<String> {
 fn seconds(clock: &str) -> Option<u64> {
     let mut parts = clock.trim().split(':');
     let sum = parts.try_fold(0u64, |sum, p| {
-        Some(sum.checked_mul(60)? + p.parse::<u64>().ok()?)
+        sum.checked_mul(60)?.checked_add(p.parse().ok()?)
     });
     sum.filter(|_| clock.contains(':'))
 }
@@ -347,18 +347,23 @@ async fn captions(
         return Err(upstream("the caption track names no language"));
     }
     let mut req = FetchRequest::new(web::url(str_at(track, "/baseUrl"))?);
-    if req.url.scheme() != "https" || host(&req.url) != "youtube.com" {
-        return Err(upstream("unexpected caption host"));
+    let video = req
+        .url
+        .query_pairs()
+        .filter_map(|(k, v)| (k == "v").then_some(v));
+    if req.url.scheme() != "https" || host(&req.url) != "youtube.com" || !video.eq([id]) {
+        return Err(upstream("unexpected caption URL"));
     }
     req.max_redirects = 0;
     req.timeout_ms = 8_000;
     let got = web::good(http.fetch(req).await?)?;
     let xml = String::from_utf8_lossy(&got.body);
-    let text = words(&xml);
-    if got.truncated
-        || text.is_empty()
-        || (xml.contains("<timedtext") && !xml.contains("</timedtext>"))
-    {
+    let body = xml.trim();
+    let declaration = body.strip_prefix("<?xml").and_then(|s| s.split_once("?>"));
+    let root = declaration.map_or(body, |(_, text)| text.trim());
+    let text = words(root);
+    let timed = root.starts_with("<timedtext>") || root.starts_with("<timedtext ");
+    if got.truncated || text.is_empty() || !timed || !root.ends_with("</timedtext>") {
         return Err(upstream("YouTube returned empty or incomplete captions"));
     }
     Ok(Some(Transcript {
@@ -469,11 +474,11 @@ async fn comments(
     let mut next = first_comments(id);
     let (mut count, mut out) = (None, Vec::new());
     let mut seen = HashSet::new();
+    let until = Instant::now() + Duration::from_secs(12);
     loop {
-        let answer = match ask(http, "next", parts, json!({ "continuation": next })).await {
-            Err(e) if out.is_empty() => return Err(e),
-            Err(_) => return Ok((count, out, false)),
-            Ok(answer) => answer,
+        let request = ask(http, "next", parts, json!({ "continuation": next }));
+        let Ok(Ok(answer)) = timeout_at(until, request).await else {
+            return Ok((count, out, false));
         };
         count = count.or_else(|| number(&label(first(&answer, "countText"))));
         let page = find(&answer, "commentEntityPayload");
@@ -482,8 +487,7 @@ async fn comments(
         {
             return Err(upstream("comment page did not confirm the video"));
         }
-        let tokens = find(&answer, "token");
-        let more = tokens.last().and_then(|t| t.as_str());
+        let more = find(&answer, "continuationItemRenderer");
         let before = out.len();
         let size = page.len();
         for c in page {
@@ -492,17 +496,13 @@ async fn comments(
                 out.push(comment(id, c));
             }
         }
-        match more {
-            Some(token) if out.len() < limit && out.len() > before && token != next => {
-                token.clone_into(&mut next)
+        let end = more.is_empty() && out.len() <= limit && size > 0 && out.len() - before == size;
+        let token = more.last().and_then(|v| first(v, "token").as_str());
+        match token {
+            Some(t) if out.len() < limit && out.len() > before && t != next => {
+                t.clone_into(&mut next)
             }
-            _ => {
-                let end = tokens.is_empty()
-                    && out.len() <= limit
-                    && (out.len() > before || count == Some(0))
-                    && out.len() - before == size;
-                return Ok((count, out, end));
-            }
+            _ => return Ok((count, out, end)),
         }
     }
 }
@@ -510,10 +510,7 @@ async fn comments(
 fn comment(video: &str, c: &Value) -> Record {
     let said = str_at(c, "/properties/content/content");
     let by = str_at(c, "/author/displayName");
-    let count = |key| match c["toolbar"].pointer(key)?.as_str()? {
-        "" => Some(0),
-        text => number(text),
-    };
+    let count = |key| number(str_at(&c["toolbar"], key));
     Record {
         topic: SearchTopic::Post,
         title: format!("{by}: {}", headline(said)),

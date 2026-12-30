@@ -112,19 +112,15 @@ key.
 For video search alone, pass `{"query":"space telescope","topic":"post","engines":["youtube"],
 "max_results":10,"search_depth":"advanced","newest_first":true,"published_after":"2026-12-01T00:00:00Z"}`
 to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cutoff wins.
-YouTube ranks even recent results by popularity. Sonde searches the last hour, then the day
-and then the requested range as needed, and sorts the videos it found by publication time.
-This cannot guarantee that YouTube showed every recent upload.
-
+Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
+and may omit recent uploads.
 Basic search skips the extra request for each comment count. Advanced search, video pages and
 channel lists with a limit report zero when the page says comments are off. The `missing`
 list names unknown totals and absent channel IDs. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
-
-Channel profiles include `channel_id`, the description before
-links were appended in `description`, and the UTC creation time in `joined` when the channel
-feed supplies it. Without the feed only the day shown by YouTube is available.
+Channel profiles include `channel_id`, the original `description` and the creation date
+in `joined`, with the UTC time when the channel feed supplies it.
 
 ## Transcripts
 

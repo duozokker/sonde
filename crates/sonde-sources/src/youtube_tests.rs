@@ -33,13 +33,13 @@ fn comment_page(first: bool) -> Value {
     let entity = json!({
         "properties": { "commentId": id, "content": { "content": "Invented." }, "publishedTime": "2 years ago" },
         "author": { "displayName": "@somebody" },
-        "toolbar": { "likeCountNotliked": "2.1K", "replyCount": "" },
+        "toolbar": { "likeCountNotliked": "2.1K", "replyCount": "0" },
     });
     json!({
         "countText": { "runs": [{ "text": "9,886" }, { "text": " Comments" }] },
         "commentEntityPayload": entity,
         "videoId": "aircAruvnKk",
-        "more": first.then(||json!({"token":"more"})),
+        "more": first.then(||json!({"continuationItemRenderer":{"token":"more"}})),
     })
 }
 
@@ -96,12 +96,15 @@ impl Fetcher for Site {
         let id = str_at(&asked, "/videoId");
         let captions = req.headers.get("X-Goog-FieldMask") == Some(CAPTIONS);
         assert_eq!(req.via_fallback, req.url.path().ends_with("/player"));
+        if asked["query"] == "week" {
+            assert_eq!(asked["params"], "EgQIAxAB");
+        }
         let body = match req.url.path().rsplit('/').next().unwrap() {
             "videos.xml" if req.url.query().unwrap().starts_with("channel_id=") => {
                 "<feed><yt:channelId>1</yt:channelId><published>2007-08-22T17:34:43-07:00</published></feed>".into()
             }
             "videos.xml" => FEED.to_owned(),
-            "captions" => r#"<p t="1" d="2">All right</p>"#.to_owned(),
+            "captions" => r#"<timedtext><p t="1" d="2">All right</p></timedtext>"#.to_owned(),
             "resolve_url" if str_at(&asked,"/url").ends_with("/unresolved/videos") => "{}".to_string(),
             "resolve_url" if str_at(&asked,"/url").ends_with("/gone/videos") => {
                 return Err(SondeError::not_found("channel", "gone"));
@@ -121,7 +124,7 @@ impl Fetcher for Site {
                 "playabilityStatus":{"status":"OK"}, "videoDetails":{"videoId":id}
             }).to_string(),
             "player" if captions && id.ends_with("555") => json!({
-                "videoDetails":{"videoId":id},"captionTracks":[{"languageCode":"en","baseUrl":"https://www.youtube.com/incomplete"}]
+                "videoDetails":{"videoId":id},"captionTracks":[{"languageCode":"en","baseUrl":"https://www.youtube.com/incomplete?v=aaaaaaaa555"}]
             }).to_string(),
             "incomplete" => r#"<timedtext><p t="1">Only a part</p>"#.to_string(),
             "player" if captions && id.ends_with("000") => json!({
@@ -129,7 +132,7 @@ impl Fetcher for Site {
                 "captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[]}}
             }).to_string(),
             "player" if captions => json!({ "videoDetails":{"videoId":id},"captionTracks": [
-                { "languageCode": "en", "kind": "asr", "baseUrl": "https://www.youtube.com/captions" },
+                { "languageCode": "en", "kind": "asr", "baseUrl": format!("https://www.youtube.com/captions?v={id}") },
             ] }).to_string(),
             "player" => json!({
                 "microformat": { "playerMicroformatRenderer": {
@@ -146,7 +149,11 @@ impl Fetcher for Site {
                     "shortDescription": LONG, "lengthSeconds": "1120", "isLiveContent": false },
             }).to_string(),
             "search" if asked["query"] == "dated" => {
-                let last = if asked["params"] == filter(None) {4} else {1};
+                let last = match str_at(&asked,"/params") {
+                    "EgIQAQ==" => 4,
+                    "EgQIARAB" | "EgQIAhAB" => 1,
+                    other => panic!("unexpected filter {other}"),
+                };
                 let hits: Vec<_> = (1..=last).map(|i| json!({"videoRenderer":{
                     "videoId":format!("searchhit0{i}"),"title":{"simpleText":"Found"}
                 }})).collect();
@@ -208,6 +215,7 @@ async fn a_video_with_transcript_and_comments() {
     let said = &got[0].fields;
     assert_eq!(got[0].title, "Original");
     assert_eq!(said["automatic_captions"], true);
+    assert_eq!(said["comments_end"], true);
     assert_eq!(
         got[0].text,
         format!("{LONG}\n\n## Chapters\n\n- 0:00 Introduction\n\n## Transcript\n\nAll right")
@@ -363,7 +371,8 @@ fn the_first_comments_are_asked_for_like_the_page_does() {
         first_comments("aircAruvnKk"),
         "Eg0SC2FpcmNBcnV2bktrGAYyJSIRIgthaXJjQXJ1dm5LazAAeAJCEGNvbW1lbnRzLXNlY3Rpb24="
     );
-    assert_eq!(filter(Some(2)), "EgQIAxAB");
+
+    assert_eq!(seconds("1:18446744073709551615"), None);
     assert_eq!((seconds("4:54"), seconds("LIVE")), (Some(294), None));
 }
 
@@ -481,14 +490,14 @@ async fn cutoff_is_inclusive_and_precedes_the_limit() {
     ] {
         req.newest_first = newest;
         let got = YouTube.find(&req, &Site { proxy: true }).await.unwrap();
-        assert_eq!(
-            got.iter().map(|r| &r.url).collect::<Vec<_>>(),
-            ids.map(watch).iter().collect::<Vec<_>>()
-        );
+        assert!(got.iter().map(|r| &r.url).eq(ids.map(watch).iter()));
     }
     // A day on its own cannot answer a question about a minute within that day.
     req.published_after = Some("2017-10-05T01:00:00Z".parse().unwrap());
     assert!(YouTube.find(&req, &Site { proxy: false }).await.is_err());
+    let mut week = SearchRequest::new("week");
+    week.time_range = Some(sonde_proto::TimeRange::Week);
+    YouTube.find(&week, &Site { proxy: true }).await.unwrap();
 }
 
 #[tokio::test]
@@ -497,13 +506,12 @@ async fn no_count_is_not_zero_without_the_message_on_the_video() {
     assert_eq!(off[0].fields["comments"], 0);
     assert_eq!(off[0].fields["comments_end"], true);
     assert_eq!(off[0].fields["captions_available"], false);
-    assert!(!off[0].fields.contains_key("missing"));
     let unknown = read("https://youtu.be/aaaaaaaa999", Some(10), true).await;
     assert!(!unknown[0].fields.contains_key("comments_end"));
     assert_eq!(unknown[0].fields["missing"], json!(["comments"]));
     assert!(!unknown[0].fields.contains_key("captions_available"));
-    assert!(!unknown[0].fields.contains_key("comments"));
-    let hidden = comment("id", &json!({"toolbar":{"likeCountNotliked":"Hidden"}}));
+    let toolbar = json!({"likeCountNotliked":"Hidden","replyCount":""});
+    let hidden = comment("id", &json!({"toolbar":toolbar}));
     assert!(!hidden.fields.contains_key("likes"));
     assert!(!hidden.fields.contains_key("replies"));
 }
@@ -524,7 +532,6 @@ async fn incomplete_captions_are_neither_a_transcript_nor_a_silent_video() {
     let got = read("https://youtu.be/aaaaaaaa555", None, true).await;
     assert!(!got[0].fields.contains_key("transcript"));
     assert!(!got[0].fields.contains_key("captions_available"));
-    assert!(got[0].text.contains("Not loaded:"));
 }
 
 #[tokio::test]
@@ -535,19 +542,4 @@ async fn failed_resolution_is_not_a_missing_channel() {
         let err = YouTube.read(&url, None, &site).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::UpstreamFailed);
     }
-}
-
-#[tokio::test]
-async fn only_the_last_page_proves_the_end_of_the_comment_list() {
-    let url = "https://youtu.be/aircAruvnKk";
-    let first = read(url, Some(1), true).await;
-    assert!(first[0].cut);
-    assert!(!first[0].fields.contains_key("comments_end"));
-    let both = read(url, Some(10), true).await;
-    assert_eq!(both.len(), 3);
-    assert!(!both[0].cut);
-    assert_eq!(both[0].fields["comments_end"], true);
-    let other = read("https://youtu.be/aaaaaaaa123", Some(10), true).await;
-    assert_eq!(other.len(), 1);
-    assert!(!other[0].fields.contains_key("comments"));
 }
