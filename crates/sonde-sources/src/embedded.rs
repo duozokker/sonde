@@ -17,6 +17,19 @@ pub(crate) async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
     Ok(String::from_utf8_lossy(&got.body).into_owned())
 }
 
+/// A page, and not the login that Facebook and Threads send a visitor to instead. They do so for
+/// names that do not exist too.
+pub(crate) async fn open(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
+    let got = web::page(http, url).await?;
+    if path(&got.final_url).first() == Some(&"login") {
+        return Err(SondeError::new(
+            ErrorCode::LoginRequired,
+            "the site shows this page only after a login, or has no such page",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&got.body).into_owned())
+}
+
 pub(crate) fn upstream(message: &str) -> SondeError {
     SondeError::new(ErrorCode::UpstreamFailed, message)
 }

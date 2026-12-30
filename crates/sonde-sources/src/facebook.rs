@@ -2,7 +2,7 @@
 //! plugin that shows a page on other sites.
 
 use crate::embedded::{
-    find, first, headline, host, json_after, meta, number, page, path, send, unix, upstream,
+    find, first, headline, host, json_after, meta, number, open, path, send, unix, upstream,
 };
 use crate::web::{self, fields, text as str_at};
 use futures_util::join;
@@ -54,22 +54,21 @@ fn read_page(html: &str, url: &Url) -> SondeResult<Vec<Record>> {
     let data = json_after(html, "data-sjs>");
     // "Siemens, Munich. 1,719,038 followers · 1,680 talking about this. What it does."
     let about = meta(html, "og:description");
-    let followers = about
-        .split(" followers")
-        .next()
-        .filter(|s| s.len() < about.len());
-    if title.is_empty() || followers.is_none() {
+    // A login has none, while a page always does, in whatever language it tells its numbers.
+    if title.is_empty() {
         return Err(SondeError::new(
             ErrorCode::LoginRequired,
             "Facebook shows this page only after a login",
         ));
     }
-    let followers = followers
-        .and_then(|s| s.split_whitespace().last())
+    let followers = about
+        .split_once(" followers")
+        .and_then(|(s, _)| s.split_whitespace().last())
         .and_then(number);
     let text = about
         .split_once("talking about this. ")
         .map_or("", |(_, text)| text);
+    let text = if followers.is_none() { &about } else { text };
     let mut site = Value::Null;
     let mut lines = vec![text.to_owned()];
     for item in data.iter().flat_map(|d| find(d, "timeline_context_item")) {
@@ -236,10 +235,13 @@ impl Source for Facebook {
     ) -> SondeResult<Vec<Record>> {
         let name = name(url).ok_or_else(|| SondeError::invalid("not a page"))?;
         let whole = async {
-            let direct = read_page(&page(http, url.clone()).await?, url);
+            let html = open(http, url.clone()).await;
+            let direct = html.and_then(|html| read_page(&html, url));
             let site = web::url("https://www.facebook.com/")?;
             if !matches!(&direct, Err(e) if e.code == ErrorCode::LoginRequired) {
-                http.shown(&site);
+                if direct.is_ok() {
+                    http.shown(&site);
+                }
                 return direct;
             }
             // After a few pages, Facebook asks an address for a login. One that never sees any is
@@ -255,6 +257,12 @@ impl Source for Facebook {
             (Err(e), Ok(plugin)) if e.code != ErrorCode::NotFound => vec![account(plugin, url)],
             (whole, _) => whole?,
         };
+        if !out[0].fields.contains_key("followers") {
+            let count = plugin.as_ref().ok().map(|p| account(p, url));
+            let count = count.and_then(|mut a| a.fields.remove("followers"));
+            let told = count.map_or(("missing", json!(["followers"])), |n| ("followers", n));
+            out[0].fields.insert(told.0.into(), told.1);
+        }
         match &plugin {
             Ok(plugin) => add(&mut out, plugin, url),
             Err(e) => tracing::debug!(code = %e.code, "no plugin"),
@@ -366,8 +374,14 @@ mod tests {
         assert_eq!(read(404).await.unwrap_err().code, ErrorCode::NotFound);
     }
 
-    /// Shows the page or its login, and nothing else. Nobody may ask through the proxy.
-    struct Known(bool, std::sync::Mutex<Vec<&'static str>>);
+    /// Shows this page, at the path where the request ended. Nobody may ask through the proxy.
+    #[derive(Default)]
+    struct Known {
+        page: &'static str,
+        end: &'static str,
+        plugin: bool,
+        told: std::sync::Mutex<Vec<&'static str>>,
+    }
 
     #[async_trait]
     impl Fetcher for Known {
@@ -375,36 +389,69 @@ mod tests {
             assert!(!req.via_fallback);
             let plugin = req.url.path().starts_with("/plugins/");
             let mut got = MockRuntime::default().fetcher().fetch(req).await?;
-            got.status = if plugin { 500 } else { 200 };
-            got.body = match self.0 {
-                true => r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 9 followers · 1 talking about this. Tea.">"#,
-                false => "Log in",
-            }
-            .into();
+            got.status = if plugin && !self.plugin { 500 } else { 200 };
+            got.body = if plugin { PLUGIN } else { self.page }.into();
+            got.final_url = got.final_url.join(self.end).unwrap();
             Ok(got)
         }
         fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
             ChallengeVerdict::default()
         }
         fn shown(&self, _: &Url) {
-            self.1.lock().unwrap().push("shown");
+            self.told.lock().unwrap().push("shown");
         }
         fn login(&self, _: &Url, pause: Duration) -> SondeResult<()> {
-            self.1.lock().unwrap().push("login");
+            self.told.lock().unwrap().push("login");
             Err(SondeError::slow_down(pause))
         }
     }
 
+    const ENGLISH: &str = r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 9 followers · 1 talking about this. Tea.">"#;
+    const GERMAN: &str = r#"<meta property="og:title" content="Example"><meta property="og:description" content="Example. 1,719,038 Follower · 1 Person spricht darüber. Tea.">"#;
+
     #[tokio::test]
     async fn a_login_after_pages_means_asked_too_often() {
         let url = Url::parse("https://www.facebook.com/example").unwrap();
-        for (open, want) in [(true, "shown"), (false, "login")] {
-            let site = Known(open, Default::default());
+        for (page, end, want) in [
+            (ENGLISH, "", "shown"),
+            (GERMAN, "", "shown"),
+            ("Log in", "", "login"),
+            (ENGLISH, "/login/?next=example", "login"),
+        ] {
+            let site = Known {
+                page,
+                end,
+                ..Known::default()
+            };
             let got = Facebook.read(&url, Some(0), &site).await;
-            assert_eq!(*site.1.lock().unwrap(), [want]);
-            let code = got.map(|_| ()).map_err(|e| e.code);
-            assert_eq!(code.is_ok(), open);
-            assert!(open || code == Err(ErrorCode::RateLimited));
+            assert_eq!(*site.told.lock().unwrap(), [want]);
+            match got {
+                Ok(_) => assert_eq!(want, "shown"),
+                Err(e) => assert_eq!((want, e.code), ("login", ErrorCode::RateLimited)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_numbers_are_unreadable_is_still_a_page() {
+        let url = Url::parse("https://www.facebook.com/example").unwrap();
+        // The count of the plugin is rounded, so it only stands in.
+        for (page, plugin, count) in [
+            (GERMAN, false, None),
+            (GERMAN, true, Some(1_700_000)),
+            (ENGLISH, true, Some(9)),
+        ] {
+            let site = Known {
+                page,
+                plugin,
+                ..Known::default()
+            };
+            let got = Facebook.read(&url, Some(0), &site).await.unwrap();
+            assert!(got[0].text.ends_with("Tea."));
+            let fields = &got[0].fields;
+            assert_eq!(fields.get("followers").and_then(Value::as_u64), count);
+            let missing = count.is_none().then(|| json!(["followers"]));
+            assert_eq!(fields.get("missing"), missing.as_ref());
         }
     }
 }
