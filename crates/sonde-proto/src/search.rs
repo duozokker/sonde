@@ -1,6 +1,6 @@
 //! Metasearch. Field names follow Tavily.
 
-use crate::{SondeError, SondeResult};
+use crate::{DateTime, SondeError, SondeResult, Utc};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,12 @@ pub struct SearchRequest {
     pub topic: SearchTopic,
     #[serde(default)]
     pub time_range: Option<TimeRange>,
+    /// Ask supporting post sources for their newest results first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
+    /// Inclusive lower bound for supporting post sources, as an RFC 3339 instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_after: Option<DateTime<Utc>>,
     /// Town, region or country.
     #[serde(default)]
     pub location: Option<String>,
@@ -97,6 +103,8 @@ impl SearchRequest {
             exclude_domains: Vec::new(),
             topic: SearchTopic::default(),
             time_range: None,
+            newest_first: false,
+            published_after: None,
             location: None,
             include_raw_content: false,
             include_suggestions: false,
