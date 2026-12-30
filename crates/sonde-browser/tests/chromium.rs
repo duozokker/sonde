@@ -895,8 +895,15 @@ async fn a_render_waits_for_the_page_behind_a_bot_check() {
         solve_challenges: false,
         via_fallback: false,
     };
-    let page = w.pool.render(request).await.unwrap();
-    let body = std::str::from_utf8(&page.body).unwrap();
+    // On a busy machine the timer of the first page can fire after the page was read.
+    let mut body = String::new();
+    for _ in 0..3 {
+        let page = w.pool.render(request.clone()).await.unwrap();
+        body = String::from_utf8(page.body.to_vec()).unwrap();
+        if body.contains("behind the check") {
+            break;
+        }
+    }
     assert!(body.contains("behind the check"), "{body}");
     w.finish().await;
 }

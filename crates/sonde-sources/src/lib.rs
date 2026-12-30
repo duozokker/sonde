@@ -87,6 +87,9 @@ const SITES: [(&str, &[&str], &[&str]); 12] = [
         &["/watch", "/shorts/"],
     ),
 ];
+/// Sources that say `not_found` only when the platform itself does, at every address it has for
+/// the page, never when something did not load. Then there is no page to fall back to.
+const SURE: [&str; 1] = ["linkedin"];
 /// Posts read at once, and how long their list waits for them.
 const READERS: usize = 10;
 const READING: Duration = Duration::from_millis(2_500);
@@ -130,24 +133,28 @@ impl Sources {
     }
 
     /// The name of the source and what it found: the page, then at most `limit` of what it
-    /// lists. `None` when no source knows the site or the one that does failed.
+    /// lists. `None` when no source knows the site or the one that does failed. An error only
+    /// when the platform says that there is no such page.
     pub async fn read(
         &self,
         url: &Url,
         limit: Option<usize>,
-    ) -> Option<(&'static str, Vec<Record>)> {
-        let source = self.list.iter().find(|s| s.reads(url))?;
+    ) -> SondeResult<Option<(&'static str, Vec<Record>)>> {
+        let Some(source) = self.list.iter().find(|s| s.reads(url)) else {
+            return Ok(None);
+        };
         match timeout(PATIENCE, source.read(url, limit, &*self.http)).await {
             Ok(Ok(mut records)) if !records.is_empty() => {
                 // The page itself comes first and does not count.
                 records.truncate(limit.map_or(usize::MAX, |n| n.saturating_add(1)));
-                Some((source.name(), records))
+                Ok(Some((source.name(), records)))
             }
+            Ok(Err(e)) if e.code == ErrorCode::NotFound && SURE.contains(&source.name()) => Err(e),
             Ok(Err(e)) => {
                 tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
-                None
+                Ok(None)
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 

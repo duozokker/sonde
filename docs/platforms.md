@@ -12,7 +12,7 @@ refused the direct request, or where the last column says so.
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
-| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
+| X | profile | Biography, exact followers and posts, kind of badge (`Government`, `Business`, `Blue`), the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -20,7 +20,7 @@ refused the direct request, or where the last column says so.
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 38 of 38 | not needed | 0.7 s | Public JSON of its pages |
 | Instagram | hashtag | The newest posts of up to 36 accounts behind its popular reels, half of them from the last two days. No list of the latest of everybody | 34 of 39 | not needed | 4.3 s | Public JSON of its pages |
 | TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
-| TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, number of comments and as many of them as `--max-items` says | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
+| TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, comment count and up to `--max-items` public comments ranked by likes, including pictures and stickers | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 5 to 9 posts with exact time, likes, comments and shares. Some pages show only posts from years ago. Most posts have the address of the page, because Facebook does not tell theirs | 3 of 3, followers rounded, no website | 3 of 3 | 2.7 s | Page data and the plugin for other sites. After some pages an address is asked to log in, then the proxy |
 | Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
@@ -62,8 +62,8 @@ in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platfor
 
 A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
 without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
-2 of 42 reads on 29 December 2026. A company address that does not exist has the status 404, and
-the right one may be close: `company/lego-group`, not `company/the-lego-group`.
+2 of 42 reads on 29 December 2026. A company address that does not exist answers with the error
+`not_found`, and the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 
 ## Reviews
 
@@ -89,6 +89,14 @@ leaves out:
 
 When X refuses in the middle, `missing` names `older posts` or `newest posts` too.
 
+Of 40 accounts of public bodies and brands, 25 showed visitors a whole list on 30 December 2026.
+
+## A single post of X
+
+A repost has the text and counts of the post it shares, with `original_author` and `parent_url`.
+This takes one more request. When X does not answer it within 2 s, `missing` names `kind`, and
+the counts too where they may be those of the repost, which X writes as 0.
+
 ## Search posts
 
 `sonde search "sourdough starter" --topic post` asks these sources at once. Tested with 12
@@ -97,7 +105,7 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
+| YouTube | 12 of 12 | Exact time, likes and description with the proxy, else the day. Use `--depth advanced` to request comment counts too |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
 | Instagram | 6 of 6 | Popular reels. For a single `#hashtag` the newest posts of the accounts behind them. Where Instagram has no popular ones, those of the accounts that web search finds |
@@ -114,6 +122,21 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## YouTube dates and counts
+
+For video search alone, pass `{"query":"space telescope","topic":"post","engines":["youtube"],
+"max_results":10,"search_depth":"advanced","newest_first":true,"published_after":"2026-12-01T00:00:00Z"}`
+to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cutoff wins.
+Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
+and may omit recent uploads.
+Basic search skips the extra request for each comment count. Advanced search, video pages and
+channel lists with a limit report zero when the page says comments are off. The `missing`
+list names unknown totals and absent channel IDs. When comments were requested,
+`comments_end: true` on the video means the last page of top-level comments was returned
+or comments are off. The displayed total includes replies.
+Channel profiles include `channel_id`, the original `description` and the creation date
+in `joined`, with the UTC time when the channel feed supplies it.
+
 ## Transcripts
 
 A YouTube transcript is in the language of the video: the captions that people wrote, else the
@@ -122,6 +145,12 @@ where a video has captions only in others. YouTube dubs many videos by machine a
 for every dub; these come last. Where people wrote all captions, YouTube does not say what is
 spoken. Then the owner's description decides, `lang` is missing, and a song described in another
 language may come with a translation. Sonde never asks YouTube to translate captions.
+
+Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
+regional variant. Human captions come first, then automatic ones, including those of a dub.
+Without a match the normal choice applies. `automatic_captions` identifies an automatic
+track. A playable video with an explicitly empty track list has `captions_available: false`.
+When the request failed, the text says so and neither field is present.
 
 ## When only a login helps
 

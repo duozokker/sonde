@@ -593,7 +593,10 @@ async fn read(url: &Url, limit: Option<usize>, http: &dyn Fetcher) -> SondeResul
                 }
             }
             return if found.is_empty() {
-                Err(html.err().unwrap_or(last))
+                Err(html
+                    .err()
+                    .filter(|e| e.code != ErrorCode::NotFound)
+                    .unwrap_or(last))
             } else {
                 Ok(found)
             };
@@ -602,7 +605,12 @@ async fn read(url: &Url, limit: Option<usize>, http: &dyn Fetcher) -> SondeResul
             let mut req = FetchRequest::new(web::url(&format!("{SITE}/in/{name}"))?);
             req.via_fallback = true;
             req.timeout_ms = 8_000;
-            let found = records(&send(http, req).await?);
+            let html = send(http, req).await;
+            let html = match html {
+                Err(e) if e.code == ErrorCode::NotFound => return Err(last),
+                html => html?,
+            };
+            let found = records(&html);
             return if found.is_empty() {
                 Err(last)
             } else {
@@ -617,6 +625,9 @@ async fn read(url: &Url, limit: Option<usize>, http: &dyn Fetcher) -> SondeResul
         ],
         None => return Err(SondeError::invalid("not a page LinkedIn shows visitors")),
     };
+    // One address without a page proves nothing: it is gone when none of them has one.
+    let mut gone = Vec::new();
+    let addresses = tries.len();
     for path in tries {
         match page(http, web::url(&format!("{SITE}{path}"))?).await {
             Ok(html) => {
@@ -628,11 +639,12 @@ async fn read(url: &Url, limit: Option<usize>, http: &dyn Fetcher) -> SondeResul
                     return Ok(found);
                 }
             }
-            Err(e) if e.code == ErrorCode::NotFound => return Err(e),
+            Err(e) if e.code == ErrorCode::NotFound => gone.push(e),
             Err(e) => last = e,
         }
     }
-    Err(last)
+    let sure = gone.len() == addresses;
+    Err(gone.pop().filter(|_| sure).unwrap_or(last))
 }
 
 #[async_trait]

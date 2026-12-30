@@ -62,12 +62,34 @@ fn count(item: &Value, key: &str) -> Value {
     exact.map_or_else(|_| item["stats"][key].clone(), Value::from)
 }
 
+/// The flat description loses line breaks. Only replace it when every word survives.
+fn caption(item: &Value) -> String {
+    let flat = str_at(item, "/desc");
+    if flat.trim().is_empty() || flat.contains(['\n', '\r']) {
+        return flat.to_owned();
+    }
+    let Some(parts) = item["contents"].as_array() else {
+        return flat.to_owned();
+    };
+    let lines = parts
+        .iter()
+        .map(|line| line["desc"].as_str())
+        .collect::<Option<Vec<_>>>();
+    if let Some(lines) = lines {
+        let caption = lines.join("\n");
+        if caption.split_whitespace().eq(flat.split_whitespace()) {
+            return caption;
+        }
+    }
+    flat.to_owned()
+}
+
 fn video(item: &Value) -> Option<Record> {
     let (name, id) = (str_at(item, "/author/uniqueId"), str_at(item, "/id"));
     if name.is_empty() || id.is_empty() {
         return None;
     }
-    let text = str_at(item, "/desc");
+    let text = caption(item);
     let images = item["imagePost"]["images"].as_array();
     let images: Vec<_> = images
         .into_iter()
@@ -84,9 +106,9 @@ fn video(item: &Value) -> Option<Record> {
     let seconds = item["video"]["duration"].as_u64().filter(|s| *s > 0);
     Some(Record {
         topic: SearchTopic::Post,
-        title: format!("{name}: {}", headline(text)),
+        title: format!("{name}: {}", headline(&text)),
         url: format!("{}/{part}/{id}", home(name)),
-        text: text.to_owned(),
+        text,
         published_date: unix(&item["createTime"]),
         fields: fields([
             (
@@ -223,19 +245,52 @@ fn embedded_profile(data: &Value) -> Option<Vec<Record>> {
 }
 
 /// The page also holds videos that play next, so only the one with this id counts.
-fn item<'a>(data: &'a Value, id: Option<&str>) -> Option<&'a Value> {
-    let mut items = find(data, "itemStruct").into_iter();
-    items.find(|i| id.is_none_or(|id| i["id"] == id))
+fn item<'a>(data: &'a Value, id: &str) -> Option<&'a Value> {
+    find(data, "itemStruct").into_iter().find(|i| i["id"] == id)
 }
 
-async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
-    let data = data(&page(http, url).await?);
+fn from_page(html: &str, id: &str) -> SondeResult<Value> {
+    let data = data(html);
     if let Some(found) = item(&data, id) {
         return Ok(found.clone());
     }
-    match first(&data, "webapp.video-detail")["statusMsg"].as_str() {
-        Some(why) if !why.is_empty() => Err(SondeError::not_found("public video", why)),
-        _ => Err(upstream("the page holds no video")),
+    if first(&data, "webapp.video-detail")["statusCode"] == 10204 {
+        return Err(SondeError::not_found("public video", id));
+    }
+    Err(upstream("the page holds no video"))
+}
+
+async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
+    // A short link may lead to either route. Only the final URL identifies its own
+    // post among the recommendations on the page.
+    let (url, redirected) = if id.is_none() {
+        let mut req = FetchRequest::new(url);
+        req.profile = BrowserProfile::Firefox151;
+        req.timeout_ms = 8_000;
+        let response = http.fetch(req).await?;
+        (response.final_url.clone(), Some(response))
+    } else {
+        (url, None)
+    };
+    let Some(Target::Video(actual)) = target(&url) else {
+        return Err(upstream("the link did not lead to a TikTok post"));
+    };
+    if id.is_some_and(|id| id != actual) {
+        return Err(upstream("unexpected TikTok post"));
+    }
+    // The photo route often serves only the app shell. Try its video route first.
+    if let [name, "photo", _] = path(&url)[..] {
+        let mut video = url.clone();
+        video.set_path(&format!("/{name}/video/{actual}"));
+        if let Ok(html) = page(http, video).await
+            && let Ok(found) = from_page(&html, actual)
+        {
+            return Ok(found);
+        }
+    }
+    match redirected {
+        Some(response) => from_page(&String::from_utf8_lossy(&web::good(response)?.body), actual),
+        None => from_page(&page(http, url.clone()).await?, actual),
     }
 }
 
@@ -273,6 +328,27 @@ async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Re
     Ok(record)
 }
 
+/// Picture and sticker comments can have no text. Keep the actual attachment, including
+/// when the author also wrote something.
+fn attachments(c: &Value) -> Value {
+    let mut media = Vec::new();
+    for image in c["image_list"].as_array().into_iter().flatten() {
+        let url = str_at(image, "/origin_url/url_list/0");
+        if !url.is_empty() {
+            media.push(json!({"type": "image", "url": url}));
+        }
+    }
+    let sticker = &c["cmt_sticker_struct"];
+    for kind in ["animated_url", "static_url"] {
+        let url = str_at(&sticker[kind], "/high_resolution_url/url_list/0");
+        if !url.is_empty() {
+            media.push(json!({"type": "image", "url": url, "sticker": true}));
+            break;
+        }
+    }
+    media.into()
+}
+
 fn comment(video: &str, c: &Value) -> Record {
     let handle = str_at(c, "/user/unique_id");
     let name = str_at(c, "/user/nickname");
@@ -292,13 +368,14 @@ fn comment(video: &str, c: &Value) -> Record {
             ("author_url", profile.into()),
             ("likes", c["digg_count"].clone()),
             ("replies", c["reply_comment_total"].clone()),
+            ("media", attachments(c)),
         ]),
         ..Record::default()
     }
 }
 
-/// Adds to `all` in TikTok's order until there are `wanted`. The video waits for the answers,
-/// so none may take long.
+/// TikTok can return fewer than 50 comments even when asked for 100. Read overlapping
+/// windows at offsets 0, 50 and 100 for ranking, then continue if the caller needs more.
 async fn comments(
     http: &dyn Fetcher,
     id: &str,
@@ -306,11 +383,11 @@ async fn comments(
     all: &mut Vec<Value>,
 ) -> SondeResult<()> {
     let (mut cursor, mut empty) = (0, 0);
-    while all.len() < wanted {
+    while wanted > 0 && (cursor < 150 || all.len() < wanted) {
         let query = [
             ("aid", "1988"),
             ("aweme_id", id),
-            ("count", "50"),
+            ("count", if cursor == 0 { "100" } else { "50" }),
             ("cursor", &cursor.to_string()),
         ];
         let url = web::with_query("https://www.tiktok.com/api/comment/list/", &query)?;
@@ -323,12 +400,12 @@ async fn comments(
         // next one goes on, so only two without any are the end.
         let before = all.len();
         for new in list["comments"].as_array_mut().into_iter().flatten() {
-            if new["cid"].is_string() && all.iter().all(|old| old["cid"] != new["cid"]) {
+            if !str_at(new, "/cid").is_empty() && all.iter().all(|old| old["cid"] != new["cid"]) {
                 all.push(new.take());
             }
         }
         empty = if all.len() > before { 0 } else { empty + 1 };
-        if empty == 2 || list["total"].as_u64() <= Some(cursor) {
+        if empty == 2 || list["total"].as_u64().is_some_and(|total| total <= cursor) {
             break;
         }
     }
@@ -361,19 +438,25 @@ async fn thread(
             (record, asked)
         }
     };
-    let said: Vec<_> = said.iter().map(|c| comment(&record.url, c)).collect();
-    match asked {
-        Err(e) if said.is_empty() => {
-            record.text += &format!("\n\n## Comments\n\nNot loaded: {}.", e.message);
-        }
-        _ => {
-            let count = record.fields.get("comments").and_then(Value::as_u64);
-            let replies = said.iter().filter_map(|c| c.fields.get("replies"));
-            let replies: u64 = replies.filter_map(Value::as_u64).sum();
-            let known = replies + said.len() as u64;
-            record.cut = wanted > 0 && count > Some(known);
-        }
+    // Stable sort preserves TikTok's order among comments with the same number of likes.
+    said.sort_by_key(|c| std::cmp::Reverse(c["digg_count"].as_u64()));
+    let count = record.fields.get("comments").and_then(Value::as_u64);
+    let short = said.len() < wanted && count != Some(said.len() as u64);
+    let incomplete = wanted > 0 && (asked.is_err() || short);
+    record.cut = incomplete || said.len() > wanted || (wanted > 0 && count > Some(wanted as u64));
+    if incomplete {
+        record.fields.insert("missing".into(), json!(["comments"]));
     }
+    if let Err(e) = asked
+        && said.is_empty()
+    {
+        record.text += &format!("\n\n## Comments\n\nNot loaded: {}.", e.message);
+    }
+    let said: Vec<_> = said
+        .iter()
+        .take(wanted)
+        .map(|c| comment(&record.url, c))
+        .collect();
     Ok([record].into_iter().chain(said).collect())
 }
 
@@ -468,7 +551,7 @@ impl Source for TikTok {
             return Vec::new();
         };
         let data = data(html);
-        item(&data, Some(id)).and_then(video).into_iter().collect()
+        item(&data, id).and_then(video).into_iter().collect()
     }
 }
 
@@ -508,6 +591,32 @@ mod tests {
     }
 
     #[test]
+    fn caption_keeps_blank_lines_but_never_drops_words() {
+        let mut item = json!({"id":"71", "author":{"uniqueId":"museum"},
+        "desc":"New exhibit. Opens today.", "contents":[
+            {"desc":"New exhibit."}, {"desc":""}, {"desc":"Opens today."}
+        ]});
+        let got = video(&item).unwrap();
+        assert_eq!(got.text, "New exhibit.\n\nOpens today.");
+        assert_eq!(got.title, "museum: New exhibit.");
+        for parts in [
+            json!([{"desc":"New exhibit."}]),
+            json!([{"desc":"New exhibit."}, {}, {"desc":"Opens today."}]),
+        ] {
+            item["contents"] = parts;
+            assert_eq!(caption(&item), "New exhibit. Opens today.");
+        }
+        let mut missing = json!({"contents":[{"desc":"Slide one"},{"desc":"Slide one"}]});
+        assert_eq!(caption(&missing), "");
+        for value in [json!(null), json!(""), json!(1)] {
+            missing["desc"] = value;
+            assert_eq!(caption(&missing), "");
+        }
+        missing["desc"] = json!("Slide one\n\nSlide one");
+        assert_eq!(caption(&missing), "Slide one\n\nSlide one");
+    }
+
+    #[test]
     fn photos_are_posts() {
         let item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
             "author": { "uniqueId": "ada" }, "textLanguage": "un",
@@ -530,6 +639,20 @@ mod tests {
         assert_eq!(got[1].url, "https://www.tiktok.com/@ada/video/71");
         assert_eq!(got[1].fields["views"], 37);
         assert!(embedded_profile(&json!({})).is_none());
+    }
+
+    #[test]
+    fn a_picture_or_sticker_is_not_a_lost_comment() {
+        let photo =
+            json!({"image_list":[{"origin_url":{"url_list":["https://a.example/one.jpg"]}}]});
+        let got = comment("https://a.example/video/1", &photo);
+        assert!(got.text.is_empty());
+        assert_eq!(got.fields["media"][0]["url"], "https://a.example/one.jpg");
+        let sticker = json!({"text":"Great", "cmt_sticker_struct":{
+            "static_url":{"high_resolution_url":{"url_list":["https://a.example/two.png"]}}}});
+        let got = comment("https://a.example/video/1", &sticker);
+        assert_eq!(got.text, "Great");
+        assert_eq!(got.fields["media"][0]["sticker"], true);
     }
 
     #[test]
@@ -568,10 +691,13 @@ mod tests {
     #[async_trait]
     impl Fetcher for Site {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let path = req.url.path().to_owned();
+            let photo = json!({"itemStruct":{"id":"73","desc":"Gallery","author":{"uniqueId":"museum"},
+                "imagePost":{"images":[{"imageURL":{"urlList":["https://a.example/slide.jpg"]}}]}}});
             let query = req.url.query().unwrap_or_default().to_owned();
             let said = |id: &str| {
                 json!({ "cid": id, "text": "Nice\none", "create_time": 1_564_234_400,
-                "digg_count": 4, "reply_comment_total": i32::from(id == "1"),
+                "digg_count": if id == "3" { 7 } else { 4 }, "reply_comment_total": i32::from(id == "1"),
                 "user": { "unique_id": "bob", "nickname": "Bob" } })
             };
             let body = match query.contains("aweme_id=71") {
@@ -579,18 +705,43 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(req.timeout_ms)).await;
                     return Err(SondeError::timeout("fetch", req.timeout_ms));
                 }
+                false if query.contains("aweme_id=74") => {
+                    assert!(query.ends_with("cursor=0"));
+                    json!({"status_code":0, "total":1, "comments":[said("2")]})
+                }
+                false if path == "/@museum/video/74" => {
+                    json!({"itemStruct":{"id":"74","author":{"uniqueId":"museum"},
+                        "stats":{"commentCount":1}}})
+                }
                 true => {
                     let page = match query.rsplit('=').next() {
-                        Some("0") => vec![said("1"), said("1"), said("2")],
+                        Some("0") => {
+                            assert!(query.contains("count=100&"));
+                            vec![said("1"), said("1"), said("2")]
+                        }
                         Some("50") => Vec::new(),
                         _ => vec![said("2"), said("3")],
                     };
                     json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
                 }
-                false => json!({ "itemStruct": { "id": "71", "desc": "One",
-                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } }),
+                false if path == "/@museum/video/73" && self.1 => {
+                    return Err(upstream("no video route"));
+                }
+                false if path == "/@museum/video/73" || (path == "/@museum/photo/73" && self.1) => {
+                    photo
+                }
+                false if path == "/p" || path == "/@museum/photo/73" => json!({}),
+                false => {
+                    json!({ "a": {"itemStruct":{"id":"99"}}, "itemStruct": { "id": "71", "desc": "One",
+                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } })
+                }
             };
             let mut got = self.0.fetcher().fetch(req).await?;
+            if path == "/p" {
+                got.final_url = web::url("https://www.tiktok.com/@museum/photo/73")?;
+            } else if path == "/abc" {
+                got.final_url = web::url("https://www.tiktok.com/@museum/video/71")?;
+            }
             got.body = match query.is_empty() {
                 true => {
                     format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\">{body}</script>")
@@ -612,18 +763,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_photo_link_loads_the_video_route() {
+        let link = "https://www.tiktok.com/@museum/photo/73";
+        for (url, refused) in [
+            (link, false),
+            (link, true),
+            ("https://vm.tiktok.com/p", false),
+        ] {
+            let photo = read(url, None, refused).await;
+            assert_eq!(photo[0].url, link);
+            assert_eq!(
+                photo[0].fields["media"][0]["url"],
+                "https://a.example/slide.jpg"
+            );
+        }
+        let short = read("https://vm.tiktok.com/abc", None, false).await;
+        assert_eq!(short[0].text, "One");
+    }
+
+    #[tokio::test]
     async fn a_video_with_the_comments_asked_for() {
         let url = "https://www.tiktok.com/@ada/video/71";
         let got = read(url, Some(10), false).await;
-        assert_eq!((got.len(), got[0].cut), (4, false));
+        assert_eq!((got.len(), got[0].cut), (4, true));
+        assert_eq!(got[0].fields["comments"], 4);
+        assert_eq!(got[0].fields["missing"], json!(["comments"]));
         assert_eq!(got[1].title, "Bob: Nice");
-        assert_eq!(got[1].url, format!("{url}?share_comment_id=1"));
+        assert_eq!(got[1].url, format!("{url}?share_comment_id=3"));
+        assert_eq!(got[2].url, format!("{url}?share_comment_id=1"));
         let time = got[1].published_date.as_deref();
         assert_eq!(time, Some("2019-07-27T13:33:20Z"));
         assert_eq!(got[1].fields["parent_url"], url);
-        assert_eq!(got[1].fields["replies"], 1);
+        assert_eq!(got[2].fields["replies"], 1);
         let few = read("https://vm.tiktok.com/abc", Some(1), false).await;
-        assert_eq!((few.len(), few[0].cut), (3, true));
+        assert_eq!((few.len(), few[0].cut), (2, true));
+        assert_eq!(few[1].fields["likes"], 7);
+        assert!(!few[0].fields.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn a_short_list_can_be_complete() {
+        let got = read("https://www.tiktok.com/@museum/video/74", Some(20), false).await;
+        assert_eq!((got.len(), got[0].cut), (2, false));
+        assert!(!got[0].fields.contains_key("missing"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -634,7 +816,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1), "not even asked");
         let got = read(url, Some(10), true).await;
         assert!(got[0].text.contains("## Comments\n\nNot loaded: "));
-        assert_eq!((got.len(), got[0].cut), (1, false));
+        assert_eq!((got.len(), got[0].cut), (1, true));
+        assert_eq!(got[0].fields["missing"], json!(["comments"]));
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
