@@ -52,6 +52,10 @@ const ACCOUNTS_PATIENCE: Duration = Duration::from_secs(4);
 const BROKEN_OFF: &str = "the site stopped answering before a post was found";
 const SOME_ACCOUNTS: &str = "posts of some accounts";
 
+/// An address that asked too much is refused for 74 to 84 minutes. A login instead of a page says
+/// nothing: it also comes while queries are answered.
+const LIMIT: Duration = Duration::from_secs(90 * 60);
+
 pub(crate) struct Instagram;
 
 #[derive(Debug, PartialEq)]
@@ -138,12 +142,30 @@ pub(crate) async fn graphql(
         req.headers.push(name, value);
     }
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
-    match web::json(http, req.clone()).await.map(told) {
-        Ok(Some(data)) => return Ok(data),
+    let got = http.fetch(req.clone()).await;
+    let refused = got.as_ref().is_ok_and(|got| got.status == 401);
+    match got
+        .and_then(web::good)
+        .and_then(|got| web::parse(&got.body))
+    {
         Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
-        _ => {}
+        got => {
+            if let Some(data) = got.ok().and_then(told) {
+                http.shown(&req.url);
+                return Ok(data);
+            }
+        }
     }
-    // An address that asked too much is told to log in, with a status that others use as well.
+    // How an address is told that it asked too much, or that it is not welcome at all.
+    if refused {
+        let instagram = site.contains("instagram.com");
+        let pause = if instagram {
+            LIMIT
+        } else {
+            Duration::from_secs(60)
+        };
+        http.login(&req.url, pause)?;
+    }
     req.via_fallback = true;
     let got = web::json(http, req).await?;
     told(got).ok_or_else(|| upstream("the site did not answer this query"))
@@ -1260,6 +1282,50 @@ mod tests {
         }
         fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
             ChallengeVerdict::default()
+        }
+    }
+
+    /// Instagram for an address it knows: this status and answer to every query. Says what it
+    /// was told, and what was asked through the proxy.
+    struct Known(u16, &'static str, std::sync::Mutex<Vec<&'static str>>);
+
+    #[async_trait]
+    impl Fetcher for Known {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            if req.via_fallback {
+                self.2.lock().unwrap().push("proxy");
+            }
+            let mut got = Post(self.1.to_owned()).fetch(req).await?;
+            (got.status, got.body) = (self.0, self.1.into());
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+        fn shown(&self, _: &Url) {
+            self.2.lock().unwrap().push("shown");
+        }
+        fn login(&self, _: &Url, pause: Duration) -> SondeResult<()> {
+            self.2.lock().unwrap().push("login");
+            Err(SondeError::slow_down(pause))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_query_means_asked_too_often() {
+        for (status, body, want) in [
+            (200, r#"{"data":{"a":1}}"#, "shown"),
+            (200, r#"{"errors":[1]}"#, "proxy"),
+            (200, "<html>Log in</html>", "proxy"),
+            (500, "", "proxy"),
+            (401, "", "login"),
+        ] {
+            let site = Known(status, body, Default::default());
+            let got = ask(&site, POST, json!({})).await;
+            assert_eq!(*site.2.lock().unwrap(), [want], "{status} {body}");
+            if status == 401 {
+                assert_eq!(got.unwrap_err(), SondeError::slow_down(LIMIT));
+            }
         }
     }
 

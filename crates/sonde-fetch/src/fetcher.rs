@@ -6,7 +6,7 @@ use crate::{
     dns::{Pin, PinnedResolver},
     error::{proxy_auth_error, transport_error, unreachable_through_proxy},
     headers::{request_headers, response_headers, strip_body_headers, strip_credentials},
-    rest::Resting,
+    rest::{Resting, Shown},
 };
 use futures_util::StreamExt;
 use sonde_egress::{ERROR_HEADER, LocalEgressProxy, is_public};
@@ -165,6 +165,7 @@ pub struct WreqFetcher {
     budget: Budget,
     walled: Mutex<HashMap<String, Wall>>,
     resting: Resting,
+    shown: Shown,
     spread: RandomState,
     redirect_cookies: bool,
     resolver: PinnedResolver,
@@ -226,6 +227,7 @@ impl WreqFetcher {
             budget: Budget::default(),
             walled: Mutex::default(),
             resting: Resting::default(),
+            shown: Shown::default(),
             spread: RandomState::new(),
             redirect_cookies: false,
             resolver,
@@ -366,6 +368,12 @@ impl WreqFetcher {
             }
         });
         self.wall(host).proxy
+    }
+
+    /// Whether the site turned away direct requests lately, so that others are asked for it.
+    fn goes_by_proxy(&self, url: &Url) -> bool {
+        let since = self.wall(url.host_str().unwrap_or_default()).since;
+        since.is_some_and(|t| t.elapsed() < WALL_MEMORY)
     }
 
     fn wall(&self, host: &str) -> Wall {
@@ -602,6 +610,19 @@ impl Fetcher for WreqFetcher {
     fn rest(&self, url: &Url, headers: &HeaderList) {
         self.resting.add(url, headers);
     }
+    fn shown(&self, url: &Url) {
+        if !self.goes_by_proxy(url) {
+            self.shown.add(url, Instant::now());
+        }
+    }
+    fn login(&self, url: &Url, pause: Duration) -> SondeResult<()> {
+        if self.goes_by_proxy(url) || !self.shown.within_an_hour(url, Instant::now()) {
+            return Ok(());
+        }
+        self.resting.hold(url, pause);
+        self.shown.add(url, Instant::now() + pause);
+        Err(SondeError::slow_down(pause))
+    }
 }
 
 /// Hosting companies refuse addresses they dislike without a word about it. A `429` is meant
@@ -798,6 +819,29 @@ mod tests {
         assert_eq!(target(304, "/z"), None);
         assert_eq!(target(302, "http://[bad"), None);
         assert_eq!(redirect_target(302, &HeaderMap::new(), &base), None);
+    }
+
+    #[test]
+    fn what_a_proxy_was_shown_says_nothing_about_this_address() {
+        let guard = sonde_egress::DefaultEgressGuard::from(&SondeConfig::default());
+        let fetcher = WreqFetcher::new(Arc::new(guard), None).unwrap();
+        let site = url("https://a.test/");
+        fetcher.update("a.test", |wall| wall.since = Some(Instant::now()));
+        Fetcher::shown(&fetcher, &site);
+        fetcher.update("a.test", |wall| wall.since = None);
+        assert_eq!(fetcher.login(&site, STUCK), Ok(()));
+    }
+
+    #[test]
+    fn a_login_right_after_the_pause_means_another_pause() {
+        let guard = sonde_egress::DefaultEgressGuard::from(&SondeConfig::default());
+        let fetcher = WreqFetcher::new(Arc::new(guard), None).unwrap();
+        let site = url("https://a.test/");
+        let pause = Duration::from_secs(5_400);
+        Fetcher::shown(&fetcher, &site);
+        assert!(fetcher.login(&site, pause).is_err());
+        let ended = Instant::now() + pause;
+        assert!(fetcher.shown.within_an_hour(&site, ended + STUCK));
     }
 
     #[test]

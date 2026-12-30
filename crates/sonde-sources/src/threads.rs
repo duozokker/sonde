@@ -1,7 +1,7 @@
 //! Threads profiles, posts with replies, and search, from the data embedded in the page. More
 //! posts of a profile come from the query that the page names for them.
 
-use crate::embedded::{find, first, headline, host, json_after, page, path, unix};
+use crate::embedded::{find, first, headline, host, json_after, open, path, unix};
 use crate::instagram::{PINS, graphql, newest_first};
 use crate::web::{fields, text as str_at, with_query as link};
 use serde_json::{Deserializer, Value};
@@ -206,7 +206,7 @@ impl Source for Threads {
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let query = [("q", req.query.as_str()), ("serp_type", "default")];
-        let html = page(http, link("https://www.threads.com/search", &query)?).await?;
+        let html = open(http, link("https://www.threads.com/search", &query)?).await?;
         let found = posts(&json_after(&html, "data-sjs>"));
         Ok(found.into_iter().flatten().collect())
     }
@@ -220,7 +220,7 @@ impl Source for Threads {
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let (name, code) = target(url).ok_or_else(|| SondeError::invalid("not a profile"))?;
-        let html = page(http, url.clone()).await?;
+        let html = open(http, url.clone()).await?;
         let data = json_after(&html, "data-sjs>");
         if let Some(code) = code {
             let mut asked = one(&data, code).ok_or_else(|| SondeError::not_found("post", code))?;
@@ -241,8 +241,47 @@ impl Source for Threads {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sonde_proto::mock::MockRuntime;
+    use sonde_proto::{
+        ChallengeVerdict, ErrorCode, FetchRequest, FetchResponse, HeaderList, SondeRuntime,
+    };
 
     const PAGE: &str = include_str!("../fixtures/threads.html");
+
+    /// Sends every visitor to the login.
+    struct Login;
+
+    #[async_trait]
+    impl Fetcher for Login {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let mut got = MockRuntime::default().fetcher().fetch(req).await?;
+            got.final_url = got.final_url.join("/login/?next=x").unwrap();
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_is_not_an_empty_search() {
+        let got = Threads.find(&SearchRequest::new("tea"), &Login).await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::LoginRequired);
+    }
+
+    #[tokio::test]
+    async fn a_login_is_not_a_missing_profile() {
+        let url = Url::parse("https://www.threads.com/@example").unwrap();
+        let got = Threads.read(&url, None, &Login).await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::LoginRequired);
+    }
+
+    #[tokio::test]
+    async fn a_login_is_not_a_missing_post() {
+        let url = Url::parse("https://www.threads.com/@example/post/abc").unwrap();
+        let got = Threads.read(&url, None, &Login).await;
+        assert_eq!(got.unwrap_err().code, ErrorCode::LoginRequired);
+    }
 
     #[test]
     fn a_post_and_not_what_is_suggested() {

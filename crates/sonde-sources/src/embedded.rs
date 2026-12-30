@@ -4,7 +4,8 @@
 use crate::web::{self, between, markdown, plain};
 use serde_json::{Deserializer, Value};
 use sonde_proto::{
-    DateTime, ErrorCode, FetchRequest, Fetcher, Record, SondeError, SondeResult, Url, Utc,
+    DateTime, ErrorCode, FetchRequest, FetchResponse, Fetcher, Record, SondeError, SondeResult,
+    Url, Utc,
 };
 
 pub(crate) async fn send(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<String> {
@@ -14,6 +15,22 @@ pub(crate) async fn send(http: &dyn Fetcher, req: FetchRequest) -> SondeResult<S
 
 pub(crate) async fn page(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
     let got = web::page(http, url).await?;
+    Ok(String::from_utf8_lossy(&got.body).into_owned())
+}
+
+pub(crate) async fn open(http: &dyn Fetcher, url: Url) -> SondeResult<String> {
+    landed(web::page(http, url).await?)
+}
+
+/// A page, and not the login that Facebook and Threads send a visitor to instead. They do so for
+/// names that do not exist too.
+pub(crate) fn landed(got: FetchResponse) -> SondeResult<String> {
+    if path(&got.final_url).first() == Some(&"login") {
+        return Err(SondeError::new(
+            ErrorCode::LoginRequired,
+            "the site shows this page only after a login, or has no such page",
+        ));
+    }
     Ok(String::from_utf8_lossy(&got.body).into_owned())
 }
 
