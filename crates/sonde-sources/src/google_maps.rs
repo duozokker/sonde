@@ -10,60 +10,152 @@ use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult,
     Source, Url, async_trait,
 };
-use std::collections::HashSet;
+use std::{cmp::Reverse, collections::HashSet};
 
 const PER_PAGE: usize = 20;
-/// Google takes four seconds for each answer, however long the list is.
-const REVIEWS: usize = 50;
+/// Google takes four seconds for each answer, however long the list is, and stops at this.
+const REVIEWS: usize = 60;
 const REVIEW_PAGES: usize = 4;
+/// More pages of the newest, read at once when too few of the first have the stars asked for.
+const STRETCHES: i64 = 4;
+/// Antarctica. Google leaves out the country of an address and of a phone number where it is the
+/// reader's own, which is otherwise the country of the server.
+const NOWHERE: &str = "aq";
+const NEWEST: u8 = 2;
+const HIGHEST: u8 = 3;
+const LOWEST: u8 = 4;
+/// Between the keys of the first and the second, and of the second and the third, of the five
+/// ratings in an order by rating.
+const SECOND: u64 = 0x3fbf_a9a0_0000_0000;
+const THIRD: u64 = 0x3fbf_af80_0000_0000;
 
 pub(crate) struct GoogleMaps;
 
-/// The map view is the whole world, so the town in the query decides.
-fn search_url(query: &str, offset: usize) -> SondeResult<Url> {
+/// Width in metres, longitude and latitude of what the map shows.
+type View = [f64; 3];
+/// The town in the query decides.
+const WORLD: View = [30_000_000.0, 0.0, 0.0];
+
+fn search_url(query: &str, [width, lon, lat]: View, offset: usize, lang: &str) -> SondeResult<Url> {
     let view = format!(
-        "!4m12!1m3!1d30000000!2d0!3d0!2m3!1f0!2f0!3f0!3m2!1i600!2i800!4f13.1!7i{PER_PAGE}!8i{offset}\
-         !10b1!12m22!1m3!18b1!30b1!34e1!2m3!5m1!6e2!20e3!4b0!10b1!12b1!13b1!16b1!17m1!3e1!20m3!5e2\
-         !6b1!14b1!46m1!1b0!96b1!19m4!2m3!1i360!2i120!4i8"
+        "!4m12!1m3!1d{width}!2d{lon}!3d{lat}!2m3!1f0!2f0!3f0!3m2!1i600!2i800!4f13.1!7i{PER_PAGE}\
+         !8i{offset}!10b1!12m22!1m3!18b1!30b1!34e1!2m3!5m1!6e2!20e3!4b0!10b1!12b1!13b1!16b1!17m1\
+         !3e1!20m3!5e2!6b1!14b1!46m1!1b0!96b1!19m4!2m3!1i360!2i120!4i8"
     );
     let query = [
         ("tbm", "map"),
         ("authuser", "0"),
-        ("hl", "en"),
+        ("hl", lang),
+        ("gl", NOWHERE),
         ("q", query),
         ("pb", &view),
     ];
     web::with_query("https://www.google.com/search", &query)
 }
 
-fn places(body: &str) -> SondeResult<Vec<Record>> {
-    // The first line keeps other sites from loading this as a script.
+fn place_url(id: u64, lang: &str) -> SondeResult<Url> {
+    let view = format!("!1m7!1s0x0:{id:#x}!3m4!1m3!1d1000!2d0!3d0!4m0");
+    let query = [
+        ("authuser", "0"),
+        ("hl", lang),
+        ("gl", NOWHERE),
+        ("pb", &view),
+    ];
+    web::with_query("https://www.google.com/maps/preview/place", &query)
+}
+
+/// Google's JSON. The first line keeps other sites from loading it as a script.
+async fn ask(http: &dyn Fetcher, url: Url) -> SondeResult<Value> {
+    let got = web::page(http, url).await.map_err(|mut e| {
+        // No page at this address says nothing about the place.
+        if e.code == ErrorCode::NotFound {
+            e.code = ErrorCode::UpstreamFailed;
+        }
+        e
+    })?;
+    let body = String::from_utf8_lossy(&got.body);
     let json = body.split_once('\n').map_or("", |(_, json)| json);
-    let answer = web::parse(json.as_bytes())?;
-    let list = answer.pointer("/0/1").and_then(Value::as_array);
-    let found = list
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| place(entry.get(14)?));
-    Ok(found.collect())
+    Ok(unpacked(web::parse(json.as_bytes())?))
+}
+
+/// Google moves the rare fields at the end of a list into an object, by their number from 1.
+fn unpacked(value: Value) -> Value {
+    let Value::Array(mut list) = value else {
+        return value;
+    };
+    if let Some(Value::Object(rare)) = list.pop_if(|last| last.is_object()) {
+        for (number, value) in rare {
+            let at = number.parse().ok().and_then(|n: usize| n.checked_sub(1));
+            let Some(at) = at.filter(|at| *at < 1_000) else {
+                continue;
+            };
+            if list.len() <= at {
+                list.resize(at + 1, Value::Null);
+            }
+            list[at] = value;
+        }
+    }
+    list.into_iter().map(unpacked).collect()
+}
+
+/// The language of the signs in the street, where that is not written in Latin letters.
+fn script(country: &str) -> Option<&'static str> {
+    Some(match country {
+        "JP" => "ja",
+        "KR" => "ko",
+        "CN" => "zh-CN",
+        "TW" => "zh-TW",
+        "HK" | "MO" => "zh-HK",
+        "TH" => "th",
+        "GR" | "CY" => "el",
+        "BG" => "bg",
+        "RU" | "BY" | "KZ" | "KG" => "ru",
+        "UA" => "uk",
+        "RS" => "sr",
+        "MK" => "mk",
+        "GE" => "ka",
+        "AM" => "hy",
+        "IL" => "iw",
+        "IR" => "fa",
+        "AE" | "BH" | "DZ" | "EG" | "IQ" | "JO" | "KW" | "LB" | "LY" | "MA" | "OM" | "PS"
+        | "QA" | "SA" | "SD" | "SY" | "TN" | "YE" => "ar",
+        _ => return None,
+    })
 }
 
 fn place(b: &Value) -> Option<Record> {
     let at = |pointer: &str| b.pointer(pointer).cloned().unwrap_or_default();
     let title = b.get(11)?.as_str()?;
     let lines = b[2].as_array().into_iter().flatten();
-    let address: Vec<_> = lines.filter_map(Value::as_str).collect();
+    let lines: Vec<_> = lines.filter_map(Value::as_str).collect();
+    let address = match web::text(b, "/39") {
+        "" => lines.join(", "),
+        address => address.to_owned(),
+    };
     let kinds = b[13].as_array().into_iter().flatten();
     let kinds: Vec<_> = kinds.filter_map(Value::as_str).collect();
     // `0x<area>:0x<place>`; the public link wants the second half as a decimal number.
     let id = web::text(b, "/10").split_once(":0x")?.1;
     let id = u64::from_str_radix(id, 16).ok()?;
-    let days = b.pointer("/203/0").and_then(Value::as_array);
-    let hours = days.into_iter().flatten().filter_map(|day| {
+    // The next seven days, from today.
+    let mut days: Vec<_> = b
+        .pointer("/203/0")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    days.sort_by_key(|day| day[1].as_u64());
+    let hours = days.into_iter().filter_map(|day| {
         let slots = day.get(3)?.as_array()?.iter();
         let slots: Vec<_> = slots.map(|s| web::text(s, "/0")).collect();
-        Some(format!("{} {}", web::text(day, "/0"), slots.join(", ")))
+        let hours = format!("{} {}", web::text(day, "/0"), slots.join(", "));
+        Some(hours.replace('\u{202f}', " "))
     });
+    let closed = match (web::text(b, "/88/0"), b.pointer("/160/0")) {
+        ("CLOSED", _) => "permanently",
+        (_, Some(flag)) if flag == 1 => "temporarily",
+        _ => "",
+    };
     Some(Record {
         topic: SearchTopic::Place,
         title: title.into(),
@@ -71,10 +163,12 @@ fn place(b: &Value) -> Option<Record> {
         text: web::text(b, "/32/1/1").into(),
         published_date: None,
         fields: web::fields([
-            ("address", address.join(", ").into()),
+            ("place_id", at("/78")),
+            ("address", address.into()),
             ("postal_code", at("/183/1/4")),
             ("city", at("/183/1/3")),
             ("country", at("/183/1/6")),
+            ("local_name", at("/101")),
             ("phone", at("/178/0/0")),
             ("website", at("/7/0")),
             ("lat", at("/9/2")),
@@ -82,10 +176,142 @@ fn place(b: &Value) -> Option<Record> {
             ("rating", at("/4/7")),
             ("reviews", at("/4/8")),
             ("category", kinds.join(", ").into()),
+            ("closed", closed.into()),
             ("hours", json!(hours.collect::<Vec<_>>())),
         ]),
         ..Record::default()
     })
+}
+
+/// Name and address as people there write them, from the same place in their language.
+fn localise(place: &mut Record, local: &Record) {
+    place
+        .fields
+        .insert("local_name".into(), local.title.clone().into());
+    if let Some(address) = local.fields.get("address") {
+        place.fields.insert("local_address".into(), address.clone());
+    }
+}
+
+/// What Google found, and what it made of the question.
+#[derive(Default)]
+struct Answer {
+    places: Vec<Record>,
+    view: Option<View>,
+    /// Words that no result has.
+    ignored: Vec<String>,
+    /// The words as asked and as Google read them.
+    corrected: Option<(String, String)>,
+}
+
+impl Answer {
+    /// Google rather answers another question than none: it drops the words that no place has,
+    /// corrects a spelling, and without a town looks around the reader.
+    fn is_about(&self, query: &str, has_town: bool) -> bool {
+        let far = |(asked, read): &(String, String)| {
+            5 * distance(asked, read) > 2 * asked.chars().count()
+        };
+        if !self.ignored.is_empty() || self.corrected.as_ref().is_some_and(far) {
+            return false;
+        }
+        // One place alone is the one that was named, and a corrected word is in no result.
+        if has_town || self.places.len() < 2 || self.corrected.is_some() {
+            return true;
+        }
+        let known = |field: &str| {
+            let said = |p: &Record| match field {
+                "title" => p.title.to_lowercase(),
+                _ => web::text(&json!(p.fields), &format!("/{field}")).to_lowercase(),
+            };
+            self.places.iter().map(said).collect::<Vec<_>>().join(" ")
+        };
+        let addresses = known("address");
+        let all = [
+            known("title"),
+            known("local_name"),
+            known("category"),
+            addresses.clone(),
+        ]
+        .join(" ");
+        let words = web::words(query);
+        // Beginnings, since hotels is listed as hotel.
+        let start = |w: &String| w.chars().take(5).collect::<String>();
+        let strange = words.iter().filter(|w| !all.contains(&start(w))).count();
+        strange * 2 <= words.len() || words.iter().any(|w| addresses.contains(&start(w)))
+    }
+}
+
+/// How many letters to change, add or leave out to get from one to the other.
+fn distance(a: &str, b: &str) -> usize {
+    let [a, b] = [a, b].map(str::to_lowercase);
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.chars().enumerate() {
+            let change = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = change.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    row[row.len() - 1]
+}
+
+/// Whether the place lies in what the map shows, or just beside it.
+fn is_within(place: &Record, [width, lon, lat]: View) -> bool {
+    let at = |field: &str| place.fields.get(field).and_then(Value::as_f64);
+    let (Some(y), Some(x)) = (at("lat"), at("lon")) else {
+        return true;
+    };
+    let east = (x - lon + 540.0).rem_euclid(360.0) - 180.0;
+    let metres = 111_200.0 * (y - lat).hypot(east * lat.to_radians().cos());
+    metres <= width.max(50_000.0)
+}
+
+fn answer(answer: &Value) -> SondeResult<Answer> {
+    let list = answer.pointer("/0/1").and_then(Value::as_array);
+    let list = list.ok_or_else(|| upstream("the answer holds no list of places"))?;
+    let places = list.iter().filter_map(|entry| place(entry.get(14)?));
+    let head = list.first().unwrap_or(&Value::Null);
+    let ignored = head.pointer("/24/0").and_then(Value::as_array);
+    let ignored = ignored.into_iter().flatten();
+    let view = answer.pointer("/1/0");
+    let view = view.and_then(|v| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]));
+    // Only the words that it changed are marked.
+    let changed = |html: &str| {
+        let words = html.split("<i>").skip(1);
+        let words = words.map(|w| w.split("</i>").next().unwrap_or_default());
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let [asked, read] = ["/13/0", "/13/1"].map(|side| changed(web::text(head, side)));
+    Ok(Answer {
+        places: places.collect(),
+        view,
+        ignored: ignored.map(|w| web::text(w, "/0").to_owned()).collect(),
+        corrected: (!asked.is_empty()).then_some((asked, read)),
+    })
+}
+
+/// The places on the first pages of a search, each once.
+async fn search(
+    query: &str,
+    view: View,
+    wanted: usize,
+    lang: &str,
+    http: &dyn Fetcher,
+) -> SondeResult<Answer> {
+    // Some entries are no places.
+    let pages = (wanted + wanted / 4).div_ceil(PER_PAGE).clamp(1, 6);
+    let page = |i| async move {
+        let url = search_url(query, view, i * PER_PAGE, lang)?;
+        answer(&ask(http, url).await?)
+    };
+    let mut pages = join_all((0..pages).map(page)).await.into_iter();
+    let mut found = pages.next().unwrap_or_else(|| Ok(Answer::default()))?;
+    // Chains fill page after page, and what is there counts more than a page that fails.
+    found.places.extend(pages.flatten().flat_map(|p| p.places));
+    let mut seen = HashSet::new();
+    found.places.retain(|p| seen.insert(p.url.clone()));
+    Ok(found)
 }
 
 #[async_trait]
@@ -97,29 +323,48 @@ impl Source for GoogleMaps {
         &[SearchTopic::Place]
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let query = format!(
-            "{} {}",
-            req.query,
-            req.location.as_deref().unwrap_or_default()
-        );
-        let query = query.trim();
-        let pages = req.max_results.div_ceil(PER_PAGE).clamp(1, 6);
-        let page = |i| async move {
-            let got = web::page(http, search_url(query, i * PER_PAGE)?).await?;
-            places(&String::from_utf8_lossy(&got.body))
+        let query = req.query.trim();
+        let town = req.location.as_deref().map(str::trim);
+        let town = town.filter(|t| !t.is_empty());
+        let count = req.max_results;
+        // Where the map goes for the town. Without that Google may prefer a firm that has the
+        // town in its name, anywhere.
+        let view = async {
+            let known = search(town?, WORLD, 1, "en", http).await.ok()?;
+            let sure = known.places.len() == 1 && known.is_about(town?, true);
+            known.view.filter(|_| sure)
         };
-        let mut found: Vec<Record> = Vec::new();
-        let mut failed = None;
-        for page in join_all((0..pages).map(page)).await {
-            match page {
-                Ok(page) => found.extend(page),
-                Err(e) => failed = failed.or(Some(e)),
+        let view = view.await;
+        let map = view.unwrap_or(WORLD);
+        let whole = town.map_or(query.to_owned(), |town| format!("{query} in {town}"));
+        let found = search(&whole, map, count, "en", http).await?;
+        if !found.is_about(query, town.is_some()) {
+            return Ok(Vec::new());
+        }
+        let several = found.places.len() > 1;
+        let mut places = found.places;
+        if view.is_some() {
+            places.retain(|p| is_within(p, map));
+            // Namesakes of the town took part of the list, or Google has no more like that.
+            if several && places.len() < count {
+                let more = search(query, map, count, "en", http).await;
+                for place in more.unwrap_or_default().places {
+                    if is_within(&place, map) && places.iter().all(|p| p.url != place.url) {
+                        places.push(place);
+                    }
+                }
             }
         }
-        match failed {
-            Some(e) if found.is_empty() => Err(e),
-            _ => Ok(found),
+        let country = places.first().and_then(|p| p.fields.get("country"));
+        if let Some(lang) = country.and_then(|c| script(c.as_str()?)) {
+            let local = search(&whole, map, count, lang, http).await;
+            for local in local.unwrap_or_default().places {
+                if let Some(place) = places.iter_mut().find(|p| p.url == local.url) {
+                    localise(place, &local);
+                }
+            }
         }
+        Ok(places)
     }
     fn reads(&self, url: &Url) -> bool {
         is_shared(url) || number(url).is_some() || shown(url).is_some()
@@ -137,40 +382,46 @@ impl Source for GoogleMaps {
         };
         let wanted = limit.unwrap_or(0);
         if let Some(id) = number(&landed) {
-            let (place, list) = tokio::join!(
-                self.numbered(id, http),
-                reviews(id, order(url), wanted, http)
-            );
+            let (place, list) = tokio::join!(numbered(id, http), reviews(id, url, wanted, http));
             return Ok(with_reviews(place?, list));
         }
-        let query =
-            shown(&landed).ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
+        let query = shown(&landed).ok_or_else(|| SondeError::invalid("the link names no place"))?;
         let mut found = self.find(&SearchRequest::new(query), http).await?;
         // A search for the name also finds its neighbours.
         if landed.path().starts_with("/maps/place") && !found.is_empty() {
             let place = found.swap_remove(0);
             let id = Url::parse(&place.url).ok().and_then(|u| number(&u));
-            let list = reviews(id.unwrap_or_default(), order(url), wanted, http).await;
+            let list = reviews(id.unwrap_or_default(), url, wanted, http).await;
             return Ok(with_reviews(place, list));
         }
         Ok(found)
     }
 }
 
-impl GoogleMaps {
-    /// The place with this number, by way of its name and address.
-    async fn numbered(&self, id: u64, http: &dyn Fetcher) -> SondeResult<Record> {
-        let number = id.to_string();
-        let map = [("cid", number.as_str()), ("hl", "en"), ("output", "embed")];
-        let map = web::with_query("https://www.google.com/maps", &map)?;
-        let html = web::page(http, map).await?.body;
-        let (name, known) = embedded(&String::from_utf8_lossy(&html), id)
-            .ok_or_else(|| SondeError::new(ErrorCode::NotFound, "no place"))?;
-        let found = self.find(&SearchRequest::new(name), http).await;
-        // Another branch may come first.
-        let same = found.unwrap_or_default().into_iter();
-        Ok({ same }.find(|r| r.url == known.url).unwrap_or(known))
+/// The place with this number.
+async fn numbered(id: u64, http: &dyn Fetcher) -> SondeResult<Record> {
+    let answer = ask(http, place_url(id, "en")?).await?;
+    let Some(mut found) = place(&answer[6]) else {
+        // For a number that no place has, Google fills in everything but the place.
+        return Err(match answer[6][11] {
+            Value::Null if answer[6].is_array() => SondeError::new(
+                ErrorCode::NotFound,
+                "Google Maps has no place with this number",
+            ),
+            _ => upstream("the answer holds no place"),
+        });
+    };
+    if let Some(lang) = found
+        .fields
+        .get("country")
+        .and_then(|c| script(c.as_str()?))
+    {
+        let local = ask(http, place_url(id, lang)?).await;
+        if let Some(local) = local.ok().and_then(|local| place(&local[6])) {
+            localise(&mut found, &local);
+        }
     }
+    Ok(found)
 }
 
 /// The public link to a place.
@@ -178,14 +429,16 @@ fn link(id: u64) -> String {
     format!("https://www.google.com/maps?cid={id}")
 }
 
-fn with_reviews(mut place: Record, list: SondeResult<(Vec<Record>, bool)>) -> Vec<Record> {
-    let (mut list, more) = list.unwrap_or_else(|e| {
+fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
+    let list = list.unwrap_or_else(|e| {
         place.text += &format!("\n\nThe reviews did not load, ask again: {}.", e.message);
-        (Vec::new(), false)
+        Reviews::default()
     });
-    place.cut = more;
-    list.insert(0, place);
-    list
+    if let Some(read) = list.read {
+        place.fields.insert("reviews_read".into(), read.into());
+    }
+    place.cut = list.more;
+    [place].into_iter().chain(list.found).collect()
 }
 
 /// `sort=lowest`, `highest` or `relevant` in the address of the place; newest first without.
@@ -193,97 +446,243 @@ fn order(url: &Url) -> u8 {
     let sort = url.query_pairs().find(|(k, _)| k == "sort");
     match sort.as_ref().map(|(_, v)| &**v) {
         Some("relevant") => 1,
-        Some("highest") => 3,
-        Some("lowest") => 4,
-        _ => 2,
+        Some("highest") => HIGHEST,
+        Some("lowest") => LOWEST,
+        _ => NEWEST,
     }
 }
 
-type Listed = (Vec<(String, Record)>, Option<String>);
+/// `stars=3` in the address of the place.
+fn stars(url: &Url) -> Option<u64> {
+    let stars = url.query_pairs().find(|(k, _)| k == "stars")?.1;
+    stars.parse().ok().filter(|stars| (1..=5).contains(stars))
+}
 
-/// The list below a place on Google's search page, and whether it goes on.
-async fn reviews(
+#[derive(Default)]
+struct Reviews {
+    found: Vec<Record>,
+    /// Whether Google has more of what was asked for.
+    more: bool,
+    /// How many were looked through for the stars asked for.
+    read: Option<usize>,
+}
+
+async fn reviews(place: u64, url: &Url, wanted: usize, http: &dyn Fetcher) -> SondeResult<Reviews> {
+    match stars(url) {
+        _ if wanted == 0 => Ok(Reviews::default()),
+        Some(stars) => rated(place, order(url), stars, wanted, http).await,
+        None => listed(place, order(url), wanted, http).await,
+    }
+}
+
+/// One review, with what Google sorts by.
+struct Review {
+    id: String,
+    stars: u64,
+    millis: i64,
+    record: Record,
+}
+
+#[derive(Default)]
+struct Page {
+    list: Vec<Review>,
+    /// The mark of the next page.
+    next: Option<String>,
+}
+
+/// A part of the list below a place on Google's search page.
+async fn page(
     place: u64,
     order: u8,
-    wanted: usize,
+    count: usize,
+    from: Option<&str>,
     http: &dyn Fetcher,
-) -> SondeResult<(Vec<Record>, bool)> {
+) -> SondeResult<Page> {
+    let mut wish = vec![Value::Null; 20];
+    wish[1] = order.into();
+    wish[9] = count.into();
+    wish[11] = json!([format!("0x0:{place:#x}")]);
+    wish[19] = from.into();
+    let mut outer = vec![Value::Null; 9];
+    outer.push(wish.into());
+    let wish = json!([null, outer]).to_string();
+    let query = [("msc", "gwsrpc"), ("hl", "en"), ("reqpld", &wish)];
+    let url = web::with_query(
+        "https://www.google.com/httpservice/web/PrivateLocalSearchUiDataService/GetLocalBoqProxy",
+        &query,
+    )?;
+    let load = || async { review_list(&ask(http, url.clone()).await?, place) };
+    // Google drops one now and then.
+    match load().await {
+        Err(_) => load().await,
+        got => got,
+    }
+}
+
+/// The reviews in this order, page by page.
+async fn listed(place: u64, order: u8, wanted: usize, http: &dyn Fetcher) -> SondeResult<Reviews> {
     let mut found: Vec<Record> = Vec::new();
     let (mut seen, mut marks) = (HashSet::new(), HashSet::new());
-    let mut next = Value::Null;
+    let mut next: Option<String> = None;
+    let so_far = |found, more| Reviews {
+        found,
+        more,
+        read: None,
+    };
     for _ in 0..REVIEW_PAGES {
         if found.len() >= wanted {
-            return Ok((found, false));
+            return Ok(so_far(found, false));
         }
-        let count = (wanted - found.len()).min(REVIEWS);
-        let mut ask = vec![Value::Null; 20];
-        ask[1] = order.into();
-        ask[9] = count.into();
-        ask[11] = json!([format!("0x0:{place:#x}")]);
-        ask[19] = next;
-        let mut outer = vec![Value::Null; 9];
-        outer.push(ask.into());
-        let ask = json!([null, outer]).to_string();
-        let query = [("msc", "gwsrpc"), ("hl", "en"), ("reqpld", &ask)];
-        let url = web::with_query(
-            "https://www.google.com/httpservice/web/PrivateLocalSearchUiDataService/GetLocalBoqProxy",
-            &query,
-        )?;
-        let ask = || async {
-            let got = web::page(http, url.clone()).await?;
-            review_list(&String::from_utf8_lossy(&got.body), place)
-        };
-        // Google drops one now and then.
-        let got = match ask().await {
-            Err(_) => ask().await,
-            got => got,
-        };
-        let (mut list, more) = match got {
+        let got = page(place, order, REVIEWS, next.as_deref(), http).await;
+        let got = match got {
             // What is there already counts more than a page that fails.
-            Err(_) if !found.is_empty() => return Ok((found, true)),
+            Err(_) if !found.is_empty() => return Ok(so_far(found, true)),
             got => got?,
         };
-        list.retain(|(id, _)| id.is_empty() || seen.insert(id.clone()));
-        found.extend(list.into_iter().map(|(_, review)| review));
+        let new = got.list.into_iter();
+        let new = new.filter(|r| r.id.is_empty() || seen.insert(r.id.clone()));
+        found.extend(new.map(|r| r.record));
         // Without a mark Google starts again at the first review.
-        let Some(more) = more else {
-            return Ok((found, false));
+        let Some(more) = got.next else {
+            return Ok(so_far(found, false));
         };
         // One that was there already leads in a circle, not to the end.
         if !marks.insert(more.clone()) {
-            return Ok((found, true));
+            return Ok(so_far(found, true));
         }
-        next = more.into();
+        next = Some(more);
     }
-    Ok((found, true))
+    Ok(so_far(found, true))
 }
 
-/// The reviews in one answer, each with its id, and the mark of the next.
-fn review_list(body: &str, place: u64) -> SondeResult<Listed> {
-    let json = body.split_once('\n').map_or("", |(_, json)| json);
-    let answer = web::parse(json.as_bytes())?;
+/// Reviews with these stars, the newest of those looked through first. Google sorts by stars but
+/// does not filter, so the list by rating is entered where they begin.
+async fn rated(
+    place: u64,
+    order: u8,
+    stars: u64,
+    wanted: usize,
+    http: &dyn Fetcher,
+) -> SondeResult<Reviews> {
+    let (end, start) = match stars {
+        1 => (LOWEST, None),
+        2 => (LOWEST, Some(SECOND)),
+        3 => (LOWEST, Some(THIRD)),
+        4 => (HIGHEST, Some(SECOND)),
+        _ => (HIGHEST, None),
+    };
+    let start = start.map(mark);
+    let ranked = page(place, end, REVIEWS, start.as_deref(), http);
+    let newest = async {
+        match order {
+            NEWEST => page(place, NEWEST, REVIEWS, None, http).await,
+            _ => Ok(Page::default()),
+        }
+    };
+    let (ranked, newest) = tokio::join!(ranked, newest);
+    let (ranked, mut newest) = (ranked?, newest?);
+    let fit = |r: &&Review| r.stars == stars;
+    // It holds them all when it goes on to other stars, and none of the newest is missing.
+    let past = |r: &Review| r.stars != stars && (r.stars > stars) == (end == LOWEST);
+    let known: HashSet<_> = ranked.list.iter().map(|r| r.id.clone()).collect();
+    let mut all = (ranked.next.is_none() || ranked.list.last().is_some_and(past))
+        && newest
+            .list
+            .iter()
+            .filter(fit)
+            .all(|r| known.contains(&r.id));
+    if order == NEWEST && !all {
+        all = newest.next.is_none();
+        if !all && newest.list.iter().filter(fit).count() < wanted {
+            all = older(place, &mut newest, http).await;
+        }
+    }
+    let mut found = newest.list;
+    found.extend(ranked.list);
+    let mut seen = HashSet::new();
+    found.retain(|r| r.id.is_empty() || seen.insert(r.id.clone()));
+    let read = found.len();
+    found.retain(|r| r.stars == stars);
+    found.sort_by_key(|r| Reverse(r.millis));
+    Ok(Reviews {
+        more: !all || found.len() > wanted,
+        found: found.into_iter().map(|r| r.record).collect(),
+        read: Some(read),
+    })
+}
+
+/// Reads on from the newest reviews, several pages at once, and says whether that was the end.
+/// Each starts a little before the one above should end, going by the time the first took.
+async fn older(place: u64, recent: &mut Page, http: &dyn Fetcher) -> bool {
+    let (Some(first), Some(last)) = (recent.list.first(), recent.list.last()) else {
+        return false;
+    };
+    let mut reached = last.millis;
+    let step = (first.millis - last.millis) * 7 / 10;
+    let starts = (0..STRETCHES).map(|i| reached - i * step);
+    let pages = starts.map(|start| async move {
+        let from = mark(key(start));
+        (start, page(place, NEWEST, REVIEWS, Some(&from), http).await)
+    });
+    for (start, page) in join_all(pages).await {
+        // A gap, or not the part asked for: what lies beyond is not the next.
+        let Ok(page) = page else { return false };
+        let fits = page.list.first().is_none_or(|r| r.millis <= start);
+        if start < reached || !fits {
+            return false;
+        }
+        reached = page.list.last().map_or(reached, |r| r.millis.min(reached));
+        recent.list.extend(page.list);
+        if page.next.is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The key of a time in the list of the newest, which counts backwards.
+fn key(millis: i64) -> u64 {
+    (0x3_fbd8 << 44) | ((!millis.cast_unsigned() & 0xff_ffff_ffff) << 4) | 0xf
+}
+
+/// The mark of the page that starts at this key: a message with the key and an empty id.
+fn mark(key: u64) -> String {
+    let mut start = vec![10, 10, 0];
+    start.extend(key.to_be_bytes());
+    start.extend([0xff, 18, 16]);
+    start.extend([0; 16]);
+    let mut mark = vec![10, start.len() as u8 + 4, 8, 1, 18, start.len() as u8];
+    mark.extend(start);
+    mark.extend([24, 0, 34, 0]);
+    BASE64_URL_SAFE_NO_PAD.encode(mark)
+}
+
+/// The reviews in one answer.
+fn review_list(answer: &Value, place: u64) -> SondeResult<Page> {
     // A place without reviews has the list too, with nothing in it.
     let list = answer.pointer("/1/10").filter(|l| l.is_array());
     let list = list.ok_or_else(|| upstream("the answer holds no list of reviews"))?;
     let found = list[2].as_array().into_iter().flatten();
-    let found = found.filter_map(|r| Some((web::text(r, "/5").to_owned(), review(r, place)?)));
     // Empty after the last one.
-    let more = Some(web::text(list, "/6")).filter(|m| !m.is_empty());
-    Ok((found.collect(), more.map(str::to_owned)))
+    let next = Some(web::text(list, "/6")).filter(|m| !m.is_empty());
+    Ok(Page {
+        list: found.filter_map(|r| review(r, place)).collect(),
+        next: next.map(str::to_owned),
+    })
 }
 
-fn review(r: &Value, place: u64) -> Option<Record> {
-    let rating = r[1].as_u64()?;
+fn review(r: &Value, place: u64) -> Option<Review> {
+    let stars = r[1].as_u64()?;
     let millis: i64 = web::text(r, "/2/2").parse().ok()?;
     let text = prose(web::text(r, "/27"));
     let images = r[14].as_array().into_iter().flatten();
     let images: Vec<_> = images
         .filter_map(|i| Some(json!({"type": "image", "url": i[0].as_str()?})))
         .collect();
-    Some(Record {
+    let record = Record {
         topic: SearchTopic::Post,
         title: match headline(&text) {
-            line if line.is_empty() => format!("{rating} of 5 stars"),
+            line if line.is_empty() => format!("{stars} of 5 stars"),
             line => line,
         },
         url: match web::text(r, "/12") {
@@ -295,12 +694,18 @@ fn review(r: &Value, place: u64) -> Option<Record> {
         fields: web::fields([
             ("parent_url", link(place).into()),
             ("author", r[3][0].clone()),
-            ("rating", rating.into()),
+            ("rating", stars.into()),
             ("owner_reply", prose(web::text(r, "/4/2")).into()),
             ("lang", r[26].clone()),
             ("media", images.into()),
         ]),
         ..Record::default()
+    };
+    Some(Review {
+        id: web::text(r, "/5").to_owned(),
+        stars,
+        millis,
+        record,
     })
 }
 
@@ -354,27 +759,6 @@ fn place_id(id: &str) -> Option<u64> {
     }
 }
 
-/// Name and address in the small map for other sites, and the little that it says itself.
-fn embedded(html: &str, id: u64) -> Option<(String, Record)> {
-    let map = web::between(html, "initEmbed(", ");\n")?;
-    let map = web::parse(map.as_bytes()).ok()?;
-    let place = map.pointer("/21/3")?;
-    let lines = place[2].as_array().into_iter().flatten();
-    let address: Vec<_> = lines.filter_map(Value::as_str).collect();
-    let known = Record {
-        topic: SearchTopic::Place,
-        title: web::text(place, "/1").to_owned(),
-        url: link(id),
-        fields: web::fields([
-            ("address", address.join(", ").into()),
-            ("lat", place[0][2][0].clone()),
-            ("lon", place[0][2][1].clone()),
-        ]),
-        ..Record::default()
-    };
-    Some((place[0][1].as_str()?.to_owned(), known))
-}
-
 /// What `/maps/search/<query>`, `/maps/place/<name>` and `/maps?q=<query>` show.
 fn shown(url: &Url) -> Option<String> {
     let google = is_google(url).then_some(url)?;
@@ -392,12 +776,16 @@ fn shown(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
 
     #[test]
     fn a_place_with_everything_and_one_without() {
-        let found = places(include_str!("../fixtures/google_maps.txt")).unwrap();
+        let body = include_str!("../fixtures/google_maps.txt");
+        let json = body.split_once('\n').unwrap().1;
+        let found = answer(&unpacked(web::parse(json.as_bytes()).unwrap()));
+        let found = found.unwrap().places;
         assert_eq!(found.len(), 2);
         let first = &found[0];
         assert_eq!(first.title, "Muster Treuhand GmbH");
@@ -457,12 +845,6 @@ mod tests {
                 "{link}"
             );
         }
-        let place = r#"[["1", "Muster GmbH, Ring 1", [47.9, 7.8]], "Muster GmbH", ["Ring 1"]]"#;
-        let html = format!("initEmbed([{}[0,0,0,{place}]]);\n", "0,".repeat(21));
-        let (name, known) = embedded(&html, 255).unwrap();
-        assert_eq!(name, "Muster GmbH, Ring 1");
-        assert_eq!(known.fields["address"], "Ring 1");
-        assert_eq!(known.fields["lat"], 47.9);
     }
 
     #[test]
@@ -517,10 +899,10 @@ mod tests {
                 [null, null, [full, bare, [null]], 0, 0, 0, "next"]
             ]
         ]);
-        let (got, next) = review_list(&format!(")]}}'\n{list}"), 255).unwrap();
-        assert_eq!((got.len(), next.as_deref()), (2, Some("next")));
-        let (ids, got): (Vec<_>, Vec<_>) = got.into_iter().unzip();
-        assert_eq!(ids, ["Ci9", "Ci9"]);
+        let got = review_list(&list, 255).unwrap();
+        assert_eq!((got.list.len(), got.next.as_deref()), (2, Some("next")));
+        assert_eq!(got.list[0].id, "Ci9");
+        let got: Vec<_> = got.list.into_iter().map(|r| r.record).collect();
         assert_eq!(got[0].text, "Gute Lage\nund ruhig");
         assert_eq!(
             got[0].published_date.as_deref(),
@@ -539,40 +921,39 @@ mod tests {
             assert_eq!(got[0].fields[field], value, "{field}");
         }
         assert_eq!(got[1].title, "1 of 5 stars");
-        assert!(review_list("<html>", 1).is_err());
-        let holds = |list: Value| {
-            let answer = json!([[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]);
-            review_list(&format!(")]}}'\n{answer}"), 1)
-        };
+        let holds =
+            |list: Value| review_list(&json!([[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]), 1);
         let none = holds(json!([null, null, null, null, null, null, ""])).unwrap();
-        assert!(none.0.is_empty() && none.1.is_none());
+        assert!(none.list.is_empty() && none.next.is_none());
         assert!(holds(Value::Null).is_err());
-        assert!(review_list(")]}'\n[null,[]]", 1).is_err());
-        assert!(review_list(")]}'\n{\"error\":{\"code\":500}}", 1).is_err());
+        assert!(review_list(&json!([null, []]), 1).is_err());
+        assert!(review_list(&json!({"error": {"code": 500}}), 1).is_err());
     }
 
-    /// Pages with the id of one review and the mark of the next. After them it fails.
-    struct Site {
-        pages: &'static [(&'static str, &'static str)],
-        asked: AtomicUsize,
+    /// Answers with what the function makes of the address, or not at all.
+    struct Site<F>(F, Mutex<Vec<String>>);
+
+    impl<F: Fn(&str) -> Option<Value> + Send + Sync> Site<F> {
+        fn new(answers: F) -> Self {
+            Self(answers, Mutex::default())
+        }
+        fn asked(&self) -> usize {
+            self.1.lock().unwrap().len()
+        }
     }
 
     #[async_trait]
-    impl Fetcher for Site {
+    impl<F: Fn(&str) -> Option<Value> + Send + Sync> Fetcher for Site<F> {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-            let mut review = vec![Value::Null; 28];
-            review[1] = json!(5);
-            review[2] = json!([null, null, "1791273245143"]);
-            let page = self.pages.get(self.asked.fetch_add(1, Relaxed));
-            let (id, mark) = page.copied().unwrap_or_default();
-            review[5] = json!(id);
-            let list = json!([null, null, [review], null, null, null, mark]);
-            let answer = json!([null, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]]);
+            let pairs = req.url.query_pairs();
+            let asked = pairs.map(|(k, v)| format!("{k}={v}\n")).collect::<String>();
+            self.1.lock().unwrap().push(asked.clone());
+            let answer = (self.0)(&asked);
             Ok(FetchResponse {
                 final_url: req.url,
-                status: if page.is_some() { 200 } else { 500 },
+                status: if answer.is_some() { 200 } else { 404 },
                 headers: HeaderList::default(),
-                body: format!(")]}}'\n{answer}").into(),
+                body: format!(")]}}'\n{}", answer.unwrap_or_default()).into(),
                 truncated: false,
                 redirects: Vec::new(),
                 challenge: ChallengeVerdict::default(),
@@ -584,10 +965,25 @@ mod tests {
         }
     }
 
+    /// A page of reviews: the id, the stars and the time of each, and the mark of the next.
+    fn below(reviews: &[(String, u64, i64)], next: &str) -> Value {
+        let list = reviews.iter().map(|(id, stars, millis)| {
+            let mut review = vec![Value::Null; 28];
+            review[1] = json!(stars);
+            review[2] = json!([null, null, millis.to_string()]);
+            review[5] = json!(id);
+            Value::from(review)
+        });
+        let list: Vec<_> = list.collect();
+        let list = json!([null, null, list, null, null, null, next]);
+        json!([null, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, list]])
+    }
+
     #[tokio::test]
     async fn the_list_of_reviews_ends_and_repeats_nothing() {
-        for (pages, asked, found, more) in [
-            (&[("a", "")][..], 1, 1, false),
+        type Pages = &'static [(&'static str, &'static str)];
+        let cases: [(Pages, usize, usize, bool); 5] = [
+            (&[("a", "")], 1, 1, false),
             // A page of known ones may lie before new ones.
             (&[("a", "1"), ("a", "2"), ("b", "")], 3, 2, false),
             (&[("a", "1"), ("b", "1")], 2, 2, true),
@@ -599,14 +995,222 @@ mod tests {
             ),
             // Asked twice for the second page, which never came.
             (&[("a", "1")], 3, 1, true),
+        ];
+        for (pages, asked, found, more) in cases {
+            let count = Mutex::new(0);
+            let site = Site::new(|_: &str| {
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                let (id, next) = pages.get(*count - 1)?;
+                Some(below(&[((*id).to_owned(), 5, 1_791_273_245_143)], next))
+            });
+            let got = listed(1, NEWEST, 50, &site).await.unwrap();
+            assert_eq!((got.found.len(), got.more), (found, more), "{pages:?}");
+            assert_eq!(site.asked(), asked, "{pages:?}");
+        }
+    }
+
+    /// The list of a place with one review an hour, as Google hands it out: 60 at once, in the
+    /// order asked for, the newest from the time in the mark.
+    fn hourly(stars: impl Fn(i64) -> u64, count: i64) -> impl Fn(&str) -> Option<Value> {
+        const NOW: i64 = 1_798_000_000_000;
+        let bytes = |mark: &str| BASE64_URL_SAFE_NO_PAD.decode(mark).unwrap();
+        let all: Vec<_> = (0..count)
+            .map(|i| (i.to_string(), stars(i), NOW - i * 3_600_000))
+            .collect();
+        move |asked| {
+            let wish = asked.split("reqpld=").nth(1)?;
+            let wish: Value = serde_json::from_str(wish.trim()).ok()?;
+            let (order, from) = (wish[1][9][1].as_u64()?, wish[1][9][19].as_str());
+            let mut all = all.clone();
+            let place = |r: &(String, u64, i64)| if order == 4 { r.1 } else { 6 - r.1 };
+            if order != 2 {
+                all.sort_by_key(place);
+            }
+            let rest = all.into_iter().filter(|r| match from {
+                Some(from) if order == 2 => bytes(&mark(key(r.2))) > bytes(from),
+                Some(from) if from == mark(SECOND) => place(r) > 1,
+                Some(from) => from == mark(THIRD) && place(r) > 2,
+                None => true,
+            });
+            let rest: Vec<_> = rest.collect();
+            let page = &rest[..rest.len().min(60)];
+            let next = page.last().filter(|_| rest.len() > 60);
+            Some(below(
+                page,
+                &next.map(|r| mark(key(r.2))).unwrap_or_default(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn reviews_with_the_stars_asked_for() {
+        let mixed = |i: i64| if i % 25 == 3 { 3 } else { 5 };
+        for (count, wanted, stars, found, more, read, asked) in [
+            // The place has fewer than one page.
+            (50, 10, 3, 2, false, 50, 2),
+            // The list by rating held them all.
+            (500, 10, 3, 20, true, 77, 2),
+            (500, 30, 3, 20, false, 77, 2),
+            (500, 30, 1, 0, false, 77, 2),
+            // The first page of the newest was enough.
+            (9_000, 2, 3, 60, true, 117, 2),
+            // And here the next ones too, with not one left out.
+            (9_000, 10, 3, 60, true, 293, 6),
+            (9_000, 10, 5, 60, true, 63, 2),
         ] {
-            let site = Site {
-                pages,
-                asked: AtomicUsize::new(0),
-            };
-            let got = reviews(1, 2, 50, &site).await.unwrap();
-            assert_eq!((got.0.len(), got.1), (found, more), "{pages:?}");
-            assert_eq!(site.asked.load(Relaxed), asked, "{pages:?}");
+            let site = Site::new(hourly(mixed, count));
+            let got = rated(1, NEWEST, stars, wanted, &site).await.unwrap();
+            let times: Vec<_> = got.found.iter().map(|r| &r.published_date).collect();
+            assert!(times.is_sorted_by(|a, b| a > b), "{count} {stars}");
+            assert!(got.found.iter().all(|r| r.fields["rating"] == stars));
+            assert_eq!(
+                (got.found.len(), got.more, got.read, site.asked()),
+                (found, more, Some(read), asked),
+                "{count} {wanted} {stars}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mark_is_one_that_google_took() {
+        let zeros = "0".repeat(32);
+        let taken = format!("0a220801121e0a0a003fbd85da4dd8160fff1210{zeros}18002200");
+        let mark = BASE64_URL_SAFE_NO_PAD.decode(mark(key(1_796_825_317_023)));
+        assert_eq!(hex::encode(mark.unwrap()), taken);
+    }
+
+    fn found(id: u64, name: &str, address: &str, lat: f64, lon: f64) -> Value {
+        let mut b = vec![Value::Null; 40];
+        b[9] = json!([null, null, lat, lon]);
+        b[10] = json!(format!("0x1:{id:#x}"));
+        b[11] = json!(name);
+        b[39] = json!(address);
+        b.push(json!({"184": [null, [null, null, null, null, null, null, "JP"]]}));
+        b.into()
+    }
+
+    /// What Google answers, with the head of the list that tells how it read the question.
+    fn list(head: Value, places: &[Value], view: Value) -> Value {
+        let mut entries = vec![head];
+        entries.extend(places.iter().map(|b| {
+            let mut entry = vec![Value::Null; 14];
+            entry.push(b.clone());
+            Value::from(entry)
+        }));
+        json!([["q", entries], [view]])
+    }
+
+    fn asking(query: &str, town: Option<&str>) -> SearchRequest {
+        let mut req = SearchRequest::new(query);
+        req.location = town.map(str::to_owned);
+        req
+    }
+
+    #[tokio::test]
+    async fn a_search_stays_in_its_town() {
+        let site = Site::new(|asked: &str| {
+            let town = json!([50_000, 139.7, 35.7]);
+            let here = |name| found(1, name, "1 Kabukicho", 35.69, 139.70);
+            Some(if asked.contains("q=Shinjuku\n") {
+                let known = found(9, "Shinjuku City", "Tokyo", 35.69, 139.70);
+                list(json!([]), &[known], json!([54_000, 139.7, 35.7]))
+            } else if asked.contains("hl=ja") {
+                list(json!([]), &[here("凪")], town)
+            } else if asked.contains("q=ramen in Shinjuku\n") {
+                assert!(asked.contains("!1d54000!2d139.7!3d35.7!"), "{asked}");
+                let far = found(2, "Shinjuku Ramen", "Oakland", 37.8, -122.2);
+                list(
+                    json!([]),
+                    &[here("Nagi"), far, found(3, "Kamo", "", 35.7, 139.6)],
+                    town,
+                )
+            } else {
+                let next = found(4, "Fuunji", "2 Yoyogi", 35.68, 139.69);
+                list(json!([]), &[here("Nagi"), next], town)
+            })
+        });
+        let got = GoogleMaps
+            .find(&asking("ramen", Some("Shinjuku")), &site)
+            .await;
+        let got = got.unwrap();
+        let names: Vec<_> = got.iter().map(|p| &*p.title).collect();
+        assert_eq!(names, ["Nagi", "Kamo", "Fuunji"]);
+        assert_eq!(got[0].fields["local_name"], "凪");
+        assert_eq!(got[0].fields["local_address"], "1 Kabukicho");
+    }
+
+    #[tokio::test]
+    async fn another_question_answered_is_no_answer() {
+        let pub_ = || {
+            vec![
+                found(1, "Coffee & Cakes", "Amsterdam", 52.0, 4.0),
+                found(2, "Coffee Room", "Amsterdam", 52.0, 4.0),
+            ]
+        };
+        let corrected = |a: &str, b: &str| {
+            let mut head = vec![Value::Null; 13];
+            head.push(json!([
+                format!("x <b><i>{a}</i></b>"),
+                format!("x <b><i>{b}</i></b>")
+            ]));
+            Value::from(head)
+        };
+        let mut ignored = vec![Value::Null; 24];
+        ignored.push(json!([[["Qxzvrblk", 0, 8]]]));
+        for (head, query, left) in [
+            (json!([]), "coffee", 2),
+            (json!([]), "quiet coffee rooms amsterdam", 2),
+            (json!([]), "Xqzznolm Brwtk Cafe 8837192", 0),
+            (corrected("Cofee", "Coffee"), "Cofee", 2),
+            (
+                corrected("Xqzznolmtown", "Zoomtown"),
+                "coffee Xqzznolmtown",
+                0,
+            ),
+            (Value::from(ignored), "Qxzvrblk Cafe", 0),
+        ] {
+            let site = Site::new(|_: &str| Some(list(head.clone(), &pub_(), Value::Null)));
+            let got = GoogleMaps.find(&asking(query, None), &site).await.unwrap();
+            assert_eq!(got.len(), left, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_google_says_that_there_is_no_place() {
+        let url = Url::parse("https://www.google.com/maps?cid=255").unwrap();
+        let code = async |answer: Option<Value>| {
+            let site = Site::new(move |_: &str| answer.clone());
+            GoogleMaps.read(&url, None, &site).await.unwrap_err().code
+        };
+        let empty = json!([null, [], null, null, null, null, ["a", "b"]]);
+        assert_eq!(code(Some(empty)).await, ErrorCode::NotFound);
+        assert_eq!(code(Some(json!([]))).await, ErrorCode::UpstreamFailed);
+        assert_eq!(code(None).await, ErrorCode::UpstreamFailed);
+        let site = Site::new(|asked: &str| {
+            assert!(asked.contains("!1s0x0:0xff!"));
+            let place = found(255, "Tor", "Ring 1", 1.0, 2.0);
+            Some(json!([null, null, null, null, null, null, place]))
+        });
+        let got = GoogleMaps.read(&url, None, &site).await.unwrap();
+        assert_eq!(got[0].title, "Tor");
+        assert_eq!(got[0].fields["country"], "JP");
+    }
+
+    proptest! {
+        #[test]
+        fn any_list_is_unpacked(numbers in proptest::collection::vec("[0-9a-z]{0,12}", 0..5)) {
+            let rare = numbers.iter().map(|n| (n.clone(), json!([1])));
+            let rare: serde_json::Map<_, _> = rare.collect();
+            let got = unpacked(json!([0, rare]));
+            prop_assert!(got.as_array().unwrap().len() <= 1_000);
+        }
+        #[test]
+        fn letters_apart(a in "[a-c]{0,6}", b in "[a-c]{0,6}") {
+            let far = distance(&a, &b);
+            prop_assert_eq!(far, distance(&b, &a));
+            prop_assert!(far >= a.len().abs_diff(b.len()) && far <= a.len().max(b.len()));
+            prop_assert_eq!(far == 0, a == b);
         }
     }
 
@@ -615,5 +1219,11 @@ mod tests {
         let order =
             |q: &str| order(&Url::parse(&format!("https://google.com/maps?cid=1{q}")).unwrap());
         assert_eq!(["", "&sort=lowest", "&sort=highest"].map(order), [2, 4, 3]);
+        let stars =
+            |q: &str| stars(&Url::parse(&format!("https://google.com/maps?cid=1{q}")).unwrap());
+        assert_eq!(
+            ["", "&stars=3", "&stars=9"].map(stars),
+            [None, Some(3), None]
+        );
     }
 }
