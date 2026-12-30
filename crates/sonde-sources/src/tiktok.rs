@@ -62,12 +62,31 @@ fn count(item: &Value, key: &str) -> Value {
     exact.map_or_else(|_| item["stats"][key].clone(), Value::from)
 }
 
+/// The flat description loses line breaks. Only replace it when every word survives.
+fn caption(item: &Value) -> String {
+    let flat = str_at(item, "/desc");
+    let lines = item["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|line| str_at(line, "/desc"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !lines.trim().is_empty()
+        && (flat.is_empty() || lines.split_whitespace().eq(flat.split_whitespace()))
+    {
+        lines
+    } else {
+        flat.to_owned()
+    }
+}
+
 fn video(item: &Value) -> Option<Record> {
     let (name, id) = (str_at(item, "/author/uniqueId"), str_at(item, "/id"));
     if name.is_empty() || id.is_empty() {
         return None;
     }
-    let text = str_at(item, "/desc");
+    let text = caption(item);
     let images = item["imagePost"]["images"].as_array();
     let images: Vec<_> = images
         .into_iter()
@@ -84,9 +103,9 @@ fn video(item: &Value) -> Option<Record> {
     let seconds = item["video"]["duration"].as_u64().filter(|s| *s > 0);
     Some(Record {
         topic: SearchTopic::Post,
-        title: format!("{name}: {}", headline(text)),
+        title: format!("{name}: {}", headline(&text)),
         url: format!("{}/{part}/{id}", home(name)),
-        text: text.to_owned(),
+        text,
         published_date: unix(&item["createTime"]),
         fields: fields([
             (
@@ -229,6 +248,11 @@ fn item<'a>(data: &'a Value, id: Option<&str>) -> Option<&'a Value> {
 }
 
 async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
+    // The photo route serves the app shell. Its video route has the full slideshow.
+    let mut url = url;
+    if let [name, "photo", id] = path(&url)[..] {
+        url.set_path(&format!("/{name}/video/{id}"));
+    }
     let data = data(&page(http, url).await?);
     if let Some(found) = item(&data, id) {
         return Ok(found.clone());
@@ -508,6 +532,19 @@ mod tests {
     }
 
     #[test]
+    fn caption_keeps_blank_lines_but_never_drops_words() {
+        let mut item = json!({"id":"71", "author":{"uniqueId":"museum"},
+        "desc":"New exhibit. Opens today.", "contents":[
+            {"desc":"New exhibit."}, {"desc":""}, {"desc":"Opens today."}
+        ]});
+        let got = video(&item).unwrap();
+        assert_eq!(got.text, "New exhibit.\n\nOpens today.");
+        assert_eq!(got.title, "museum: New exhibit.");
+        item["contents"] = json!([{"desc":"New exhibit."}]);
+        assert_eq!(video(&item).unwrap().text, "New exhibit. Opens today.");
+    }
+
+    #[test]
     fn photos_are_posts() {
         let item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
             "author": { "uniqueId": "ada" }, "textLanguage": "un",
@@ -568,6 +605,9 @@ mod tests {
     #[async_trait]
     impl Fetcher for Site {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            if req.url.path().starts_with("/@museum/") {
+                assert_eq!(req.url.path(), "/@museum/video/71");
+            }
             let query = req.url.query().unwrap_or_default().to_owned();
             let said = |id: &str| {
                 json!({ "cid": id, "text": "Nice\none", "create_time": 1_564_234_400,
@@ -609,6 +649,12 @@ mod tests {
         let site = Site(MockRuntime::default(), stalled);
         let url = Url::parse(url).unwrap();
         TikTok.read(&url, limit, &site).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_photo_link_loads_the_video_route() {
+        let photo = read("https://www.tiktok.com/@museum/photo/71", None, false).await;
+        assert_eq!(photo[0].text, "One");
     }
 
     #[tokio::test]
