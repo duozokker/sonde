@@ -76,11 +76,13 @@ shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it ne
 because a script challenge guards everything else.
 
 `stars=3` lists only the reviews with three stars, by date. Google sorts by stars but does not
-filter, so Sonde reads the newest 60 and enters the list by rating where the three stars begin.
-When the newest hold too few it reads about 180 more, which takes 8 s in all. Reviews below those
-were ranked high by Google, and newer ones with three stars may be missing between them. With
-`sort=lowest` or `highest` only the list by rating is read. `reviews_read` in the place says how
-many Sonde looked through. Without the line that Google has more, these are all there are.
+filter, so Sonde reads the newest 60 and enters the list by rating where the three stars begin. When
+the newest hold too few it reads about 180 more, which takes 8 s in all. Reviews below those were
+ranked high by Google, and newer ones with three stars may be missing between them: `reviews_since`
+in the place gives the time from which on the list has no gap, and is not there when it has none at
+all. With `sort=lowest` or `highest` only the list by rating is read. `reviews_read` in the place
+says how many Sonde looked through. Fewer than asked for, without the line that Google has more, are
+all there are.
 
 ## Places
 
@@ -93,7 +95,12 @@ without saying so, as in "Qxzvrblk Cafe" in Berlin, which lists cafés in Berlin
 A place has `place_id`, and `closed` when it is shut, `permanently` or `temporarily`. Name and
 address are in English spelling, and where people write with other letters `local_name` and
 `local_address` have what the sign says. `hours` are those of the next seven days, holidays
-included, from Monday on.
+included, from Monday on. `special_hours` names those holidays with date, hours, and whether the
+place has `confirmed` them.
+
+A link with only a name, like `/maps/place/Starbucks/@47.61,-122.34,17z`, gives the branch of that
+name nearest to the middle of its map. Without the map, and with several of that name, Sonde lets
+the page itself answer instead of choosing one.
 
 ## Posts of an X account
 

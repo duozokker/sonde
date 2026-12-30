@@ -7,10 +7,15 @@ use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sonde_proto::{
-    ErrorCode, FetchRequest, Fetcher, Record, SearchRequest, SearchTopic, SondeError, SondeResult,
-    Source, Url, async_trait,
+    ChallengeVerdict, ErrorCode, FetchRequest, FetchResponse, Fetcher, HeaderList, Record,
+    SearchRequest, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
 };
-use std::{cmp::Reverse, collections::HashSet};
+use std::{
+    cmp::Reverse,
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::{Instant, timeout_at};
 
 const PER_PAGE: usize = 20;
 /// Google takes four seconds for each answer, however long the list is, and stops at this.
@@ -29,7 +34,30 @@ const LOWEST: u8 = 4;
 const SECOND: u64 = 0x3fbf_a9a0_0000_0000;
 const THIRD: u64 = 0x3fbf_af80_0000_0000;
 
+/// Less than a source may take, so that a page that hangs does not cost those already there.
+const PATIENCE: Duration = Duration::from_secs(19);
+
 pub(crate) struct GoogleMaps;
+
+/// Fails what is not there in time.
+struct Hurried<'a>(&'a dyn Fetcher, Instant);
+
+impl<'a> Hurried<'a> {
+    fn new(http: &'a dyn Fetcher) -> Self {
+        Self(http, Instant::now() + PATIENCE)
+    }
+}
+
+#[async_trait]
+impl Fetcher for Hurried<'_> {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let late = |_| SondeError::timeout("Google Maps", PATIENCE.as_millis() as u64);
+        timeout_at(self.1, self.0.fetch(req)).await.map_err(late)?
+    }
+    fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
+        self.0.classify(status, headers, body)
+    }
+}
 
 /// Width in metres, longitude and latitude of what the map shows.
 type View = [f64; 3];
@@ -145,11 +173,23 @@ fn place(b: &Value) -> Option<Record> {
         .flatten()
         .collect();
     days.sort_by_key(|day| day[1].as_u64());
-    let hours = days.into_iter().filter_map(|day| {
+    let slots = |day: &Value| {
         let slots = day.get(3)?.as_array()?.iter();
         let slots: Vec<_> = slots.map(|s| web::text(s, "/0")).collect();
-        let hours = format!("{} {}", web::text(day, "/0"), slots.join(", "));
-        Some(hours.replace('\u{202f}', " "))
+        Some(slots.join(", ").replace('\u{202f}', " "))
+    };
+    let hours = days
+        .iter()
+        .filter_map(|day| Some(format!("{} {}", web::text(day, "/0"), slots(day)?)));
+    // Holidays among them. Some places have said what is true then, of others Google does not know.
+    let special = days.iter().filter_map(|day| {
+        let [year, month, date] = [0, 1, 2].map(|i| day[2][i].as_u64());
+        Some(json!({
+            "date": format!("{}-{:02}-{:02}", year?, month?, date?),
+            "name": day.pointer("/6/1")?.as_str()?,
+            "hours": slots(day)?,
+            "confirmed": day[6][2] == 1,
+        }))
     });
     let closed = match (web::text(b, "/88/0"), b.pointer("/160/0")) {
         ("CLOSED", _) => "permanently",
@@ -178,6 +218,7 @@ fn place(b: &Value) -> Option<Record> {
             ("category", kinds.join(", ").into()),
             ("closed", closed.into()),
             ("hours", json!(hours.collect::<Vec<_>>())),
+            ("special_hours", json!(special.collect::<Vec<_>>())),
         ]),
         ..Record::default()
     })
@@ -202,6 +243,8 @@ struct Answer {
     ignored: Vec<String>,
     /// The words as asked and as Google read them.
     corrected: Option<(String, String)>,
+    /// A page that did not come.
+    gap: Option<SondeError>,
 }
 
 impl Answer {
@@ -241,6 +284,19 @@ impl Answer {
     }
 }
 
+/// Whether Google took the name of the town for another one than when asked for the town alone.
+fn is_misread(town: &str, known: &Record, corrected: Option<&(String, String)>) -> bool {
+    let Some((asked, read)) = corrected else {
+        return false;
+    };
+    let is_in = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
+    let field = |name| known.fields.get(name).and_then(Value::as_str);
+    let named = [Some(&*known.title), field("local_name"), field("address")];
+    is_in(town, asked)
+        && !named.into_iter().flatten().any(|name| is_in(name, read))
+        && 3 * distance(asked, read) > asked.chars().count()
+}
+
 /// How many letters to change, add or leave out to get from one to the other.
 fn distance(a: &str, b: &str) -> usize {
     let [a, b] = [a, b].map(str::to_lowercase);
@@ -256,15 +312,16 @@ fn distance(a: &str, b: &str) -> usize {
     row[row.len() - 1]
 }
 
-/// Whether the place lies in what the map shows, or just beside it.
-fn is_within(place: &Record, [width, lon, lat]: View) -> bool {
+/// In metres.
+fn from_centre(place: &Record, [_, lon, lat]: View) -> Option<f64> {
     let at = |field: &str| place.fields.get(field).and_then(Value::as_f64);
-    let (Some(y), Some(x)) = (at("lat"), at("lon")) else {
-        return true;
-    };
-    let east = (x - lon + 540.0).rem_euclid(360.0) - 180.0;
-    let metres = 111_200.0 * (y - lat).hypot(east * lat.to_radians().cos());
-    metres <= width.max(50_000.0)
+    let east = (at("lon")? - lon + 540.0).rem_euclid(360.0) - 180.0;
+    Some(111_200.0 * (at("lat")? - lat).hypot(east * lat.to_radians().cos()))
+}
+
+/// Whether the place lies in what the map shows, or just beside it.
+fn is_within(place: &Record, view: View) -> bool {
+    from_centre(place, view).is_none_or(|metres| metres <= view[0].max(50_000.0))
 }
 
 fn answer(answer: &Value) -> SondeResult<Answer> {
@@ -288,6 +345,7 @@ fn answer(answer: &Value) -> SondeResult<Answer> {
         view,
         ignored: ignored.map(|w| web::text(w, "/0").to_owned()).collect(),
         corrected: (!asked.is_empty()).then_some((asked, read)),
+        gap: None,
     })
 }
 
@@ -305,13 +363,133 @@ async fn search(
         let url = search_url(query, view, i * PER_PAGE, lang)?;
         answer(&ask(http, url).await?)
     };
-    let mut pages = join_all((0..pages).map(page)).await.into_iter();
-    let mut found = pages.next().unwrap_or_else(|| Ok(Answer::default()))?;
-    // Chains fill page after page, and what is there counts more than a page that fails.
-    found.places.extend(pages.flatten().flat_map(|p| p.places));
+    let pages = join_all((0..pages).map(page)).await;
+    let (pages, mut gaps): (Vec<_>, Vec<_>) = pages.into_iter().partition(Result::is_ok);
+    let mut pages = pages.into_iter().flatten();
+    let gap = gaps.pop().and_then(Result::err);
+    // What is there counts more than a page that fails.
+    let mut found = match (pages.next(), gap) {
+        (Some(first), gap) => Answer { gap, ..first },
+        (None, Some(gap)) => return Err(gap),
+        (None, None) => Answer::default(),
+    };
+    found.places.extend(pages.flat_map(|p| p.places));
     let mut seen = HashSet::new();
     found.places.retain(|p| seen.insert(p.url.clone()));
     Ok(found)
+}
+
+/// The places for a query, in a town or in what the map of a link shows.
+async fn look(
+    query: &str,
+    town: Option<&str>,
+    shown: Option<View>,
+    count: usize,
+    http: &dyn Fetcher,
+) -> SondeResult<Vec<Record>> {
+    // Where the map goes for the town. Without that Google may prefer a firm that has the
+    // town in its name, anywhere.
+    let known = match town {
+        Some(town) => {
+            let known = search(town, WORLD, 1, "en", http).await?;
+            // Google finds something for every description of a region that exists.
+            if known.places.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sure = known.places.len() == 1 && known.is_about(town, true);
+            let view = known.view.filter(|_| sure);
+            view.zip(known.places.into_iter().next())
+        }
+        None => None,
+    };
+    let view = known.as_ref().map(|(view, _)| *view).or(shown);
+    let map = view.unwrap_or(WORLD);
+    let whole = town.map_or(query.to_owned(), |town| format!("{query} in {town}"));
+    let found = search(&whole, map, count, "en", http).await?;
+    let misread = town
+        .zip(known.as_ref())
+        .is_some_and(|(town, (_, known))| is_misread(town, known, found.corrected.as_ref()));
+    if misread || !found.is_about(query, town.is_some() || shown.is_some()) {
+        return Ok(Vec::new());
+    }
+    let mut places = found.places;
+    let any = !places.is_empty();
+    let mut gap = found.gap;
+    if view.is_some() {
+        places.retain(|p| is_within(p, map));
+    }
+    // Namesakes of the town took part of the list, or Google has no more like that.
+    if let Some((_, known)) = known.filter(|_| any && places.len() < count) {
+        // The map of a country shows its neighbours too.
+        let abroad = |p: &Record| {
+            let [here, there] = [&known, p].map(|p| p.fields.get("country"));
+            here.is_some() && there.is_some() && here != there
+        };
+        match search(query, map, count, "en", http).await {
+            Ok(more) => {
+                gap = gap.or(more.gap);
+                for place in more.places {
+                    let new = places.iter().all(|p| p.url != place.url);
+                    if new && is_within(&place, map) && !abroad(&place) {
+                        places.push(place);
+                    }
+                }
+            }
+            Err(e) => gap = Some(e),
+        }
+    }
+    // A street of that name, where there are shops too.
+    let is_shop = |p: &Record| p.fields.contains_key("category");
+    if places.iter().any(is_shop) {
+        places.retain(is_shop);
+    }
+    match (places.first_mut(), gap) {
+        (None, Some(gap)) => return Err(gap),
+        (Some(first), Some(_)) => first.cut = true,
+        _ => {}
+    }
+    let country = places.first().and_then(|p| p.fields.get("country"));
+    if let Some(lang) = country.and_then(|c| script(c.as_str()?)) {
+        let local = search(&whole, map, count, lang, http).await;
+        for local in local.unwrap_or_default().places {
+            if let Some(place) = places.iter_mut().find(|p| p.url == local.url) {
+                localise(place, &local);
+            }
+        }
+    }
+    Ok(places)
+}
+
+/// The one place that a link means which has only its name, and perhaps the map around it.
+/// Rather none than another branch of the same chain.
+fn meant(name: &str, view: Option<View>, mut found: Vec<Record>) -> SondeResult<Record> {
+    if let Some(view) = view {
+        // Neighbours with other names are on the map too. One place alone may be written in
+        // another language than the link.
+        let holds = |text: &str, part: &str| {
+            let text = web::words(text);
+            web::words(part).iter().all(|w| text.contains(w))
+        };
+        // Some links go on with the address after the name.
+        let is_named = |p: &Record| {
+            let local = p.fields.get("local_name").and_then(Value::as_str);
+            holds(&format!("{} {}", p.title, local.unwrap_or_default()), name)
+                || holds(name, &p.title)
+        };
+        if found.len() > 1 {
+            found.retain(is_named);
+        }
+        let far = |p: &Record| from_centre(p, view).unwrap_or(f64::MAX);
+        found.retain(|p| far(p) <= view[0].max(1_000.0));
+        found.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    } else if found.iter().skip(1).any(|p| p.title == found[0].title) {
+        found.clear();
+    }
+    let none = || {
+        SondeError::invalid("the link does not say which place it means")
+            .with_fix("Use the link from the share button, or search for the name and the town.")
+    };
+    found.into_iter().next().ok_or_else(none)
 }
 
 #[async_trait]
@@ -323,48 +501,10 @@ impl Source for GoogleMaps {
         &[SearchTopic::Place]
     }
     async fn find(&self, req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        let query = req.query.trim();
         let town = req.location.as_deref().map(str::trim);
         let town = town.filter(|t| !t.is_empty());
-        let count = req.max_results;
-        // Where the map goes for the town. Without that Google may prefer a firm that has the
-        // town in its name, anywhere.
-        let view = async {
-            let known = search(town?, WORLD, 1, "en", http).await.ok()?;
-            let sure = known.places.len() == 1 && known.is_about(town?, true);
-            known.view.filter(|_| sure)
-        };
-        let view = view.await;
-        let map = view.unwrap_or(WORLD);
-        let whole = town.map_or(query.to_owned(), |town| format!("{query} in {town}"));
-        let found = search(&whole, map, count, "en", http).await?;
-        if !found.is_about(query, town.is_some()) {
-            return Ok(Vec::new());
-        }
-        let several = found.places.len() > 1;
-        let mut places = found.places;
-        if view.is_some() {
-            places.retain(|p| is_within(p, map));
-            // Namesakes of the town took part of the list, or Google has no more like that.
-            if several && places.len() < count {
-                let more = search(query, map, count, "en", http).await;
-                for place in more.unwrap_or_default().places {
-                    if is_within(&place, map) && places.iter().all(|p| p.url != place.url) {
-                        places.push(place);
-                    }
-                }
-            }
-        }
-        let country = places.first().and_then(|p| p.fields.get("country"));
-        if let Some(lang) = country.and_then(|c| script(c.as_str()?)) {
-            let local = search(&whole, map, count, lang, http).await;
-            for local in local.unwrap_or_default().places {
-                if let Some(place) = places.iter_mut().find(|p| p.url == local.url) {
-                    localise(place, &local);
-                }
-            }
-        }
-        Ok(places)
+        let http = &Hurried::new(http);
+        look(req.query.trim(), town, None, req.max_results, http).await
     }
     fn reads(&self, url: &Url) -> bool {
         is_shared(url) || number(url).is_some() || shown(url).is_some()
@@ -375,6 +515,7 @@ impl Source for GoogleMaps {
         limit: Option<usize>,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
+        let http = &Hurried::new(http);
         let landed = if is_shared(url) {
             http.fetch(FetchRequest::new(url.clone())).await?.final_url
         } else {
@@ -386,10 +527,10 @@ impl Source for GoogleMaps {
             return Ok(with_reviews(place?, list));
         }
         let query = shown(&landed).ok_or_else(|| SondeError::invalid("the link names no place"))?;
-        let mut found = self.find(&SearchRequest::new(query), http).await?;
-        // A search for the name also finds its neighbours.
-        if landed.path().starts_with("/maps/place") && !found.is_empty() {
-            let place = found.swap_remove(0);
+        let view = centre(&landed);
+        let found = look(&query, None, view, PER_PAGE, http).await?;
+        if landed.path().starts_with("/maps/place") {
+            let place = meant(&query, view, found)?;
             let id = Url::parse(&place.url).ok().and_then(|u| number(&u));
             let list = reviews(id.unwrap_or_default(), url, wanted, http).await;
             return Ok(with_reviews(place, list));
@@ -437,6 +578,9 @@ fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
     if let Some(read) = list.read {
         place.fields.insert("reviews_read".into(), read.into());
     }
+    if let Some(since) = list.since {
+        place.fields.insert("reviews_since".into(), since.into());
+    }
     place.cut = list.more;
     [place].into_iter().chain(list.found).collect()
 }
@@ -465,6 +609,8 @@ struct Reviews {
     more: bool,
     /// How many were looked through for the stars asked for.
     read: Option<usize>,
+    /// From then on none with these stars is missing. Older ones may be. `None` when none is.
+    since: Option<String>,
 }
 
 async fn reviews(place: u64, url: &Url, wanted: usize, http: &dyn Fetcher) -> SondeResult<Reviews> {
@@ -527,7 +673,7 @@ async fn listed(place: u64, order: u8, wanted: usize, http: &dyn Fetcher) -> Son
     let so_far = |found, more| Reviews {
         found,
         more,
-        read: None,
+        ..Reviews::default()
     };
     for _ in 0..REVIEW_PAGES {
         if found.len() >= wanted {
@@ -580,34 +726,50 @@ async fn rated(
         }
     };
     let (ranked, newest) = tokio::join!(ranked, newest);
-    let (ranked, mut newest) = (ranked?, newest?);
+    // One of the two is still worth having.
+    let (ranked, mut newest, lost) = match (ranked, newest) {
+        (Ok(ranked), Ok(newest)) => (ranked, newest, None),
+        (Ok(ranked), Err(e)) => (ranked, Page::default(), Some(e)),
+        (Err(e), Ok(newest)) => (Page::default(), newest, Some(e)),
+        (Err(e), Err(_)) => return Err(e),
+    };
     let fit = |r: &&Review| r.stars == stars;
     // It holds them all when it goes on to other stars, and none of the newest is missing.
     let past = |r: &Review| r.stars != stars && (r.stars > stars) == (end == LOWEST);
     let known: HashSet<_> = ranked.list.iter().map(|r| r.id.clone()).collect();
-    let mut all = (ranked.next.is_none() || ranked.list.last().is_some_and(past))
+    let mut all = lost.is_none()
+        && (ranked.next.is_none() || ranked.list.last().is_some_and(past))
         && newest
             .list
             .iter()
             .filter(fit)
             .all(|r| known.contains(&r.id));
     if order == NEWEST && !all {
-        all = newest.next.is_none();
+        all = newest.next.is_none() && !newest.list.is_empty();
         if !all && newest.list.iter().filter(fit).count() < wanted {
             all = older(place, &mut newest, http).await;
         }
     }
+    // Without the newest, nothing is known about the time before now.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_millis() as i64);
+    let since = newest.list.iter().map(|r| r.millis).min().unwrap_or(now);
     let mut found = newest.list;
     found.extend(ranked.list);
     let mut seen = HashSet::new();
     found.retain(|r| r.id.is_empty() || seen.insert(r.id.clone()));
     let read = found.len();
     found.retain(|r| r.stars == stars);
+    // None among those that came does not mean that there is none.
+    if let Some(lost) = lost.filter(|_| found.is_empty() && !all) {
+        return Err(lost);
+    }
     found.sort_by_key(|r| Reverse(r.millis));
     Ok(Reviews {
         more: !all || found.len() > wanted,
         found: found.into_iter().map(|r| r.record).collect(),
         read: Some(read),
+        since: (!all).then(|| unix(&json!(since / 1000))).flatten(),
     })
 }
 
@@ -773,11 +935,26 @@ fn shown(url: &Url) -> Option<String> {
     Some(query.into_owned()).filter(|q| !q.is_empty())
 }
 
+/// What the map of a link shows: `@47.61,-122.34,17z`, or a height in metres instead of the zoom.
+fn centre(url: &Url) -> Option<View> {
+    let part = url.path_segments()?.find_map(|p| p.strip_prefix('@'))?;
+    let mut parts = part.split(',');
+    let mut next = || parts.next()?.parse::<f64>().ok();
+    let (lat, lon) = (next()?, next()?);
+    if !(-85.0..=85.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let size = |unit| part.rsplit(',').next()?.strip_suffix(unit)?.parse().ok();
+    // The whole world is 256 pixels wide at zoom 0, and a window has about a thousand.
+    let zoomed = |zoom: f64| 160_000_000.0 * lat.to_radians().cos() / zoom.exp2();
+    let width = size('z').map(zoomed).or_else(|| size('m'));
+    Some([width.unwrap_or(2_000.0).clamp(100.0, WORLD[0]), lon, lat])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList};
     use std::sync::Mutex;
 
     #[test]
@@ -930,7 +1107,7 @@ mod tests {
         assert!(review_list(&json!({"error": {"code": 500}}), 1).is_err());
     }
 
-    /// Answers with what the function makes of the address, or not at all.
+    /// Answers with what the function makes of the address, or not at all. "hangs" never comes.
     struct Site<F>(F, Mutex<Vec<String>>);
 
     impl<F: Fn(&str) -> Option<Value> + Send + Sync> Site<F> {
@@ -949,6 +1126,9 @@ mod tests {
             let asked = pairs.map(|(k, v)| format!("{k}={v}\n")).collect::<String>();
             self.1.lock().unwrap().push(asked.clone());
             let answer = (self.0)(&asked);
+            if answer.as_ref().is_some_and(|a| a == "hangs") {
+                std::future::pending::<()>().await;
+            }
             Ok(FetchResponse {
                 final_url: req.url,
                 status: if answer.is_some() { 200 } else { 404 },
@@ -1072,6 +1252,59 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_hangs_costs_only_itself() {
+        let count = Mutex::new(0);
+        let site = Site::new(|asked: &str| {
+            if !asked.contains("reqpld=") {
+                let place = found(1, "Tor", "Ring 1", 1.0, 2.0);
+                return Some(json!([null, null, null, null, null, null, place]));
+            }
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            let ids = (0..60).map(|i| (format!("{count} {i}"), 5, 1_791_273_245_143));
+            let ids: Vec<_> = ids.collect();
+            Some(if *count < 3 {
+                below(&ids, &count.to_string())
+            } else {
+                json!("hangs")
+            })
+        });
+        let url = Url::parse("https://www.google.com/maps?cid=1").unwrap();
+        let started = Instant::now();
+        let got = GoogleMaps.read(&url, Some(180), &site).await.unwrap();
+        assert_eq!((got.len(), got[0].cut), (121, true));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn stars_from_the_list_that_came() {
+        let mixed = |i: i64| if i % 25 == 3 { 3 } else { 5 };
+        let list = hourly(mixed, 9_000);
+        let without = |lost: &'static [u64]| {
+            let list = &list;
+            Site::new(move |asked: &str| {
+                let wish = asked.split("reqpld=").nth(1)?;
+                let wish: Value = serde_json::from_str(wish.trim()).ok()?;
+                let order = wish[1][9][1].as_u64()?;
+                list(asked).filter(|_| !lost.contains(&order))
+            })
+        };
+        let site = without(&[4]);
+        let got = rated(1, NEWEST, 3, 2, &site).await.unwrap();
+        assert_eq!((got.found.len(), got.more), (3, true));
+        assert_eq!(got.since.as_deref(), Some("2026-12-20T17:26:40Z"));
+        let got = rated(1, NEWEST, 3, 2, &without(&[2])).await.unwrap();
+        assert_eq!((got.found.len(), got.more), (60, true));
+        assert!(
+            got.since
+                .is_some_and(|since| since > got.found[0].published_date.clone().unwrap())
+        );
+        // None among the newest does not mean that there is none.
+        assert!(rated(1, NEWEST, 1, 2, &site).await.is_err());
+        assert!(rated(1, NEWEST, 3, 2, &without(&[2, 4])).await.is_err());
+    }
+
     #[test]
     fn a_mark_is_one_that_google_took() {
         let zeros = "0".repeat(32);
@@ -1085,6 +1318,9 @@ mod tests {
         b[9] = json!([null, null, lat, lon]);
         b[10] = json!(format!("0x1:{id:#x}"));
         b[11] = json!(name);
+        if name != "Ramen Street" {
+            b[13] = json!(["Shop"]);
+        }
         b[39] = json!(address);
         b.push(json!({"184": [null, [null, null, null, null, null, null, "JP"]]}));
         b.into()
@@ -1122,7 +1358,12 @@ mod tests {
                 let far = found(2, "Shinjuku Ramen", "Oakland", 37.8, -122.2);
                 list(
                     json!([]),
-                    &[here("Nagi"), far, found(3, "Kamo", "", 35.7, 139.6)],
+                    &[
+                        here("Nagi"),
+                        far,
+                        found(3, "Kamo", "", 35.7, 139.6),
+                        found(5, "Ramen Street", "", 35.7, 139.7),
+                    ],
                     town,
                 )
             } else {
@@ -1138,6 +1379,113 @@ mod tests {
         assert_eq!(names, ["Nagi", "Kamo", "Fuunji"]);
         assert_eq!(got[0].fields["local_name"], "凪");
         assert_eq!(got[0].fields["local_address"], "1 Kabukicho");
+    }
+
+    #[tokio::test]
+    async fn a_page_of_places_that_fails_is_reported() {
+        let page = |first: u64| {
+            let ids = first..first + 20;
+            let places: Vec<_> = ids.map(|i| found(i, "Cafe", "", 1.0, 2.0)).collect();
+            list(json!([]), &places, Value::Null)
+        };
+        for (lost, left) in [("!8i20!", 20), ("!8i0!", 20), ("!8i", 0)] {
+            let site = Site::new(|asked: &str| {
+                let first = if asked.contains("!8i20!") { 21 } else { 1 };
+                (!asked.contains(lost)).then_some(page(first))
+            });
+            let mut ask = asking("cafe", None);
+            ask.max_results = 30;
+            let got = GoogleMaps.find(&ask, &site).await;
+            assert_eq!(got.as_ref().map_or(0, Vec::len), left, "{lost}");
+            assert!(got.is_err() || got.unwrap()[0].cut, "{lost}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_town_that_google_reads_in_two_ways_is_none() {
+        for (town, known, read, left) in [
+            ("Vqorxhaven", "Bosporushaven", "Fairhaven", 0),
+            ("Pairs", "Paris", "Paris", 1),
+            // Nothing at all under this name.
+            ("Blyxtorpen", "", "Blyxtorpen", 0),
+        ] {
+            let site = Site::new(|asked: &str| {
+                let place = |name| found(1, name, "", 52.0, 4.0);
+                let view = json!([10_000, 4.0, 52.0]);
+                Some(if asked.contains(" in ") {
+                    let mut head = vec![Value::Null; 13];
+                    head.push(json!([format!("<i>{town}</i>"), format!("<i>{read}</i>")]));
+                    list(head.into(), &[place("Diner")], view)
+                } else {
+                    let known = (!known.is_empty()).then(|| place(known));
+                    list(json!([]), known.as_slice(), view)
+                })
+            });
+            let got = GoogleMaps.find(&asking("diner", Some(town)), &site).await;
+            assert_eq!(got.unwrap().len(), left, "{town}");
+        }
+    }
+
+    #[test]
+    fn a_link_shows_a_part_of_the_map() {
+        let view = |at: &str| {
+            let url = format!("https://www.google.com/maps/place/Starbucks/{at}");
+            let [width, lon, lat] = centre(&Url::parse(&url).unwrap())?;
+            Some((width.round(), lon, lat))
+        };
+        assert_eq!(
+            view("@47.6101,-122.3421,17z"),
+            Some((823.0, -122.3421, 47.6101))
+        );
+        assert_eq!(view("@47.5,8,350m/data=!3m1"), Some((350.0, 8.0, 47.5)));
+        assert_eq!(view("@47.5,8,3a,75y"), Some((2_000.0, 8.0, 47.5)));
+        for none in ["", "@", "@47.5", "@x,8,17z", "@97.5,8,17z", "@NaN,8,17z"] {
+            assert_eq!(view(none), None, "{none}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_with_a_name_means_the_branch_on_its_map() {
+        let shops = [
+            found(1, "Starbucks", "1 Way, Reno", 39.5, -119.8),
+            found(2, "Starbucks", "9 Pine St", 47.6125, -122.3400),
+            found(3, "Pike Fish", "2 Pike Pl", 47.6101, -122.3421),
+            found(4, "Starbucks", "1912 Pike Pl", 47.6100, -122.3425),
+        ];
+        let site = Site::new(|_: &str| Some(list(json!([]), &shops, Value::Null)));
+        let read = async |path: &str| {
+            let url = Url::parse(&format!("https://www.google.com/maps/place/{path}")).unwrap();
+            GoogleMaps
+                .read(&url, None, &site)
+                .await
+                .map(|got| got[0].url.clone())
+        };
+        let near = read("Starbucks/@47.6101,-122.3421,17z").await;
+        assert_eq!(near.unwrap(), link(4));
+        assert!(site.1.lock().unwrap()[0].contains("!2d-122.3421!3d47.6101!"));
+        let near = read("Starbucks,+1912+Pike+Pl/@47.6101,-122.3421,17z").await;
+        assert_eq!(near.unwrap(), link(4));
+        // Another town, and no town at all.
+        assert!(read("Starbucks/@52.5,13.4,17z").await.is_err());
+        assert!(read("Starbucks").await.is_err());
+    }
+
+    #[test]
+    fn holidays_with_their_date() {
+        let mut b = found(1, "Tor", "", 1.0, 2.0);
+        b[40] = json!({"184": [null, [null, null, null, null, null, null, "TR"]], "204": [[
+            ["Friday", 5, [2027, 1, 1], [["Closed"]], 1, 1, ["New Year's Day hours", "New Year's Day", 1]],
+            ["Wednesday", 3, [2026, 12, 30], [["8\u{202f}AM–5 PM"]], 0, 1],
+        ]]});
+        let place = place(&unpacked(b)).unwrap();
+        assert_eq!(
+            place.fields["hours"],
+            json!(["Wednesday 8 AM–5 PM", "Friday Closed"])
+        );
+        assert_eq!(
+            place.fields["special_hours"],
+            json!([{"date": "2027-01-01", "name": "New Year's Day", "hours": "Closed", "confirmed": true}])
+        );
     }
 
     #[tokio::test]

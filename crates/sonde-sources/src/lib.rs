@@ -49,7 +49,7 @@ use sonde_proto::{
     SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -402,6 +402,14 @@ fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,
 /// and a place by its phone number, whatever way the country code is written.
 fn keys(record: &Record) -> Vec<String> {
+    std::iter::once(record.url.clone())
+        .chain(phone(record))
+        .chain(firm(record))
+        .collect()
+}
+
+/// The last nine digits of a place's number.
+fn phone(record: &Record) -> Option<String> {
     let phone = record.fields.get("phone").and_then(|p| p.as_str());
     let phone = phone.filter(|_| record.topic == SearchTopic::Place);
     let digits: Vec<_> = phone
@@ -410,16 +418,22 @@ fn keys(record: &Record) -> Vec<String> {
         .rev()
         .filter(char::is_ascii_digit)
         .collect();
-    let phone = digits.get(..9).map(String::from_iter);
-    std::iter::once(record.url.clone())
-        .chain(phone)
-        .chain(firm(record))
-        .collect()
+    digits.get(..9).map(String::from_iter)
 }
 
 /// Takes the best of each source in turn. The same thing twice becomes one hit that keeps
 /// the first value of every field, and lists the other URLs in `also_at`.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
+    // A number that one source gives for several places is the hotline of a chain.
+    let mut hotlines = HashSet::new();
+    for (_, records) in &lists {
+        let mut places = HashMap::new();
+        for (phone, record) in records.iter().filter_map(|r| Some((phone(r)?, r))) {
+            if *places.entry(phone.clone()).or_insert(&record.url) != &record.url {
+                hotlines.insert(phone);
+            }
+        }
+    }
     let mut ranked: Vec<_> = lists
         .into_iter()
         .flat_map(|(name, records)| (1u32..).zip(records).map(move |(rank, r)| (rank, name, r)))
@@ -432,7 +446,8 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             engine: name.to_owned(),
             rank,
         };
-        let keys = keys(&record);
+        let mut keys = keys(&record);
+        keys.retain(|k| !hotlines.contains(k));
         let same = keys.iter().find_map(|k| known.get(k)).copied();
         known.extend(keys.into_iter().map(|k| (k, same.unwrap_or(hits.len()))));
         if let Some(i) = same {
