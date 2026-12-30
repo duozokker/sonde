@@ -40,16 +40,40 @@ impl Resting {
         }
     }
 
-    /// After a `429`. Never shortens a pause.
+    /// After a `429`.
     pub(crate) fn add(&self, url: &Url, headers: &HeaderList) {
         let mut pause = pause_after_429(headers);
         if key(url).ends_with(CAPTIONS) {
             pause = pause.max(CAPTIONS_REST);
         }
+        self.hold(url, pause);
+    }
+
+    /// Never shortens a pause.
+    pub(crate) fn hold(&self, url: &Url, pause: Duration) {
         let until = Instant::now() + pause;
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let known = all.entry(key(url)).or_insert(until);
         *known = until.max(*known);
+    }
+}
+
+/// When a site last showed this address what it was asked for, or when its last pause for a login
+/// ends, if that is later. Holds the few sites that a source reports.
+#[derive(Default)]
+pub(crate) struct Shown(Mutex<HashMap<String, Instant>>);
+
+impl Shown {
+    pub(crate) fn add(&self, url: &Url, at: Instant) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = all.entry(key(url)).or_insert(at);
+        *known = at.max(*known);
+    }
+
+    pub(crate) fn within_an_hour(&self, url: &Url, now: Instant) -> bool {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = all.get(&key(url));
+        last.is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(3600))
     }
 }
 
@@ -104,6 +128,24 @@ mod tests {
         ] {
             assert!(!rests(other), "{other}");
         }
+    }
+
+    #[test]
+    fn what_was_shown_counts_for_an_hour() {
+        let (shown, now) = (Shown::default(), Instant::now());
+        let site = url("https://a.test/x");
+        assert!(!shown.within_an_hour(&site, now));
+        shown.add(&site, now);
+        let after = |secs| now + Duration::from_secs(secs);
+        assert!(shown.within_an_hour(&url("https://a.test/y"), after(3_590)));
+        assert!(!shown.within_an_hour(&url("https://b.test/x"), now));
+        assert!(!shown.within_an_hour(&site, after(3_610)));
+
+        // From the end of a pause, also when an answer from before it comes in late.
+        shown.add(&site, after(5_400));
+        shown.add(&site, after(1));
+        assert!(shown.within_an_hour(&site, after(5_400 + 3_590)));
+        assert!(!shown.within_an_hour(&site, after(5_400 + 3_610)));
     }
 
     #[test]

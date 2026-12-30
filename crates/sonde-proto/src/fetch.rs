@@ -4,7 +4,7 @@ use crate::{ProxyConfig, REDACTED, Sensitive, SondeError, SondeResult};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, time::Duration};
 use url::Url;
 
 /// Ordered, repeatable headers. Lookups ignore case. JSON accepts an object or a
@@ -328,6 +328,15 @@ pub trait Fetcher: Send + Sync {
         Ok(())
     }
     fn rest(&self, _: &Url, _: &HeaderList) {}
+
+    /// The site showed what it was asked for, and not its login.
+    fn shown(&self, _: &Url) {}
+    /// The site wants a login instead. If it did show something within the last hour, or its last
+    /// such pause ended within it, that means that it was asked too often: `RateLimited`, and it
+    /// is left alone for `pause`.
+    fn login(&self, _: &Url, _pause: Duration) -> SondeResult<()> {
+        Ok(())
+    }
 }
 
 /// `NotConfigured` without a key, `CaptchaFailed` when the provider gives up.
