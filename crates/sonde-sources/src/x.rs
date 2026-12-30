@@ -13,7 +13,8 @@ use sonde_proto::{
     DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive, SondeError,
     SondeResult, Source, Url, async_trait,
 };
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::{sync::Mutex, time::timeout};
 
 #[derive(Default)]
 pub(crate) struct X {
@@ -30,6 +31,10 @@ const POSTS: &str = "E3opETHurmVJflFsUBVuUQ/UserTweets";
 /// The five newest of any account.
 const NEWEST: &str = "JPHh5YxR8-2_Y5zRE0FHrQ/UserOriginalsTimeline";
 const THREAD: &str = "BD36lCQN4CoTHK5ZsMy-Ug/TweetDetail";
+/// One post without replies, but with the one it shares.
+const SINGLE: &str = "Uj-M8JBEbY-foCjwgJZ62A/TweetResultByRestId";
+/// The post is read already and must not wait long for what it shares.
+const SHARED: Duration = Duration::from_secs(2);
 /// Views in lists, and the text of long posts.
 const FEATURES: &str =
     r#"{"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true}"#;
@@ -123,7 +128,19 @@ impl X {
     async fn thread(&self, id: &str, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let vars =
             json!({ "focalTweetId": id, "withFocalTweet": true, "withRuxInjections": false });
-        thread(&self.ask(http, THREAD, switched(vars)).await?, id)
+        let mut found = thread(&self.ask(http, THREAD, switched(vars)).await?, id)?;
+        // A thread shows a repost as `RT @name: …` with counts of 0, as if somebody typed that.
+        if found[0].text.starts_with("RT @") {
+            let vars = switched(json!({ "restId": id, "withFocalTweet": true }));
+            let single = timeout(SHARED, self.ask(http, SINGLE, vars)).await;
+            let single = single.ok().and_then(Result::ok).unwrap_or_default();
+            shared(
+                &mut found[0],
+                &single["data"]["tweet_result_by_rest_id"]["result"],
+                id,
+            );
+        }
+        Ok(found)
     }
 
     async fn profile(
@@ -176,7 +193,7 @@ impl X {
         }
         posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
         // Only a total that is known and reached says that nothing is missing.
-        let total = user["legacy"]["statuses_count"].as_u64();
+        let total = count(&user["legacy"]["statuses_count"]);
         let more = total.is_none_or(|n| n > posts.len() as u64);
         let cut = !all || popular && more;
         let missing = [
@@ -296,13 +313,64 @@ fn media(tweet: &Value) -> (Vec<Value>, Option<u64>) {
     (all, length)
 }
 
-fn tweet(value: &Value) -> Option<Record> {
-    // Some posts come wrapped together with who may answer them.
-    let t = if value["tweet"].is_object() {
-        &value["tweet"]
+/// Some posts come wrapped together with who may answer them.
+fn unwrapped(value: &Value) -> &Value {
+    let inner = &value["tweet"];
+    if inner.is_object() { inner } else { value }
+}
+
+/// The post that `tweet` passes on, as X marks it.
+fn passed_on(tweet: &Value) -> &Value {
+    let names = ["/retweeted_status_result", "/retweeted_status_results"];
+    either(&tweet["legacy"], &names)
+}
+
+/// Makes `post` what X's answer about it alone, `single`, says it is.
+fn shared(post: &mut Record, single: &Value, id: &str) {
+    let single = unwrapped(single);
+    let known = single["rest_id"] == id;
+    let original = passed_on(single);
+    if known && original.is_null() {
+        // Somebody typed these letters.
+        return;
+    }
+    let whole = tweet(single).filter(|t| known && t.fields["kind"] == "repost");
+    // An id beside the post must be the one of the post.
+    let named = &original["rest_id"];
+    let whole =
+        whole.filter(|_| named.is_null() || *named == unwrapped(&original["result"])["rest_id"]);
+    if let Some(whole) = whole {
+        let replies = whole.fields.get("comments").and_then(Value::as_u64);
+        let cut = replies != Some(0);
+        *post = Record { cut, ..whole };
+        return;
+    }
+    // The counts would be those of the repost, which X writes as 0.
+    let mut missing = vec!["likes", "comments", "shares", "views"];
+    if known {
+        post.fields.insert("kind".into(), "repost".into());
     } else {
-        value
-    };
+        // With likes or replies of its own, the counts are right whatever it is.
+        let own = |k: &str| post.fields.get(k).and_then(Value::as_u64) > Some(0);
+        if own("likes") || own("comments") {
+            missing.clear();
+        }
+        missing.push("kind");
+    }
+    for name in &missing {
+        post.fields.remove(*name);
+    }
+    post.fields.insert("missing".into(), json!(missing));
+    post.cut = true;
+}
+
+/// X writes some counts as text.
+fn count(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn tweet(value: &Value) -> Option<Record> {
+    let t = unwrapped(value);
     let id = str_at(t, "/rest_id");
     let user = &t["core"]["user_results"]["result"];
     let handle = either(user, &["/core/screen_name", "/legacy/screen_name"]).as_str()?;
@@ -315,7 +383,7 @@ fn tweet(value: &Value) -> Option<Record> {
         ("author_url", format!("https://x.com/{handle}").into()),
         ("handle", handle.into()),
     ];
-    let shared = &t["legacy"]["retweeted_status_result"]["result"];
+    let shared = &passed_on(t)["result"];
     if let Some(mut shared) = tweet(shared) {
         let about = [
             ("kind", "repost".into()),
@@ -355,19 +423,20 @@ fn tweet(value: &Value) -> Option<Record> {
     ];
     let parent = either(t, &parent).as_str();
     let (media, seconds) = media(t);
-    let count =
-        |name: &str| either(t, &[&format!("/counts/{name}"), &format!("/legacy/{name}")]).clone();
-    let views = str_at(t, "/views/count").parse::<u64>().ok();
+    let counted = |name: &str| {
+        let places = [&*format!("/counts/{name}"), &*format!("/legacy/{name}")];
+        Value::from(count(either(t, &places)))
+    };
     let lang = str_at(t, "/legacy/lang");
     let mut known = fields([
         (
             "kind",
             if parent.is_some() { "reply" } else { "post" }.into(),
         ),
-        ("likes", count("favorite_count")),
-        ("comments", count("reply_count")),
-        ("shares", count("retweet_count")),
-        ("views", views.into()),
+        ("likes", counted("favorite_count")),
+        ("comments", counted("reply_count")),
+        ("shares", counted("retweet_count")),
+        ("views", count(&t["views"]["count"]).into()),
         // Codes such as `zxx` stand for no language.
         ("lang", if lang.len() == 2 { lang } else { "" }.into()),
         ("media", media.into()),
@@ -410,7 +479,8 @@ fn thread(answer: &Value, id: &str) -> SondeResult<Vec<Record>> {
             .insert("parent_url".into(), asked.url.clone().into());
     }
     let replies = asked.fields.get("comments").and_then(Value::as_u64);
-    asked.cut = replies > Some(all.len() as u64);
+    // Not knowing how many there are is no proof that these are all.
+    asked.cut = replies.is_none_or(|n| n > all.len() as u64);
     Ok(std::iter::once(asked).chain(all).collect())
 }
 
@@ -422,7 +492,9 @@ fn profile(user: &Value) -> SondeResult<Record> {
         return Err(upstream("X shows no such profile"));
     }
     let links = [&known["entities"]["description"]["urls"]];
-    let verified = user["is_blue_verified"] == true || known["verified_type"].is_string();
+    // Businesses and governments are named, a paid badge is not.
+    let blue = user["is_blue_verified"] == true;
+    let badge = known["verified_type"].as_str().or(blue.then_some("Blue"));
     Ok(Record {
         title: str_at(known, "/name").to_owned(),
         url: format!("https://x.com/{handle}"),
@@ -435,14 +507,15 @@ fn profile(user: &Value) -> SondeResult<Record> {
                 "website",
                 first(&known["entities"]["url"], "expanded_url").clone(),
             ),
-            ("followers", known["followers_count"].clone()),
-            ("following", known["friends_count"].clone()),
-            ("posts", known["statuses_count"].clone()),
+            ("followers", count(&known["followers_count"]).into()),
+            ("following", count(&known["friends_count"]).into()),
+            ("posts", count(&known["statuses_count"]).into()),
             (
                 "category",
                 first(&user["professional"]["category"], "name").clone(),
             ),
-            ("verified", verified.into()),
+            ("verified", badge.is_some().into()),
+            ("verified_type", badge.into()),
             ("joined", since(str_at(known, "/created_at")).into()),
         ]),
         ..Record::default()
@@ -633,6 +706,149 @@ mod tests {
         assert_eq!(got.text, "Hello & bye\nnow");
         assert_eq!(got.published_date.as_deref(), Some("2022-10-28"));
         assert!(embedded(&json!({ "html": "" })).is_err());
+    }
+
+    /// X's answers to the query for a thread and to the one for a single post, which may hang.
+    struct Post {
+        thread: Value,
+        single: Option<Value>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Post {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let url = req.url.to_string();
+            let body = if url.contains("activate") {
+                json!({ "guest_token": "1" })
+            } else if url.contains("TweetDetail") {
+                self.thread.clone()
+            } else if let Some(single) = &self.single {
+                json!({ "data": { "tweet_result_by_rest_id": { "result": single } } })
+            } else {
+                std::future::pending().await
+            };
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: 200,
+                headers: HeaderList::default(),
+                body: Bytes::from(body.to_string()),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    /// Post 6 of Bob, which begins with `RT @ada:`, read with what X says about it alone.
+    async fn read_rt(likes: u32, single: Option<Value>) -> Record {
+        let mut thread = new("6", "bob", None, 1_798_212_600_000);
+        let own = &mut thread["tweet_results"]["result"];
+        own["details"]["full_text"] = "RT @ada: Tea https://x.com/eve/status/8".into();
+        own["counts"] = json!({ "favorite_count": likes, "reply_count": 0, "retweet_count": 2 });
+        // X's words about the post alone are about the same post.
+        let single = single.map(|more| {
+            let mut whole = own.clone();
+            whole["legacy"] = more;
+            whole
+        });
+        let http = Post { thread, single };
+        let url = at("https://x.com/bob/status/6");
+        X::default()
+            .read(&url, None, &http)
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_repost_has_the_text_and_counts_of_the_post_x_marks() {
+        let mut original = new("5", "ada", None, 0)["tweet_results"]["result"].take();
+        // A link to somebody else's post stands behind the text.
+        original["details"]["full_text"] = "Tea https://x.com/eve/status/8".into();
+        original["counts"]["reply_count"] = "9".into();
+        let marked = |id: &str, result: &Value| {
+            Some(json!({ "retweeted_status_results": { "rest_id": id, "result": result } }))
+        };
+        let got = read_rt(0, marked("5", &original)).await;
+        assert_eq!(got.url, "https://x.com/bob/status/6");
+        assert_eq!(got.published_date.as_deref(), Some("2026-12-25T15:30:00Z"));
+        assert_eq!(got.text, "Tea https://x.com/eve/status/8");
+        for (key, value) in [
+            ("kind", json!("repost")),
+            ("handle", json!("bob")),
+            ("original_author", json!("ada")),
+            ("parent_url", json!("https://x.com/ada/status/5")),
+            ("likes", json!(7)),
+            ("comments", json!(9)),
+        ] {
+            assert_eq!(got.fields[key], value, "{key}");
+        }
+        assert!(got.cut, "nine replies, none shown");
+        // The original is another post than the one named, or cannot be read.
+        for single in [marked("4", &original), marked("5", &Value::Null)] {
+            let got = read_rt(0, single).await;
+            assert_eq!(got.fields["kind"], "repost");
+            for unknown in ["likes", "comments", "shares", "views"] {
+                assert!(!got.fields.contains_key(unknown), "{unknown}");
+            }
+            assert!(got.cut);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn typed_letters_make_no_repost() {
+        let got = read_rt(3, Some(json!({}))).await;
+        assert_eq!(got.fields["kind"], "post");
+        assert_eq!(got.fields["likes"], 3);
+        assert!(!got.fields.contains_key("missing"));
+        // Without an answer in time nobody knows, and what was read is kept.
+        let got = read_rt(3, None).await;
+        assert!(got.text.starts_with("RT @ada: Tea") && got.cut);
+        assert_eq!(got.fields["missing"], json!(["kind"]));
+        assert!(!got.fields.contains_key("kind"));
+        assert_eq!(got.fields["likes"], 3);
+        assert_eq!(got.fields["shares"], 2);
+        let got = read_rt(0, None).await;
+        let missing = json!(["likes", "comments", "shares", "views", "kind"]);
+        assert_eq!(got.fields["missing"], missing);
+        assert!(!got.fields.contains_key("shares"));
+    }
+
+    #[test]
+    fn counts_written_as_text_are_numbers() {
+        let mut post = new("1", "ada", None, 0);
+        let mut read = |replies: Value| {
+            post["tweet_results"]["result"]["counts"]["reply_count"] = replies;
+            thread(&post, "1").unwrap().remove(0)
+        };
+        let got = read(json!("9"));
+        assert_eq!(got.fields["comments"], json!(9));
+        assert!(got.cut);
+        assert!(!read(json!("0")).cut);
+        let got = read(json!("many"));
+        assert!(got.cut && !got.fields.contains_key("comments"));
+    }
+
+    #[test]
+    fn the_kind_of_badge() {
+        let badge = |blue: bool, kind: Value| {
+            let known = json!({ "screen_name": "ada", "verified_type": kind });
+            let got = profile(&json!({ "is_blue_verified": blue, "legacy": known })).unwrap();
+            (
+                got.fields["verified"].clone(),
+                got.fields.get("verified_type").cloned(),
+            )
+        };
+        assert_eq!(
+            badge(false, json!("Business")),
+            (json!(true), Some(json!("Business")))
+        );
+        assert_eq!(badge(true, Value::Null), (json!(true), Some(json!("Blue"))));
+        assert_eq!(badge(false, Value::Null), (json!(false), None));
     }
 
     /// An account whose list has `pages` pages, or only popular posts when there are none.
