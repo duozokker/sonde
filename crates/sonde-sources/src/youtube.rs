@@ -844,7 +844,7 @@ async fn complete(
             };
             let (player, mut count) = futures_util::join!(details, count);
             // The player can refuse the exact time and counts. The page still gives the day and these.
-            let fallback = !timed && !player["microformat"].is_object();
+            let fallback = (!dated || late) && !player["microformat"].is_object();
             let mut page = None;
             let mut off = false;
             if fallback || (counted && count.is_none()) {

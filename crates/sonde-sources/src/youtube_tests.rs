@@ -892,3 +892,14 @@ async fn a_video_only_the_feed_named_waits_for_its_length() {
     complete(&mut list, false, &HashMap::new(), &slow).await;
     assert!(list[0].fields.contains_key("duration_s"));
 }
+
+#[tokio::test]
+async fn a_refusing_player_leaves_the_counts_of_the_feed() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.insert("views".into(), 26_000.into());
+    let mut list = [video];
+    complete(&mut list, false, &HashMap::new(), &Site { proxy: false }).await;
+    assert_eq!(list[0].fields["views"], 26_000);
+}
