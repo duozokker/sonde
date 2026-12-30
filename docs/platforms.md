@@ -42,8 +42,7 @@ Instagram was measured again on 30 December 2026 with 40 targets per row, once, 
 Germany. Of the four profiles, two are for adults only and ask visitors to log in, one is private, and
 one has no embed page to tell its number of posts. 37 posts were compared with
 another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
-Likes are missing
-where the account hides them.
+Likes are missing where the account hides them.
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
 compared with what the page or another reader shows. YouTube and LinkedIn were read twice too
@@ -100,7 +99,7 @@ queries, a third of them technical and a third German:
 | YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
-| Instagram | 6 of 6 | Popular reels. For a single `#hashtag` the newest posts of the accounts behind them. Where Instagram has no popular ones, web search |
+| Instagram | 6 of 6 | Popular reels. For a single `#hashtag` the newest posts of the accounts behind them. Where Instagram has no popular ones, those of the accounts that web search finds |
 | TikTok | 6 of 6 | About 10 popular videos of one hashtag: the words of the query joined to one tag. Seldom recent |
 | Threads | 2 of 12 | Shows visitors results only for popular topics |
 

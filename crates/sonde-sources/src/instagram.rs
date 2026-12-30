@@ -646,10 +646,21 @@ async fn recent(http: &dyn Fetcher, tag: &str, wanted: usize) -> SondeResult<Vec
         // Some words have no page of their own, but one with a second word.
         reels = popular(http, &format!("{tag} ideas"), REELS, |_| true).await?;
     }
+    Ok(newest_of(http, reels, tag, wanted).await)
+}
+
+/// The newest posts with a hashtag from the accounts of these, which fill up what is missing.
+async fn newest_of(
+    http: &dyn Fetcher,
+    mut reels: Vec<Record>,
+    tag: &str,
+    wanted: usize,
+) -> Vec<Record> {
+    let handle = |r: &Record| Some(r.fields.get("handle")?.as_str()?.to_owned());
     let mut names: Vec<String> = Vec::new();
-    for name in reels.iter().filter_map(|r| r.fields["handle"].as_str()) {
-        if names.iter().all(|known| known != name) {
-            names.push(name.to_owned());
+    for name in reels.iter().filter_map(handle) {
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     names.truncate(ACCOUNTS);
@@ -666,7 +677,7 @@ async fn recent(http: &dyn Fetcher, tag: &str, wanted: usize) -> SondeResult<Vec
         .collect();
     found.extend(reels.iter().filter_map(|r| {
         let id = media_id(r.url.rsplit('/').nth(1)?)?;
-        Some((id, r.fields["handle"].as_str()?))
+        Some((id, r.fields.get("handle")?.as_str()?))
     }));
     // Two more, in case one is gone or was published long after its upload.
     let ids = shared_out(found, wanted.saturating_add(2));
@@ -684,7 +695,7 @@ async fn recent(http: &dyn Fetcher, tag: &str, wanted: usize) -> SondeResult<Vec
     posts.extend(spare);
     posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
     posts.truncate(wanted);
-    Ok(posts)
+    posts
 }
 
 async fn hashtag(http: &dyn Fetcher, tag: &str, limit: Option<usize>) -> SondeResult<Vec<Record>> {
@@ -787,6 +798,21 @@ impl Source for Instagram {
         let mut found = recent(http, tag, req.max_results).await?;
         found.retain(keep);
         Ok(found)
+    }
+    async fn follow(
+        &self,
+        req: &SearchRequest,
+        found: Vec<Record>,
+        http: &dyn Fetcher,
+    ) -> Vec<Record> {
+        let query = req.query.trim().to_lowercase();
+        let Some(tag) = query.strip_prefix('#').filter(|t| is_tag(t)) else {
+            return found;
+        };
+        let since = req.time_range.and_then(web::since);
+        let mut found = newest_of(http, found, tag, req.max_results).await;
+        found.retain(|r| since.is_none() || r.published_date >= since);
+        found
     }
     fn reads(&self, url: &Url) -> bool {
         target(url).is_some()

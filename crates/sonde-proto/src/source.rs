@@ -76,6 +76,15 @@ pub trait Source: Send + Sync {
     async fn find(&self, _req: &SearchRequest, _http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         Err(SondeError::internal("this source does not search"))
     }
+    /// Better posts than those that web search knew when `find` had none, found from them.
+    async fn follow(
+        &self,
+        _req: &SearchRequest,
+        found: Vec<Record>,
+        _http: &dyn Fetcher,
+    ) -> Vec<Record> {
+        found
+    }
 
     /// Whether `read` understands this URL. Decided without the network.
     fn reads(&self, _url: &Url) -> bool {
