@@ -161,8 +161,9 @@ This takes one more request. When X does not answer it within 2 s, `missing` nam
 the counts too where they may be those of the repost, which X writes as 0.
 
 X adds a short link to its own pictures and to a quoted post at the end of the text. Sonde takes
-those out, one for the pictures and one for the quote, and leaves every other link. `lang` is what X
-says about the text, and is not there when X names no language.
+those out, one for the pictures and one for the quote, and leaves every other link. When the picture
+or video belongs to another post, the text ends with the address of that post. `lang` is what X says
+about the text, and is not there when X names no language.
 
 ## Search posts
 
