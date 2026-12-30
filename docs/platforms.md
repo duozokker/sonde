@@ -16,7 +16,7 @@ refused the direct request, or where the last column says so.
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
-| Instagram | profile | Biography, website, category, whether it is a business, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 37 of 38 | not needed | 1.1 s, 1.4 s for 10 posts | Public JSON of its pages |
+| Instagram | profile | Biography, website, category, whether it is a business, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 36 of 40 | not needed | 1.1 s, 1.4 s for 10 posts | Public JSON of its pages |
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 38 of 38 | not needed | 0.7 s | Public JSON of its pages |
 | Instagram | hashtag | The newest posts of up to 36 accounts behind its popular reels, half of them from the last two days. No list of the latest of everybody | 34 of 39 | not needed | 4.3 s | Public JSON of its pages |
 | TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
@@ -39,9 +39,10 @@ refused the direct request, or where the last column says so.
 | Reddit | subreddit | Posts with counts and sometimes members, from an archive: each record names it and says how old its counts are. While Arctic Shift is down, 3 to 25 posts of the last front page the Internet Archive copied, hours to 16 months old. About three communities a minute | 11 of 11, first round 10 | not needed | 4.3 s | Archives. Reddit itself refuses servers and the proxy |
 
 Instagram was measured again on 30 December 2026 with 40 targets per row, once, from a server in
-Germany. The one profile without its number of posts has no embed page. 37 posts were compared with
-another reader at almost the same time: text, time, author and counts were the same on all 37.
-Accounts for adults only, such as those of breweries, ask visitors to log in. Likes are missing
+Germany. Of the four profiles, two are for adults only and ask visitors to log in, one is private, and
+one has no embed page to tell its number of posts. 37 posts were compared with
+another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
+Likes are missing
 where the account hides them.
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
