@@ -91,6 +91,20 @@ fn lacks(record: &mut Record, what: &str) {
     }
 }
 
+/// Takes back what `lacks` said, once it is known from elsewhere.
+fn has(record: &mut Record, what: &str) {
+    if let Some(all) = record
+        .fields
+        .get_mut("missing")
+        .and_then(Value::as_array_mut)
+    {
+        all.retain(|m| m != what);
+        if all.is_empty() {
+            record.fields.remove("missing");
+        }
+    }
+}
+
 /// The start of a text that ends in `…see more`.
 fn preview(said: &str) -> Option<&str> {
     let said = said.trim_end();
@@ -151,10 +165,33 @@ fn inside(html: &str, mark: &str, end: &str) -> String {
     inner.map(|(inner, _)| text(inner)).unwrap_or_default()
 }
 
-/// Nothing is written where nobody reacted.
-fn tally(card: &str, what: &str) -> Value {
-    let said = between(card, &format!("data-num-{what}=\""), "\"");
-    said.and_then(number).unwrap_or(0).into()
+/// How many likes and comments the card names. It leaves out a zero, but only beside the other
+/// number: a card without both does not say. `of_original` is a card that shows the numbers of a
+/// post that was passed on.
+fn tally(post: &mut Record, card: &str, of_original: bool) {
+    let said = ["reactions", "comments"]
+        .map(|what| between(card, &format!("data-num-{what}=\""), "\"").and_then(number));
+    let known = said.iter().any(Option::is_some);
+    for (key, said) in ["likes", "comments"].into_iter().zip(said) {
+        if known {
+            let key = if of_original {
+                format!("original_{key}")
+            } else {
+                key.to_owned()
+            };
+            post.fields.insert(key, said.unwrap_or(0).into());
+        }
+        if of_original || !known {
+            lacks(post, key);
+        }
+    }
+}
+
+/// Whether the numbers beside a post are those of the one that it passes on. A quote without a
+/// word of its own is a post with its own numbers.
+fn borrows(post: &Record) -> bool {
+    let original = post.fields.get("original_author").and_then(Value::as_str);
+    original.is_some_and(|name| !post.text.starts_with(&format!("> {name}: ")))
 }
 
 fn media(card: &str) -> Value {
@@ -220,6 +257,12 @@ fn card(card: &str, owner: Option<(&str, &str)>, full: &str) -> Option<Record> {
         partly = !words(full).starts_with(&words(&start)) || preview(full).is_some();
         said = if partly { start } else { full.to_owned() };
     }
+    // A card of only a video has no place for the text.
+    if said.trim().is_empty() && shared.is_none() {
+        let start = preview(full);
+        partly = start.is_some();
+        said = start.unwrap_or(full).to_owned();
+    }
     let (name, home) = owner.unwrap_or((&writer.0, &writer.1));
     let mut original = (!same(home, &writer.1)).then(|| writer.0.clone());
     if let Some(shared) = shared {
@@ -258,13 +301,13 @@ fn card(card: &str, owner: Option<(&str, &str)>, full: &str) -> Option<Record> {
                 "original_url",
                 shown.map(|s| format!("{SITE}/feed/update/{s}")).into(),
             ),
-            ("likes", tally(card, "reactions")),
-            ("comments", tally(card, "comments")),
             ("media", media(card)),
             ("images", images(card).into()),
         ]),
         ..Record::default()
     };
+    let of_original = borrows(&post);
+    tally(&mut post, card, of_original);
     if partly {
         lacks(&mut post, "text");
     }
@@ -344,13 +387,13 @@ fn activity(html: &str, name: &str, home: &str) -> Vec<Record> {
                 ("author_url", home.into()),
                 ("handle", handle(home).into()),
                 ("original_author", original.into()),
-                ("likes", tally(link, "reactions")),
-                ("comments", tally(link, "comments")),
                 ("media", media(link)),
             ]),
             url,
             ..Record::default()
         };
+        let of_original = borrows(&post);
+        tally(&mut post, link, of_original);
         if partly {
             lacks(&mut post, "text");
         }
@@ -443,6 +486,7 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
     ] {
         if known.is_u64() && own.fields.get(key).is_none_or(|n| *n == 0) {
             own.fields.insert(key.into(), known);
+            has(&mut own, key);
         }
     }
     // The data of a repost has the time at which it was passed on.
@@ -467,9 +511,9 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
         said
     });
     let mut out: Vec<_> = std::iter::once(own).chain(comments).collect();
-    out[0].cut = p["commentCount"]
-        .as_u64()
-        .is_some_and(|n| n >= out.len() as u64);
+    // From the data, or else from the card.
+    let told = out[0].fields.get("comments").and_then(Value::as_u64);
+    out[0].cut = told.is_some_and(|n| n >= out.len() as u64);
     out
 }
 
@@ -733,7 +777,7 @@ async fn more(html: &str, limit: usize, known: &mut Vec<Record>, end: Instant, h
 /// What only the rarer design tells of a post.
 fn complete(post: &mut Record, counts: &Counts) {
     // The page of a repost counts for the original.
-    let repost = post.fields.get("kind").is_some_and(|k| k == "repost");
+    let repost = borrows(post);
     let key = if repost { "original_shares" } else { "shares" };
     if let Some(shares) = counts.shares {
         post.fields.insert(key.into(), shares.into());
@@ -777,20 +821,24 @@ impl LinkedIn {
             let Some(mut own) = own else {
                 return Err(html.err().unwrap_or_else(hidden));
             };
-            own.cut = own.fields["comments"].as_u64() > Some(shown.len() as u64);
+            own.cut = own.fields.get("comments").and_then(Value::as_u64) > Some(shown.len() as u64);
             found.push(own);
             found.extend(shown.into_iter().map(|c| c.record(&link)));
         }
         let app = app.ok().and_then(Result::ok);
         let counts = app.as_deref().map(counts).unwrap_or_default();
         complete(&mut found[0], &counts);
+        // Two in one second by one person cannot be told apart, neither here nor there.
+        let who = |c: &Record| (c.fields.get("author").cloned(), c.published_date.clone());
+        let all: Vec<_> = found.iter().skip(1).map(who).collect();
         for comment in found.iter_mut().skip(1) {
+            let me = who(comment);
+            let alone = all.iter().filter(|c| **c == me).count() == 1;
             let by = comment.fields.get("author").and_then(Value::as_str);
             let mut same = ids
                 .iter()
                 .filter(|(who, at, _)| Some(&**who) == by && *at == comment.published_date);
-            // Two in one second by one person cannot be told apart.
-            let id = same.next().filter(|_| same.next().is_none());
+            let id = same.next().filter(|_| alone && same.next().is_none());
             match id.and_then(|(_, _, id)| counts.replies.get(id)) {
                 Some(&n) => drop(comment.fields.insert("replies".into(), n.into())),
                 None => lacks(comment, "replies"),

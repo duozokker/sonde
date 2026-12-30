@@ -499,8 +499,25 @@ fn a_repost_does_not_pass_for_the_original() {
         Some("2026-12-26T13:00:01Z")
     );
     complete(&mut listed, &counts());
-    assert_eq!(listed.fields["missing"], json!(["shares"]));
+    assert_eq!(
+        listed.fields["missing"],
+        json!(["likes", "comments", "shares"])
+    );
     assert_eq!(listed.fields["original_shares"], 1315);
+    assert_eq!(
+        (
+            &listed.fields["original_likes"],
+            &listed.fields["original_comments"]
+        ),
+        (&json!(136), &json!(27))
+    );
+    assert!(!listed.fields.contains_key("likes") && !listed.fields.contains_key("comments"));
+    // Who quotes without a word has numbers of their own.
+    let quote = &records(COMPANY)[4].fields;
+    assert_eq!(
+        (&quote["kind"], &quote["likes"]),
+        (&json!("repost"), &json!(2))
+    );
     // Its own page shows the original, so the time and the count are those of that.
     let mut own = records(&passed_on(POST)).remove(0);
     assert_eq!(own.published_date, born("7540441598204186624"));
@@ -523,7 +540,11 @@ fn a_repost_does_not_pass_for_the_original() {
     // The address on the page of a person is the original's, so nobody knows when.
     let person = records(include_str!("../fixtures/linkedin_person.html"));
     assert_eq!(person[3].published_date, None);
-    assert_eq!(person[3].fields["missing"], json!(["published_date"]));
+    assert_eq!(
+        person[3].fields["missing"],
+        json!(["likes", "comments", "published_date"])
+    );
+    assert_eq!(person[3].fields["original_likes"], 8404);
 }
 
 #[test]
@@ -582,11 +603,11 @@ async fn what_comes_late_does_not_cost_the_list() {
         let got = read(url, Some(20), &Script(site, late)).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(15));
         assert!(got.len() >= 5);
-        assert!(
-            got[1..]
-                .iter()
-                .all(|p| p.fields["missing"] == json!(["shares"]))
-        );
+        let unsaid = |p: &Record| {
+            let all = p.fields["missing"].as_array().unwrap();
+            all.contains(&json!("shares"))
+        };
+        assert!(got[1..].iter().all(unsaid));
     }
 }
 
@@ -623,5 +644,64 @@ impl Fetcher for Two {
     }
     fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
         ChallengeVerdict::default()
+    }
+}
+
+#[test]
+fn a_video_without_a_text_on_its_card_has_that_of_the_data() {
+    let shown = "<p class=\"whitespace-pre-wrap\" \
+                 data-test-id=\"main-feed-activity-card__commentary\">An invented post.</p>";
+    assert!(POST.contains(shown));
+    for card in ["", &shown.replace("An invented post.", " ")] {
+        let own = records(&POST.replace(shown, card)).remove(0);
+        assert_eq!(own.text, "An invented post.");
+        assert_eq!(own.fields["media"][0]["type"], "video");
+        assert!(!own.fields.contains_key("missing"));
+    }
+}
+
+#[test]
+fn the_card_knows_of_more_comments_than_the_data() {
+    let count = "\"commentCount\": 27,";
+    assert!(POST.contains(count));
+    let own = records(&POST.replace(count, "")).remove(0);
+    assert_eq!((&own.fields["comments"], own.cut), (&json!(27), true));
+}
+
+#[test]
+fn a_card_leaves_out_a_zero_only_beside_the_other_number() {
+    let first = |html: &str| records(html).remove(1).fields;
+    let (likes, comments) = ("data-num-reactions=\"136\"", "data-num-comments=\"27\"");
+    assert!(COMPANY.contains(likes) && COMPANY.contains(comments));
+    let liked = COMPANY.replacen(comments, "", 1);
+    let got = first(&liked);
+    assert_eq!((&got["likes"], &got["comments"]), (&json!(136), &json!(0)));
+    assert!(!got.contains_key("missing"));
+    let got = first(&liked.replacen(likes, "", 1));
+    assert_eq!(got["missing"], json!(["likes", "comments"]));
+    assert!(!got.contains_key("likes") && !got.contains_key("comments"));
+}
+
+#[tokio::test]
+async fn two_comments_of_one_second_share_no_count() {
+    // The data has the comment twice, the page shows it once.
+    let start = POST.find("\"comment\": [").unwrap() + "\"comment\": [".len();
+    let end = start
+        + POST[start..]
+            .find("},\n  {\n   \"@type\": \"Comment\"")
+            .unwrap()
+        + 2;
+    let one = &POST[start..end];
+    assert!(one.contains("Ada Example"));
+    let twice = format!("{}{one}{}", &POST[..start], &POST[start..]);
+    let reader = LinkedIn::default();
+    for (design, cookie) in [(Design::Classic, "classic"), (Design::App, "app")] {
+        reader.visitors.keep(design, cookie).await;
+    }
+    let got = reader.read(&post_url(), None, &Two(twice)).await.unwrap();
+    assert_eq!(got.len(), 4);
+    for comment in &got[1..3] {
+        assert_eq!(comment.fields["author"], "Ada Example");
+        assert_eq!(comment.fields["missing"], json!(["replies"]));
     }
 }

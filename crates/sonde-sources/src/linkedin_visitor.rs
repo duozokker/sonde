@@ -191,20 +191,11 @@ pub(crate) fn counts(html: &str) -> Counts {
     let live = own.is_some_and(|own| own.contains("id=\"liveVideoUpdate"));
     let live = live.then(|| LIVE.captures(&state)).flatten();
     let known = SHARES.captures_iter(&state);
-    let known = known.filter_map(|c| c[1].parse::<u64>().ok());
-    let shares = shown.and_then(|shown| {
-        // `12K` is one of the known ones, rounded.
-        let slack = match shown.chars().last()? {
-            'K' => 500,
-            'M' => 500_000,
-            _ => 0,
-        };
-        let shown = number(shown)?;
-        let mut fits = known.filter(|n| n.abs_diff(shown) <= slack);
-        let first = fits.next()?;
-        // Of two that it may be, neither is.
-        fits.all(|n| n == first).then_some(first)
-    });
+    let mut known = known.filter_map(|c| c[1].parse::<u64>().ok());
+    // The button writes `1,314` in full. Should it ever say `1.3K`, the exact count could be that
+    // of any post on the page.
+    let shown = shown.filter(|shown| !shown.ends_with(['K', 'M']));
+    let shares = shown.and_then(number).filter(|n| known.any(|k| k == *n));
     let own: HashSet<&str> = OWN
         .captures_iter(&state)
         .map(|c| c.extract::<1>().1[0])
@@ -235,12 +226,13 @@ mod tests {
             HashMap::from([("7542574975000000001".to_owned(), 11)])
         );
         let shown = |text: &str| counts(&app.replace("1,314", text)).shares;
-        assert_eq!(shown("1.3K"), Some(1314));
+        assert_eq!(shown("1.3K"), None);
+        // Not even when a number of another post would round to it.
         let of_another = "\"intValue\":2}";
         assert!(app.contains(of_another));
-        let two = app.replacen(of_another, "\"intValue\":1290}", 1);
-        assert_eq!(counts(&two.replace("1,314", "1.3K")).shares, None);
-        assert_eq!(counts(&two).shares, Some(1314));
+        let near = app.replacen(of_another, "\"intValue\":1100}", 1);
+        assert_eq!(counts(&near.replace("1,314", "1.3K")).shares, None);
+        assert_eq!(counts(&near).shares, Some(1314));
         // Two numbers that disagree are no answer.
         assert_eq!(shown("77"), None);
         assert_eq!(counts(&app.replace("Repost", "Other")).shares, None);

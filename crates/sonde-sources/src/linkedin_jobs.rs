@@ -17,7 +17,7 @@ const HINTS: &str = "https://www.linkedin.com/jobs-guest/api/typeaheadHits";
 const PER_PAGE: usize = 10;
 /// Jobs of a list whose own pages are read at once.
 const AT_ONCE: usize = 5;
-/// The jobs' own pages end then, so that a slow one costs only its text. A source has 20 s.
+/// A whole search ends then, with what it has: a slow page costs only itself. A source has 20 s.
 const BUDGET: Duration = Duration::from_secs(14);
 
 pub(crate) struct LinkedInJobs;
@@ -181,13 +181,14 @@ async fn at_once(query: &[(String, String)], http: &dyn Fetcher) -> Option<Vec<R
     (!found.is_empty() || html.contains("no-results")).then_some(found)
 }
 
-/// The jobs, and whether LinkedIn refused a later page of them.
+/// The jobs, and whether a later page of them did not come.
 async fn pages(
     query: &[(String, String)],
     limit: usize,
+    end: Instant,
     http: &dyn Fetcher,
 ) -> SondeResult<(Vec<Record>, bool)> {
-    if let Some(found) = at_once(query, http).await {
+    if let Ok(Some(found)) = timeout_at(end, at_once(query, http)).await {
         return Ok((found, false));
     }
     let mut found: Vec<Record> = Vec::new();
@@ -195,10 +196,11 @@ async fn pages(
         let start = found.len().to_string();
         let mut page: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
         page.push(("start", &start));
-        let page = match board(http, &page).await {
-            Err(e) if found.is_empty() => return Err(e),
-            Err(_) => return Ok((found, true)),
-            Ok(page) => page,
+        let page = match timeout_at(end, board(http, &page)).await {
+            Ok(Ok(page)) => page,
+            _ if !found.is_empty() => return Ok((found, true)),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(SondeError::timeout("linkedin_jobs", 14_000)),
         };
         let full = page.len() >= PER_PAGE;
         found.extend(page);
@@ -261,21 +263,33 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
     }
     let place = value("location").map(|(_, place)| place.clone());
     query.extend(value("location").cloned());
-    let (mut found, mut short) = pages(&query, limit, http).await?;
+    let (mut found, mut short) = pages(&query, limit, end, http).await?;
     if let Some(place) = place.filter(|_| value("geoId").is_none()) {
         // LinkedIn guesses what a place is: it finds nothing in Amsterdam, and for München
         // jobs in Nuremberg. Its search field knows both, the second under another name.
-        let hit = hint("GEO", &place, http).await.ok().flatten();
+        let hit = timeout_at(end, hint("GEO", &place, http)).await;
         let town = place
             .split(',')
             .next()
             .unwrap_or_default()
             .trim()
             .to_lowercase();
+        let hit = match hit {
+            Ok(Ok(hit)) => hit,
+            // Nobody said which town it was, so the jobs have to.
+            _ => {
+                let there = |job: &Record| {
+                    let place = job.fields.get("location").and_then(|l| l.as_str());
+                    place.is_some_and(|l| l.to_lowercase().contains(&town))
+                };
+                short |= !found.iter().any(there);
+                None
+            }
+        };
         let hit = hit.filter(|(_, name)| found.is_empty() || !name.to_lowercase().contains(&town));
         if let Some((id, _)) = hit {
             query.push(("geoId".into(), id));
-            match pages(&query, limit, http).await {
+            match pages(&query, limit, end, http).await {
                 Ok(there) => (found, short) = there,
                 Err(e) if found.is_empty() => return Err(e),
                 // Better the first answer than none, but it may be of another town.
@@ -409,6 +423,37 @@ mod tests {
             Some("4000000001")
         );
         assert_eq!(id("https://www.linkedin.com/company/x"), None);
+    }
+
+    /// Every answer takes 7 s.
+    struct Slow(Board);
+
+    #[async_trait]
+    impl Fetcher for Slow {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            self.0.fetch(req).await
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_second_try_keeps_the_first_jobs() {
+        let slow = Slow(Board(std::sync::Mutex::default()));
+        let url = "https://www.linkedin.com/jobs/search?keywords=clerk&location=M%C3%BCnchen";
+        let start = Instant::now();
+        let url = Url::parse(url).unwrap();
+        let got = LinkedInJobs.read(&url, Some(5), &slow).await.unwrap();
+        assert!(
+            start.elapsed() <= Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!((got.len(), got[0].cut), (3, true));
+        assert_eq!(got[0].fields["missing"], serde_json::json!(["jobs"]));
+        assert_eq!(got[1].fields["missing"], serde_json::json!(["text"]));
     }
 
     /// The board knows Munich by its number only, and nothing of a town called Nowhere.
