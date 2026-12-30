@@ -293,6 +293,82 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
     }
 }
 
+/// Finds 40 posts at a site and shows those whose number `.1` has.
+struct Some40(&'static str, fn(usize) -> bool, Arc<AtomicUsize>);
+
+#[async_trait]
+impl Source for Some40 {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn reads(&self, _: &Url) -> bool {
+        true
+    }
+    async fn read(&self, url: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+        self.2.fetch_add(1, Relaxed);
+        let number = url.path().rsplit('/').next().unwrap().parse().unwrap();
+        if !(self.1)(number) {
+            return Err(SondeError::new(ErrorCode::UpstreamFailed, "403"));
+        }
+        Ok(vec![Record {
+            topic: SearchTopic::Post,
+            published_date: Some("2026-12-01T10:00:00Z".into()),
+            text: "an example".into(),
+            ..record(url.as_str(), ("author", "Kim"))
+        }])
+    }
+}
+
+#[async_trait]
+impl SearchEngine for Some40 {
+    fn name(&self) -> &str {
+        "web"
+    }
+    async fn search(&self, _: &SearchRequest) -> SondeResult<SearchResponse> {
+        let (site, path) = match self.0 {
+            "x" => ("x.com", "a/status"),
+            _ => ("www.reddit.com", "r/a/comments"),
+        };
+        let hit = |n| SearchHit {
+            url: format!("https://{site}/{path}/{n}"),
+            snippet: "an example".into(),
+            ..SearchHit::default()
+        };
+        Ok(SearchResponse {
+            results: (0..40).map(hit).collect(),
+            engines_used: vec!["tonline".into()],
+            ..SearchResponse::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn others_take_the_place_of_posts_that_x_withholds() {
+    // Which posts can be read, how many of the ten found are whole, and how many are read for it.
+    let few: fn(usize) -> bool = |n| n != 1 && n != 4;
+    let most: fn(usize) -> bool = |n| n < 4;
+    for (site, name, shows, whole, reads) in [
+        ("x.com", "x", few, 10, 12),
+        ("x.com", "x", most, 4, 20),
+        ("reddit.com", "reddit", few, 8, 10),
+    ] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut s = sources(Vec::new());
+        s.list = vec![Box::new(Some40(name, shows, asked.clone()))];
+        s.web = Arc::new(Some40(name, shows, asked.clone()));
+        let mut req = SearchRequest::new("example");
+        (req.topic, req.max_results) = (SearchTopic::Post, 10);
+        req.include_domains = vec![site.into()];
+        let got = s.search(&req).await.unwrap();
+        // As many as before, and those without their text still say so.
+        assert_eq!(got.results.len(), 10);
+        let cut = |h: &&SearchHit| h.fields.get("missing") == Some(&json!(["text"]));
+        assert_eq!(got.results.iter().filter(cut).count(), 10 - whole, "{name}");
+        assert_eq!(got.engines_failed[0].error.code, ErrorCode::LoginRequired);
+        assert_eq!(asked.load(Relaxed), reads, "{name}");
+    }
+}
+
 #[test]
 fn only_the_sites_asked_for_are_asked() {
     let all = sources(Vec::new());

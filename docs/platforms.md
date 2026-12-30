@@ -201,7 +201,8 @@ next to the `login_required` that every such list carries.
 X lets a visitor read about 500 posts in 15 minutes, which is some 20 to 25 searches for 25 posts.
 After that posts come from its embed page: without counts, and long ones cut. `missing` names both.
 
-A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
+A post that could not be read keeps the excerpt of the result page, and `missing` names `text`. On
+X, which shows some posts to nobody without an account, others take its place if there are enough.
 `published_after` leaves out what does not prove that it is newer: posts without a date, and those
 of the same day whose hour is unknown.
 

@@ -54,6 +54,7 @@ use sonde_proto::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -327,10 +328,10 @@ impl Sources {
             match read {
                 Ok(Ok(records)) => {
                     let post = records.into_iter().next()?;
-                    Some(by_web::whole(Some(post), hit, &url))
+                    Some((by_web::whole(Some(post), hit, &url), true))
                 }
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
-                _ => Some(by_web::whole(None, hit, &url)),
+                _ => Some((by_web::whole(None, hit, &url), false)),
             }
         };
         let posts = stream::iter(posts).map(read).buffered(READERS);
@@ -339,9 +340,26 @@ impl Sources {
                 && is_new_enough(&found.0, req)
                 && (!ranked || by_web::fits(found, req))
         };
-        let posts = posts.filter_map(|found| async { found.filter(fits) });
-        let posts = posts.map(|(post, _)| post).take(req.max_results);
-        let mut posts: Vec<_> = posts.collect().await;
+        let posts = posts.filter_map(|found| async { found.filter(|(found, _)| fits(found)) });
+        let mut posts = pin!(posts);
+        // X shows some posts to nobody without an account. Others take their place, unless it
+        // withholds so many that it is us whom it refuses.
+        let spare = if name == "x" { READERS } else { 0 };
+        let (mut found, mut shown) = (Vec::new(), 0);
+        while shown < req.max_results
+            && found.len() < req.max_results.saturating_add(spare)
+            && let Some(((post, _), read)) = posts.next().await
+        {
+            shown += usize::from(read);
+            found.push((post, read));
+        }
+        let mut withheld = req.max_results.saturating_sub(shown);
+        found.retain(|(_, read)| {
+            let kept = *read || withheld > 0;
+            withheld -= usize::from(kept && !read);
+            kept
+        });
+        let mut posts: Vec<_> = found.into_iter().map(|(post, _)| post).collect();
         let mut gaps = vec![
             SondeError::new(
                 ErrorCode::LoginRequired,

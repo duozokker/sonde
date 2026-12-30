@@ -7,11 +7,11 @@
 //! still comes from the official endpoint for embedding, without counts.
 
 use crate::embedded::{date, find, first, headline, host, path, prose, unix, upstream};
-use crate::web::{api as json, between, fields, text as str_at, with_query as link};
+use crate::web::{between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive, SondeError,
-    SondeResult, Source, Url, async_trait,
+    BrowserProfile, DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
+    SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::time::Duration;
 use tokio::{sync::Mutex, time::timeout};
@@ -635,7 +635,11 @@ impl Source for X {
         }
         let post = format!("https://x.com/{who}/status/{id}");
         let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
-        let answer = json(http, link("https://publish.x.com/oembed", &query)?).await?;
+        let mut req = FetchRequest::new(link("https://publish.x.com/oembed", &query)?);
+        req.profile = BrowserProfile::Raw;
+        // It refuses posts that X shows to nobody without an account.
+        req.no_fallback = true;
+        let answer = crate::web::json(http, req).await?;
         Ok(vec![embedded(&answer)?])
     }
 }
@@ -644,7 +648,7 @@ impl Source for X {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use sonde_proto::{Bytes, ChallengeVerdict, FetchResponse, HeaderList};
+    use sonde_proto::{Bytes, ChallengeVerdict, ErrorCode, FetchResponse, HeaderList};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     fn at(url: &str) -> Url {
@@ -997,6 +1001,59 @@ mod tests {
                 assert_eq!(got[0].fields["likes"], 7);
             }
             assert_eq!(*http.asked.lock().unwrap(), want);
+        }
+    }
+
+    /// Shows no post, and its embed page has this status.
+    struct Withheld {
+        embed: u16,
+        asked: std::sync::Mutex<Vec<FetchRequest>>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Withheld {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            self.asked.lock().unwrap().push(req.clone());
+            let embed = req.url.host_str() == Some("publish.x.com");
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: if embed { self.embed } else { 200 },
+                headers: HeaderList::default(),
+                body: Bytes::from(r#"{"guest_token":"1"}"#),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_embed_page_is_asked_once_and_through_no_proxy() {
+        let url = at("https://x.com/bob/status/6");
+        for (embed, want) in [
+            (403, ErrorCode::UpstreamFailed),
+            (429, ErrorCode::RateLimited),
+        ] {
+            for limit in [Some(0), None] {
+                let http = Withheld {
+                    embed,
+                    asked: Default::default(),
+                };
+                let got = X::default().read(&url, limit, &http).await;
+                assert_eq!(got.unwrap_err().code, want);
+                let asked = http.asked.lock().unwrap();
+                let embeds = asked
+                    .iter()
+                    .filter(|r| r.url.host_str() == Some("publish.x.com"));
+                let embeds: Vec<_> = embeds
+                    .map(|r| (r.no_fallback, r.via_fallback, r.profile))
+                    .collect();
+                assert_eq!(embeds, [(true, false, BrowserProfile::Raw)]);
+            }
         }
     }
 
