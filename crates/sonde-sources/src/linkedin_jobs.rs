@@ -175,15 +175,23 @@ async fn pages(
 
 async fn details(job: Record, http: &dyn Fetcher) -> Record {
     let id = job.url.rsplit('/').next().unwrap_or_default().to_owned();
-    let page = async { web::page(http, web::url(&format!("{GUEST}/jobPosting/{id}"))?).await };
-    let Ok(page) = page.await else {
+    // The same job at two addresses. A refusal may come as a page without one.
+    let mut more = None;
+    for url in [format!("{GUEST}/jobPosting/{id}"), job.url.clone()] {
+        let page = async { web::page(http, web::url(&url)?).await }.await;
+        let read = page.map(|page| posting(&String::from_utf8_lossy(&page.body), &id));
+        more = read.ok().filter(|job| !job.title.is_empty());
+        if more.is_some() {
+            break;
+        }
+    }
+    let Some(more) = more else {
         let missing = [("missing", serde_json::json!(["text"]))];
         return Record {
             fields: job.fields.into_iter().chain(web::fields(missing)).collect(),
             ..job
         };
     };
-    let more = posting(&String::from_utf8_lossy(&page.body), &id);
     let mut fields = more.fields;
     fields.extend(job.fields);
     Record {
@@ -367,13 +375,15 @@ mod tests {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
             let url = req.url.to_string();
             self.0.lock().unwrap().push(url.clone());
+            let busy = self.0.lock().unwrap()[0].contains("keywords=busy");
             let two = include_str!("../fixtures/linkedin_jobs.html").to_owned();
             let (status, body) = match &*url {
                 u if u.contains("query=Muster") => (200, r#"[{"id":"7","displayName":"Muster & Partner"},{"id":"8","displayName":"muster"}]"#.to_owned()),
                 u if u.contains("query=M%C3%BCnchen") => (200, r#"[{"id":"9","displayName":"Munich, Bavaria, Germany"}]"#.to_owned()),
                 u if u.contains("typeahead") => (200, "[]".to_owned()),
                 u if u.contains("4000000002") => (500, String::new()),
-                u if u.contains("jobPosting/") => (200, include_str!("../fixtures/linkedin_job.html").to_owned()),
+                u if u.contains("jobPosting/") && busy => (200, String::new()),
+                u if u.contains("jobPosting/") || u.contains("/jobs/view/") => (200, include_str!("../fixtures/linkedin_job.html").to_owned()),
                 u if u.contains("Nowhere") => (200, "<section class=\"no-results\">".to_owned()),
                 u if u.contains("keywords=empty") && u.starts_with(SEARCH) => (200, String::new()),
                 u if u.contains("keywords=many") && u.starts_with(SEARCH) => (500, String::new()),
@@ -440,6 +450,9 @@ mod tests {
         let short = serde_json::json!(["jobs"]);
         let (got, _) = asked("keywords=busy&location=M%C3%BCnchen").await;
         assert_eq!((got.len(), &got[0].fields["missing"]), (3, &short));
+        // Its other address had the job.
+        assert_eq!(got[1].fields["seniority"], "Entry level");
+        assert!(!got[1].fields.contains_key("missing"));
         let (got, _) = asked_for("keywords=many", 20).await;
         assert_eq!((got.len(), &got[0].fields["missing"]), (11, &short));
         let (got, _) = asked("keywords=empty").await;
