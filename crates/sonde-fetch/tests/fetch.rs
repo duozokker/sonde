@@ -905,6 +905,7 @@ async fn what_is_refused_to_everybody_is_not_asked_for_through_a_proxy() {
         "/refused" => Reply::new(403, "no"),
         "/down" => Reply::new(503, "no"),
         "/visitor" => Reply::new(403, "no"),
+        "/away" => Reply::redirect(302, "/challenge"),
         _ => Reply::new(429, ""),
     })
     .await;
@@ -920,6 +921,10 @@ async fn what_is_refused_to_everybody_is_not_asked_for_through_a_proxy() {
     };
     assert_eq!(ask("/refused", true).await.unwrap().status, 403);
     assert_eq!(ask("/down", true).await.unwrap().status, 503);
+    let mut away = FetchRequest::new(site.url_for("a.test", "/away"));
+    (away.no_fallback, away.max_redirects) = (true, 0);
+    assert_eq!(fetcher.fetch(away).await.unwrap().status, 302);
+    assert_eq!(site.seen().len(), 3, "a redirect is not followed");
     assert!(proxy.seen().is_empty());
     // Not even when others are asked for the site.
     assert_eq!(ask("/visitor", false).await.unwrap().body, "in");

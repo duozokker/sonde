@@ -625,13 +625,18 @@ impl Source for X {
             Page::Profile(name) => return self.profile(name, limit, http).await,
             Page::Post { who, id } => (who, id),
         };
-        if limit == Some(0)
-            && let Ok(post) = self.alone(id, http).await
-        {
-            return Ok(vec![post]);
+        // X counts each of its addresses apart. When one has enough of us, none is asked further.
+        let limited = |e: &SondeError| e.code == ErrorCode::RateLimited;
+        if limit == Some(0) {
+            match self.alone(id, http).await {
+                Ok(post) => return Ok(vec![post]),
+                Err(e) if limited(&e) => return Err(e),
+                Err(_) => {}
+            }
         }
-        if let Ok(found) = self.thread(id, http).await {
-            return Ok(found);
+        match self.thread(id, http).await {
+            Err(e) if !limited(&e) => {}
+            read => return read,
         }
         let post = format!("https://x.com/{who}/status/{id}");
         let query = [("url", post.as_str()), ("omit_script", "1"), ("dnt", "1")];
@@ -639,14 +644,7 @@ impl Source for X {
         req.profile = BrowserProfile::Raw;
         // Asked once: what it refuses, X shows to nobody without an account.
         (req.no_fallback, req.max_redirects) = (true, 0);
-        let got = http.fetch(req).await?;
-        if matches!(got.status, 300..400 | 403) && !got.challenge.is_wall() {
-            return Err(SondeError::new(
-                ErrorCode::Forbidden,
-                "X withholds this post",
-            ));
-        }
-        let answer = crate::web::parse(&crate::web::good(got)?.body)?;
+        let answer = crate::web::json(http, req).await?;
         Ok(vec![embedded(&answer)?])
     }
 }
@@ -995,7 +993,7 @@ mod tests {
         let url = at("https://x.com/bob/status/6");
         for (spent, want) in [
             (false, &["token", "alone", "alone"][..]),
-            (true, &["token", "alone", "thread", "alone", "thread"]),
+            (true, &["token", "alone", "alone"]),
         ] {
             let http = Alone {
                 spent,
@@ -1003,7 +1001,12 @@ mod tests {
             };
             let x = X::default();
             for _ in 0..2 {
-                let got = x.read(&url, Some(0), &http).await.unwrap();
+                let got = x.read(&url, Some(0), &http).await;
+                if spent {
+                    assert_eq!(got.unwrap_err().code, ErrorCode::RateLimited);
+                    continue;
+                }
+                let got = got.unwrap();
                 assert_eq!((got.len(), &*got[0].url), (1, url.as_str()));
                 assert_eq!(got[0].fields["likes"], 7);
             }
@@ -1011,22 +1014,30 @@ mod tests {
         }
     }
 
-    /// Shows no post, and its embed page has this status, or a wall in front of it.
-    struct Withheld {
-        embed: u16,
+    /// Shows no post. Its addresses for one alone, for a thread and for the embed page have these
+    /// statuses, and the last may have a wall in front.
+    struct Shut {
+        status: [u16; 3],
         wall: ChallengeKind,
         asked: std::sync::Mutex<Vec<FetchRequest>>,
     }
 
     #[async_trait]
-    impl Fetcher for Withheld {
+    impl Fetcher for Shut {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-            self.asked.lock().unwrap().push(req.clone());
-            let embed = req.url.host_str() == Some("publish.x.com");
+            let url = req.url.to_string();
+            let embed = url.contains("publish.x.com");
+            let status = match () {
+                () if url.contains("activate") => 200,
+                () if embed => self.status[2],
+                () if url.contains("TweetDetail") => self.status[1],
+                () => self.status[0],
+            };
+            self.asked.lock().unwrap().push(req);
             Ok(FetchResponse {
-                final_url: req.url,
-                status: if embed { self.embed } else { 200 },
-                headers: HeaderList::default(),
+                final_url: at(&url),
+                status,
+                headers: [("retry-after", "77")].into_iter().collect(),
                 body: Bytes::from(r#"{"guest_token":"1"}"#),
                 truncated: false,
                 redirects: Vec::new(),
@@ -1047,34 +1058,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_embed_page_is_asked_once_and_through_no_proxy() {
-        let url = at("https://x.com/bob/status/6");
+    async fn no_address_is_asked_after_one_that_has_enough() {
+        use ErrorCode::{ChallengeBlocked, RateLimited, UpstreamFailed};
         let (open, wall) = (ChallengeKind::None, ChallengeKind::CloudflareTurnstile);
-        for (embed, wall, want) in [
-            (403, open, ErrorCode::Forbidden),
-            (302, open, ErrorCode::Forbidden),
-            (404, open, ErrorCode::NotFound),
-            // These are about us and not about the post.
-            (403, wall, ErrorCode::ChallengeBlocked),
-            (429, open, ErrorCode::RateLimited),
-            (503, open, ErrorCode::UpstreamFailed),
+        // The guest token is asked for first.
+        for (status, wall, want, asked) in [
+            ([429, 200, 200], open, RateLimited, 2),
+            ([200, 429, 200], open, RateLimited, 3),
+            ([200, 200, 429], open, RateLimited, 4),
+            ([200, 200, 403], open, UpstreamFailed, 4),
+            ([200, 200, 302], open, UpstreamFailed, 4),
+            ([200, 200, 403], wall, ChallengeBlocked, 4),
         ] {
-            for limit in [Some(0), None] {
-                let http = Withheld {
-                    embed,
-                    wall,
-                    asked: Default::default(),
-                };
-                let got = X::default().read(&url, limit, &http).await;
-                assert_eq!(got.unwrap_err().code, want);
-                let asked = http.asked.lock().unwrap();
-                let embeds = asked
-                    .iter()
-                    .filter(|r| r.url.host_str() == Some("publish.x.com"));
-                let embeds: Vec<_> = embeds
-                    .map(|r| (r.no_fallback, r.max_redirects, r.profile))
-                    .collect();
-                assert_eq!(embeds, [(true, 0, BrowserProfile::Raw)]);
+            let http = Shut {
+                status,
+                wall,
+                asked: Default::default(),
+            };
+            let url = at("https://x.com/bob/status/6");
+            let got = X::default().read(&url, Some(0), &http).await.unwrap_err();
+            assert_eq!(got.code, want, "{status:?}");
+            let wait = (want == RateLimited).then_some(77_000);
+            assert_eq!(got.retry_after_ms, wait, "{status:?}");
+            let all = http.asked.lock().unwrap();
+            assert_eq!(all.len(), asked, "{status:?}");
+            if let Some(embed) = all.get(3) {
+                assert_eq!(embed.url.host_str(), Some("publish.x.com"));
+                let how = (embed.no_fallback, embed.max_redirects, embed.profile);
+                assert_eq!(how, (true, 0, BrowserProfile::Raw));
             }
         }
     }

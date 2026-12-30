@@ -45,7 +45,7 @@ mod youtube;
 
 pub use email::email;
 
-use futures_util::{StreamExt as _, future::join_all, stream::FuturesOrdered};
+use futures_util::{StreamExt as _, future::join_all, stream};
 use serde_json::{Value, json};
 use sonde_proto::{
     Citation, DateTime, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit,
@@ -54,7 +54,7 @@ use sonde_proto::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -133,7 +133,7 @@ impl Sources {
 
     /// The name of the source and what it found: the page, then at most `limit` of what it
     /// lists. `None` when no source knows the site or the one that does failed. An error only
-    /// when the platform says that there is no such page.
+    /// when the platform says that there is no such page, or X that it was asked too often.
     pub async fn read(
         &self,
         url: &Url,
@@ -149,6 +149,8 @@ impl Sources {
                 Ok(Some((source.name(), records)))
             }
             Ok(Err(e)) if e.code == ErrorCode::NotFound && SURE.contains(&source.name()) => Err(e),
+            // Its page is at another host than its API, which would not hold it back.
+            Ok(Err(e)) if e.code == ErrorCode::RateLimited && source.name() == "x" => Err(e),
             Ok(Err(e)) => {
                 tracing::debug!(source = source.name(), code = %e.code, "falling back to the page");
                 Ok(None)
@@ -320,74 +322,48 @@ impl Sources {
         let mut posts = by_web::candidates(lists, req, now);
         // The rest fits even less.
         posts.truncate(req.max_results.saturating_mul(3));
+        let limited = OnceLock::new();
+        let enough = &limited;
         let read = |(url, hit): (Url, SearchHit)| async move {
+            // A site that has enough of us is asked for no other post, whichever read it told.
+            if enough.get().is_some() {
+                return Some(by_web::whole(None, hit, &url));
+            }
             // The post alone, not what others say about it.
             let read = source.read(&url, ranked.then_some(0), &*self.http);
             let read = timeout(READING, read).await;
+            if let Ok(Err(e)) = &read
+                && e.code == ErrorCode::RateLimited
+            {
+                enough.get_or_init(|| e.clone());
+            }
             match read {
                 Ok(Ok(records)) => {
                     let post = records.into_iter().next()?;
-                    Some((by_web::whole(Some(post), hit, &url), None))
+                    Some(by_web::whole(Some(post), hit, &url))
                 }
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
-                Ok(Err(e)) => Some((by_web::whole(None, hit, &url), Some(e.code))),
-                Err(_) => Some((by_web::whole(None, hit, &url), Some(ErrorCode::Timeout))),
+                _ => Some(by_web::whole(None, hit, &url)),
             }
         };
+        let posts = stream::iter(posts).map(read).buffered(READERS);
         let fits = |found: &by_web::Found| {
             found.0.topic == SearchTopic::Post
                 && is_new_enough(&found.0, req)
                 && (!ranked || by_web::fits(found, req))
         };
-        let mut waiting = posts.into_iter();
-        let mut reading = FuturesOrdered::new();
-        // No more are started than a list without gaps takes, which reads ahead.
-        let mut starts = req.max_results.saturating_add(READERS - 1);
-        let (mut found, mut full, mut limited) = (Vec::new(), 0, false);
-        while full < req.max_results {
-            while reading.len() < READERS
-                && starts > 0
-                && let Some(next) = waiting.next()
-            {
-                starts -= 1;
-                reading.push_back(read(next));
-            }
-            let Some(next) = reading.next().await else {
-                break;
-            };
-            let error = next.as_ref().and_then(|(_, error)| *error);
-            limited |= error == Some(ErrorCode::RateLimited);
-            let Some(((post, _), _)) = next.filter(|(found, _)| fits(found)) else {
-                starts += usize::from(found.len() < req.max_results);
-                continue;
-            };
-            // Shown to nobody without an account, so another post may take the place.
-            let withheld = error == Some(ErrorCode::Forbidden);
-            full += usize::from(!withheld);
-            found.push((post, withheld));
-        }
-        // A site that has enough of us withholds nothing. Then the list stays as it came.
-        if limited {
-            found.truncate(req.max_results);
-        }
-        let mut spare = found.len().saturating_sub(req.max_results);
-        let mut posts = Vec::new();
-        for (post, withheld) in found.into_iter().rev() {
-            if withheld && spare > 0 {
-                spare -= 1;
-            } else {
-                posts.push(post);
-            }
-        }
-        posts.reverse();
-        let mut gaps = vec![
+        let posts = posts.filter_map(|found| async { found.filter(fits) });
+        let posts = posts.map(|(post, _)| post).take(req.max_results);
+        let mut posts: Vec<_> = posts.collect().await;
+        let limited = limited.into_inner();
+        let mut gaps = vec![limited.clone().unwrap_or_else(|| {
             SondeError::new(
                 ErrorCode::LoginRequired,
                 "found by web search, not by the site's own; there are more",
             )
-            .with_fix("For the newest, scrape a profile, community or hashtag."),
-        ];
-        match refused {
+            .with_fix("For the newest, scrape a profile, community or hashtag.")
+        })];
+        match refused.or(limited.filter(|_| posts.is_empty())) {
             // What was not asked may have some.
             Some(error) if posts.is_empty() => return Err(error),
             refused => gaps.extend(refused.filter(|_| ranked)),

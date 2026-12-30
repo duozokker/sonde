@@ -166,14 +166,18 @@ async fn a_failed_or_unknown_site_falls_back_to_the_page() {
         Fixed("b.example", Err(ErrorCode::UpstreamFailed)),
         Fixed("d.example", gone()),
         Fixed("linkedin", gone()),
+        Fixed("e.example", Err(ErrorCode::RateLimited)),
+        Fixed("x", Err(ErrorCode::RateLimited)),
     ]);
     assert!(s.read(&url("a.example"), None).await.unwrap().is_some());
-    for host in ["b.example", "c.example", "d.example"] {
+    for host in ["b.example", "c.example", "d.example", "e.example"] {
         assert!(s.read(&url(host), None).await.unwrap().is_none(), "{host}");
     }
     // A source that is sure of it is believed.
     let gone = s.read(&url("linkedin"), None).await.unwrap_err();
     assert_eq!(gone.code, ErrorCode::NotFound);
+    let enough = s.read(&url("x"), None).await.unwrap_err();
+    assert_eq!(enough.code, ErrorCode::RateLimited);
 }
 
 #[tokio::test]
@@ -293,15 +297,15 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
     }
 }
 
-/// Finds 40 posts of X, reads each as `.0` has it, and counts how many were started.
+/// How long the read of a post takes, in milliseconds, and how it ends.
+type Read = (u64, Result<(), ErrorCode>);
+
+/// Finds 40 posts of X with this excerpt, reads each like this, and counts how many it started.
 #[derive(Clone)]
-struct Some40(
-    fn(usize) -> Result<&'static str, ErrorCode>,
-    Arc<AtomicUsize>,
-);
+struct Forty(&'static str, fn(u64) -> Read, Arc<AtomicUsize>);
 
 #[async_trait]
-impl Source for Some40 {
+impl Source for Forty {
     fn name(&self) -> &'static str {
         "x"
     }
@@ -309,30 +313,28 @@ impl Source for Some40 {
         true
     }
     async fn read(&self, url: &Url, _: Option<usize>, _: &dyn Fetcher) -> SondeResult<Vec<Record>> {
-        self.1.fetch_add(1, Relaxed);
-        let number = url.path().rsplit('/').next().unwrap().parse().unwrap();
-        // One after the other, so that all that may be read ahead is.
-        tokio::time::sleep(Duration::from_millis(10 + number as u64)).await;
-        let text = (self.0)(number).map_err(|code| SondeError::new(code, "no"))?;
+        self.2.fetch_add(1, Relaxed);
+        let (time, end) = (self.1)(url.path().rsplit('/').next().unwrap().parse().unwrap());
+        tokio::time::sleep(Duration::from_millis(time)).await;
+        end.map_err(|code| SondeError::new(code, "no").with_retry_after_ms(77))?;
         Ok(vec![Record {
             topic: SearchTopic::Post,
             published_date: Some("2026-12-01T10:00:00Z".into()),
-            text: text.into(),
+            text: "an example of tea".into(),
             ..record(url.as_str(), ("author", "Kim"))
         }])
     }
 }
 
 #[async_trait]
-impl SearchEngine for Some40 {
+impl SearchEngine for Forty {
     fn name(&self) -> &str {
         "web"
     }
     async fn search(&self, _: &SearchRequest) -> SondeResult<SearchResponse> {
         let hit = |n| SearchHit {
             url: format!("https://x.com/a/status/{n}"),
-            // Enough to be read, and too little to be listed for it.
-            snippet: if n == 7 { "tea" } else { "an example of tea" }.into(),
+            snippet: self.0.into(),
             ..SearchHit::default()
         };
         Ok(SearchResponse {
@@ -343,85 +345,60 @@ impl SearchEngine for Some40 {
     }
 }
 
-/// Of ten posts, how many come with their text, the last that is listed, and how many reads were
-/// started for them.
-async fn ten(posts: fn(usize) -> Result<&'static str, ErrorCode>) -> (usize, usize, usize) {
-    let some = Some40(posts, Arc::default());
-    let mut s = sources(Vec::new());
-    s.list = vec![Box::new(some.clone())];
-    s.web = Arc::new(some.clone());
-    let mut req = SearchRequest::new("example tea");
-    // In the order in which they are found.
-    req.newest_first = true;
-    (req.topic, req.max_results) = (SearchTopic::Post, 10);
-    req.include_domains = vec!["x.com".into()];
-    let got = s.search(&req).await.unwrap();
-    assert_eq!(got.results.len(), 10);
-    assert_eq!(got.engines_failed[0].error.code, ErrorCode::LoginRequired);
-    let whole = |h: &&SearchHit| h.fields.get("missing") != Some(&json!(["text"]));
-    let whole = got.results.iter().filter(whole).count();
-    let numbers = got.results.iter().map(|h| h.url.rsplit('/').next());
-    let last = numbers.map(|n| n.unwrap().parse().unwrap()).max();
-    (whole, last.unwrap(), some.1.load(Relaxed))
-}
-
-const GOOD: Result<&str, ErrorCode> = Ok("an example of tea");
-
 #[tokio::test(start_paused = true)]
-async fn other_posts_take_the_place_of_withheld_ones_without_more_reads() {
-    use ErrorCode::{Forbidden, UpstreamFailed};
-    // Ten, and nine read ahead.
-    assert_eq!(ten(|_| GOOD).await, (10, 9, 19));
-    let two = |n| {
-        if n == 1 || n == 4 {
-            Err(Forbidden)
-        } else {
-            GOOD
-        }
+async fn no_read_starts_once_x_has_enough_of_us() {
+    use ErrorCode::{Forbidden, LoginRequired, RateLimited};
+    let ten = async |excerpt, reads| {
+        let forty = Forty(excerpt, reads, Arc::default());
+        let mut s = sources(Vec::new());
+        s.list = vec![Box::new(forty.clone())];
+        s.web = Arc::new(forty.clone());
+        let mut req = SearchRequest::new("example tea");
+        (req.topic, req.max_results) = (SearchTopic::Post, 10);
+        req.include_domains = vec!["x.com".into()];
+        (s.search(&req).await, forty.2.load(Relaxed))
     };
-    assert_eq!(ten(two).await, (10, 11, 19));
-    // Too few are left, so the others still say what is missing.
-    let most = |n| if n > 3 { Err(Forbidden) } else { GOOD };
-    assert_eq!(ten(most).await, (4, 10, 20));
-    // One more for each that is about something else, but only until ten are found.
-    let other = |n| if n < 3 { Ok("other") } else { GOOD };
-    assert_eq!(ten(other).await, (10, 12, 22));
-    let late = |n| match n {
-        1 => Err(Forbidden),
-        10 => Ok("other"),
-        _ => GOOD,
+    let good: fn(u64) -> Read = |n| (10 + n, Ok(()));
+    let withheld: fn(u64) -> Read = |n| (10 + n, if n == 1 { Err(Forbidden) } else { Ok(()) });
+    // Ends second, when one more was started.
+    let early: fn(u64) -> Read = |n| (10 + n, if n == 1 { Err(RateLimited) } else { Ok(()) });
+    // Ends before one that comes first in the list.
+    let ahead: fn(u64) -> Read = |n| match n {
+        0 => (50, Ok(())),
+        5 => (10, Err(RateLimited)),
+        _ => (20, Ok(())),
     };
-    assert_eq!(ten(late).await, (10, 11, 19));
-    // A failure is not the post's.
-    let down = |n| if n == 1 { Err(UpstreamFailed) } else { GOOD };
-    assert_eq!(ten(down).await, (9, 9, 19));
-}
-
-#[tokio::test(start_paused = true)]
-async fn nothing_is_replaced_once_x_has_enough_of_us() {
-    use ErrorCode::{Forbidden, RateLimited};
-    let limited = |n| if n == 1 { Err(RateLimited) } else { GOOD };
-    assert_eq!(ten(limited).await, (9, 9, 19));
-    let both = |n| match n {
-        1 => Err(Forbidden),
-        4 => Err(RateLimited),
-        _ => GOOD,
+    // Ends after those that come later in the list. The three before it made room for others.
+    let late: fn(u64) -> Read = |n| match n {
+        3 => (60, Err(RateLimited)),
+        _ => (10 + n, Ok(())),
     };
-    assert_eq!(ten(both).await, (8, 9, 19));
-    // Also when the post itself would not have been listed.
-    let unfit = |n| match n {
-        1 => Err(Forbidden),
-        7 => Err(RateLimited),
-        _ => GOOD,
-    };
-    assert_eq!(ten(unfit).await, (9, 10, 20));
-    // Told only by the post that was to take the place.
-    let late = |n| match n {
-        1 => Err(Forbidden),
-        10 => Err(RateLimited),
-        _ => GOOD,
-    };
-    assert_eq!(ten(late).await, (9, 9, 19));
+    let all: fn(u64) -> Read = |_| (10, Err(RateLimited));
+    for (reads, whole, started, notice) in [
+        (good, 10, 19, LoginRequired),
+        (withheld, 9, 19, LoginRequired),
+        (early, 9, 11, RateLimited),
+        (ahead, 9, 10, RateLimited),
+        (late, 9, 13, RateLimited),
+        (all, 0, 10, RateLimited),
+    ] {
+        let (got, asked) = ten("an example of tea", reads).await;
+        let got = got.unwrap();
+        let mut numbers: Vec<_> = got.results.iter().map(|h| h.url.clone()).collect();
+        numbers.sort_unstable();
+        let first = (0..10).map(|n| format!("https://x.com/a/status/{n}"));
+        assert_eq!(numbers, first.collect::<Vec<_>>());
+        let cut = |h: &&SearchHit| h.fields.get("missing") == Some(&json!(["text"]));
+        let cut = got.results.iter().filter(cut).count();
+        assert_eq!((10 - cut, asked), (whole, started));
+        assert_eq!(got.engines_failed.len(), 1);
+        let told = &got.engines_failed[0].error;
+        let wait = (notice == RateLimited).then_some(77);
+        assert_eq!((told.code, told.retry_after_ms), (notice, wait));
+    }
+    // An excerpt that says too little is no post, and the refusal no empty list.
+    let (none, _) = ten("tea", all).await;
+    assert_eq!(none.unwrap_err().code, RateLimited);
 }
 
 #[test]
