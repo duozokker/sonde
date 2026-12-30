@@ -512,10 +512,14 @@ async fn popular(
 ) -> SondeResult<(Value, Vec<Record>)> {
     let data = embed(http, &format!("tag/{tag}")).await?;
     let videos = first(&data, "videoList").as_array().into_iter().flatten();
+    let mut seen = std::collections::HashSet::new();
     let whole: Vec<_> = videos
-        .take(wanted)
-        .map(|v| {
+        .filter_map(|v| {
             let (name, id) = (str_at(v, "/authorUniqueId"), str_at(v, "/id"));
+            (id.is_empty() || seen.insert(id)).then_some((name, id))
+        })
+        .take(wanted)
+        .map(|(name, id)| {
             let url = web::url(&format!("{}/video/{id}", home(name)));
             async move { load(http, url?, Some(id)).await }
         })
@@ -913,6 +917,79 @@ mod tests {
         let got = read("https://www.tiktok.com/@museum/video/74", Some(20), false).await;
         assert_eq!((got.len(), got[0].cut), (2, false));
         assert!(!got[0].fields.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn popular_deduplicates_videos_before_taking_wanted() {
+        use std::sync::Mutex;
+
+        struct DupTag(Mutex<Vec<String>>);
+        #[async_trait]
+        impl Fetcher for DupTag {
+            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+                let url = req.url.to_string();
+                let body = if url.contains("/embed/tag/") {
+                    let state = json!({
+                        "embedInfo": { "viewCount": "100", "videoCount": "2" },
+                        "videoList": [
+                            { "id": "1", "authorUniqueId": "ada" },
+                            { "id": "1", "authorUniqueId": "ada" },
+                            { "id": "2", "authorUniqueId": "bob" }
+                        ]
+                    });
+                    format!(r#"<script id="__FRONTITY_CONNECT_STATE__">{state}</script>"#)
+                } else {
+                    let id = url.rsplit('/').next().unwrap_or_default().to_owned();
+                    self.0.lock().unwrap().push(id.clone());
+                    let who = if id == "1" { "ada" } else { "bob" };
+                    let item = json!({
+                        "__DEFAULT_SCOPE__": {
+                            "webapp.video-detail": {
+                                "itemInfo": {
+                                    "itemStruct": {
+                                        "id": id,
+                                        "desc": format!("video-{id}"),
+                                        "createTime": "1700000000",
+                                        "author": { "uniqueId": who, "nickname": who },
+                                        "stats": { "playCount": 10, "diggCount": 2, "commentCount": 0, "shareCount": 0 }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    format!(r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{item}</script>"#)
+                };
+                Ok(FetchResponse {
+                    final_url: req.url,
+                    status: 200,
+                    headers: HeaderList::default(),
+                    body: body.into(),
+                    truncated: false,
+                    redirects: Vec::new(),
+                    challenge: ChallengeVerdict::default(),
+                    elapsed_ms: 0,
+                })
+            }
+            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+                ChallengeVerdict::default()
+            }
+        }
+
+        let site = DupTag(Mutex::default());
+        let (_, videos) = popular(&site, "tea", 2).await.unwrap();
+        let urls: Vec<_> = videos.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://www.tiktok.com/@ada/video/1",
+                "https://www.tiktok.com/@bob/video/2"
+            ]
+        );
+        assert_eq!(
+            site.0.lock().unwrap().len(),
+            2,
+            "duplicate must not be fetched twice"
+        );
     }
 
     #[tokio::test(start_paused = true)]

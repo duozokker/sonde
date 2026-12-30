@@ -89,6 +89,9 @@ struct Settings {
     store_max_bytes: Option<u64>,
 }
 
+/// Bounded concurrent DOM extractions so a burst of scrapes stays inside a small server's RAM.
+const MAX_CONCURRENT_EXTRACTS: usize = 16;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -222,6 +225,8 @@ impl CrawlerBuilder {
         }
         let store = Store::open(self.database.as_deref())?;
         self.pipeline.slots = Slots::new(self.settings.max_pages);
+        self.pipeline.extract_slots =
+            Slots::new(self.settings.max_pages.min(MAX_CONCURRENT_EXTRACTS));
         let inner = Arc::new(Inner {
             pipeline: self.pipeline,
             store,
@@ -403,6 +408,7 @@ impl DefaultCrawler {
                 browser: None,
                 egress: None,
                 slots: Slots::new(Settings::default().max_pages),
+                extract_slots: Slots::new(MAX_CONCURRENT_EXTRACTS),
             },
             database: None,
             settings: Settings::default(),

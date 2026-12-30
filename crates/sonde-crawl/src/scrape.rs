@@ -32,6 +32,8 @@ pub(crate) struct Pipeline {
     pub fallback_proxy: bool,
     /// Pages fetched or extracted at the same time, whoever asked for them.
     pub slots: Slots,
+    /// Concurrent DOM extractions, bounded separately from network waits.
+    pub extract_slots: Slots,
 }
 
 pub(crate) struct Scraped {
@@ -348,9 +350,10 @@ impl Pipeline {
             content_type,
             options,
         };
+        let extract_slot = self.extract_slots.take().await;
         tokio::task::spawn_blocking(move || {
             // Extraction goes on when the caller gives up, and so does its claim on a slot.
-            let _slot = slot;
+            let (_slot, _extract_slot) = (slot, extract_slot);
             let mut page = extractor.extract(&request)?;
             if !wanted.is_empty() {
                 elements::fill(&mut page, &wanted, &*extractor, &request)?;

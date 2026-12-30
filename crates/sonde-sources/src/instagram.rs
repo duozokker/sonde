@@ -166,6 +166,9 @@ pub(crate) async fn graphql(
         };
         http.login(&req.url, pause)?;
     }
+    if !http.has_fallback_proxy() {
+        return Err(upstream("the site did not answer this query"));
+    }
     req.via_fallback = true;
     let got = web::json(http, req).await?;
     told(got).ok_or_else(|| upstream("the site did not answer this query"))
@@ -196,7 +199,12 @@ async fn carried(
     let mut req = FetchRequest::new(url);
     req.timeout_ms = 8_000;
     // A profile sends some addresses to the login form, which is a page like any other.
-    for via_fallback in [false, true] {
+    let tries: &[bool] = if http.has_fallback_proxy() {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &via_fallback in tries {
         req.via_fallback = via_fallback;
         let html = match send(http, req.clone()).await {
             Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
@@ -2175,6 +2183,59 @@ mod tests {
             let error = ask_for(&nobody, path, Some(3)).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::NotFound, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn skips_duplicate_fallback_retry_without_fallback_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct DirectOnly(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for DirectOnly {
+            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+                self.0.fetch_add(1, Relaxed);
+                Ok(FetchResponse {
+                    final_url: req.url,
+                    status: 200,
+                    headers: HeaderList::default(),
+                    body: "{}".into(),
+                    truncated: false,
+                    redirects: Vec::new(),
+                    challenge: ChallengeVerdict::default(),
+                    elapsed_ms: 0,
+                })
+            }
+            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+                ChallengeVerdict::default()
+            }
+            fn has_fallback_proxy(&self) -> bool {
+                false
+            }
+        }
+
+        let direct = DirectOnly(AtomicUsize::new(0));
+        assert!(
+            graphql(
+                &direct,
+                "https://www.instagram.com/graphql/query",
+                BrowserProfile::Firefox151,
+                PROFILE,
+                json!({})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            direct.0.load(Relaxed),
+            1,
+            "must not repeat the same direct request when no fallback proxy exists"
+        );
+        assert!(
+            carried(&direct, "example", "xig_user_by_username", |_| true)
+                .await
+                .is_err()
+        );
+        assert_eq!(direct.0.load(Relaxed), 2);
     }
 
     #[test]

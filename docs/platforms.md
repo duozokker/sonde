@@ -114,11 +114,6 @@ handed on: where the exact one is absent and the other could be rounded, `missin
 A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
 Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
 
-TikTok gives many counts twice, once exact and once rounded like 1.2 million. Only exact ones are
-handed on: where the exact one is absent and the other could be rounded, `missing` names the count.
-A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
-Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
-
 ## Places
 
 `sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and

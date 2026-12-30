@@ -18,7 +18,10 @@ use sonde_proto::{
     SearchRequest, SearchTopic, Sensitive, SondeError, SondeResult, Source, Url, Utc, async_trait,
 };
 use std::{collections::HashSet, time::Duration};
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
 
 const SITE: &str = "https://www.youtube.com";
 /// Requests at once for the details of the videos in a list.
@@ -249,6 +252,13 @@ fn update(record: &mut Record, mut newer: serde_json::Map<String, Value>) {
     record.fields.extend(newer);
 }
 
+fn has_exact_time(record: &Record) -> bool {
+    record
+        .published_date
+        .as_deref()
+        .is_some_and(|d| d.contains('T'))
+}
+
 /// The page translates titles and descriptions. Only the player has the owner's words.
 fn translated(record: &mut Record, player: &Value) {
     let own = |key: &str| !str_at(&player["videoDetails"], &format!("/{key}")).is_empty();
@@ -261,6 +271,9 @@ fn translated(record: &mut Record, player: &Value) {
 fn only_listed(videos: &mut [Record]) {
     for video in videos.iter_mut().filter(|v| v.published_date.is_none()) {
         translated(video, &Value::Null);
+        if !has_exact_time(video) {
+            lacks(video, "time");
+        }
     }
 }
 
@@ -414,6 +427,9 @@ fn engagement(record: &mut Record, count: Option<Count>, off: bool) {
         if !record.fields.contains_key(key) {
             lacks(record, key);
         }
+    }
+    if !has_exact_time(record) {
+        lacks(record, "time");
     }
 }
 
@@ -948,6 +964,17 @@ async fn complete(
     stale: &HashSet<String>,
     http: &dyn Fetcher,
 ) {
+    let slots = Semaphore::new(AT_ONCE);
+    complete_with(records, counted, stale, http, &slots).await;
+}
+
+async fn complete_with(
+    records: &mut [Record],
+    counted: bool,
+    stale: &HashSet<String>,
+    http: &dyn Fetcher,
+    slots: &Semaphore,
+) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
@@ -957,6 +984,7 @@ async fn complete(
         let late = stale.contains(&record.url);
         let timed = dated && record.fields.contains_key("kind") && !late;
         async move {
+            let _slot = slots.acquire().await.ok();
             let about = json!({ "videoId": id });
             let details = async {
                 if timed {
@@ -1000,9 +1028,20 @@ async fn complete(
             ((player, page), count, off)
         }
     };
-    let loads: Vec<_> = records.iter().map(load).collect();
-    let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
-    for (record, ((player, page), count, off)) in records.iter_mut().zip(got) {
+    let loads: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(i, record)| {
+            let fut = load(record);
+            async move { (i, fut.await) }
+        })
+        .collect();
+    let mut got: Vec<_> = stream::iter(loads)
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
+    got.sort_unstable_by_key(|(i, _)| *i);
+    for (record, (_, ((player, page), count, off))) in records.iter_mut().zip(got) {
         let dated = record.published_date.is_some();
         if let Some(mut page) = page {
             // The list knows more about these.
@@ -1053,6 +1092,8 @@ async fn complete(
         }
         if counted {
             engagement(record, count, off);
+        } else if !has_exact_time(record) {
+            lacks(record, "time");
         }
     }
 }
@@ -1236,12 +1277,17 @@ async fn read_channel(
     if first(&data, "channelMetadataRenderer")["externalId"] != id {
         return Err(upstream("YouTube did not confirm the requested channel"));
     }
-    let about = find(&data["header"], "showEngagementPanelEndpoint");
-    let about = about.into_iter().find_map(|e| first(e, "token").as_str());
+    let about_token = find(&data["header"], "showEngagementPanelEndpoint")
+        .into_iter()
+        .find_map(|e| first(e, "token").as_str().map(str::to_owned));
+    let slots = Semaphore::new(AT_ONCE);
+    let about_slot = about_token.as_ref().and_then(|_| slots.try_acquire().ok());
     let about = async {
-        let ask = about.map(|token| ask(http, "browse", "", json!({ "continuation": token })));
-        match ask {
-            Some(ask) => ask.await.unwrap_or_default(),
+        let _slot = about_slot;
+        match about_token {
+            Some(token) => ask(http, "browse", "", json!({ "continuation": token }))
+                .await
+                .unwrap_or_default(),
             None => Value::Null,
         }
     };
@@ -1250,32 +1296,106 @@ async fn read_channel(
         Duration::from_millis(1500),
         ask(http, "browse", OWN_WORDS, json!({ "browseId": id })),
     );
-    let grid = first(&data, "richGridRenderer");
-    let (about, own, videos) =
-        futures_util::join!(about, own, all("browse", grid, limit.unwrap_or(0), http));
-    let (mut videos, cut) = videos?;
-    // Another tab than asked for has another feed. The page puts live and coming streams first,
-    // the feed does not.
-    let empty_playlist = fresh.as_ref().is_some_and(Vec::is_empty);
-    let mut fresh = fresh.unwrap_or_default();
-    let mut gaps = Vec::new();
-    let checked = listed != "streams"
-        && tabs(&data).0 == Some(listed)
-        && fill(&mut videos, &fresh, &mut gaps);
-    let own = own.ok().and_then(Result::ok).unwrap_or_default();
-    let own = &own["metadata"]["channelMetadataRenderer"];
-    let mut only_translated = false;
-    if let Some(said) = data.pointer_mut("/metadata/channelMetadataRenderer") {
-        for key in ["title", "description"] {
-            let words = str_at(own, &format!("/{key}")).trim();
-            let only_empty = key == "description" && own[key].is_string() && !said[key].is_string();
-            if own["externalId"] == id && (!words.is_empty() || only_empty) {
-                said[key] = own[key].clone();
-            } else {
-                only_translated |= said[key].as_str().is_some_and(|w| !w.trim().is_empty());
+    let list_and_complete = async {
+        let grid = first(&data, "richGridRenderer");
+        let (own, videos) = futures_util::join!(own, all("browse", grid, limit.unwrap_or(0), http));
+        let (mut videos, cut) = videos?;
+        // Another tab than asked for has another feed. The page puts live and coming streams first,
+        // the feed does not.
+        let empty_playlist = fresh.as_ref().is_some_and(Vec::is_empty);
+        let mut fresh = fresh.unwrap_or_default();
+        let mut gaps = Vec::new();
+        let checked = listed != "streams"
+            && tabs(&data).0 == Some(listed)
+            && fill(&mut videos, &fresh, &mut gaps);
+        let own = own.ok().and_then(Result::ok).unwrap_or_default();
+        let own = &own["metadata"]["channelMetadataRenderer"];
+        let mut only_translated = false;
+        if let Some(said) = data.pointer_mut("/metadata/channelMetadataRenderer") {
+            for key in ["title", "description"] {
+                let words = str_at(own, &format!("/{key}")).trim();
+                let only_empty =
+                    key == "description" && own[key].is_string() && !said[key].is_string();
+                if own["externalId"] == id && (!words.is_empty() || only_empty) {
+                    said[key] = own[key].clone();
+                } else {
+                    only_translated |= said[key].as_str().is_some_and(|w| !w.trim().is_empty());
+                }
             }
         }
-    }
+        let meta = first(&data, "channelMetadataRenderer");
+        let author = str_at(meta, "/title");
+        if author.is_empty() {
+            return Err(upstream("the page describes no channel"));
+        }
+        let author_url = str_at(meta, "/vanityChannelUrl").replace("http://", "https://");
+        let author_handle = handle(&author_url);
+        let (created, recent) = channel_data.unwrap_or_default();
+        fresh.extend(recent);
+        let mut stale = HashSet::new();
+        for video in &mut videos {
+            let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64);
+            let shown = views(video).unwrap_or(0);
+            // Both feeds can have it, one newer than the other.
+            let mut fed = 0;
+            let url = video.url.clone();
+            for known in fresh.iter().filter(|f| f.url == url) {
+                fed = fed.max(views(known).unwrap_or(0));
+                video.fields.remove("age");
+                update(video, known.fields.clone());
+                // As its owner wrote it, not translated.
+                video.title.clone_from(&known.title);
+                if !marked(known, "missing", "description") {
+                    video.text.clone_from(&known.text);
+                    mark(video, "missing", "description", false);
+                }
+                video.published_date.clone_from(&known.published_date);
+            }
+            // The feeds lag by hours, which is most of the life of a new video. The page's count is
+            // rounded, but never up. When it is far ahead, the player has to say.
+            if video.published_date.is_some() && shown * 100 > fed * 103 {
+                stale.insert(url);
+            }
+            video.fields.extend(fields([
+                ("author", author.into()),
+                ("author_url", author_url.as_str().into()),
+                ("channel_id", id.into()),
+                ("handle", author_handle.into()),
+            ]));
+        }
+        let listed_count = videos.len();
+        // Resolve from both feeds before truncating, then use any exact player times.
+        gaps.retain(|gap| !order_gap(&mut videos, gap));
+        if let Some(limit) = limit {
+            videos.truncate(limit);
+            gaps.retain(|&(start, _, _)| start < videos.len());
+            complete_with(&mut videos, true, &stale, http, &slots).await;
+            gaps.retain(|gap| !order_gap(&mut videos, gap));
+        } else {
+            only_listed(&mut videos);
+        }
+        let kind = match listed {
+            "shorts" => "short",
+            "streams" => "live",
+            _ => "video",
+        };
+        for video in &mut videos {
+            video.fields.entry("kind").or_insert(kind.into());
+        }
+        SondeResult::Ok((
+            videos,
+            listed_count,
+            cut,
+            only_translated,
+            created,
+            empty_playlist,
+            checked,
+            gaps,
+        ))
+    };
+    let (about, result) = futures_util::join!(about, list_and_complete);
+    let (videos, listed_count, cut, only_translated, created, empty_playlist, checked, gaps) =
+        result?;
     let mut out = vec![channel(&data, &about)?];
     if only_translated {
         lacks(&mut out[0], "original text");
@@ -1283,68 +1403,14 @@ async fn read_channel(
     let complete_page = empty_playlist
         && !cut
         && !marked(&out[0], "rounded", "posts")
-        && out[0].fields.get("posts").and_then(Value::as_u64) == Some(videos.len() as u64);
+        && out[0].fields.get("posts").and_then(Value::as_u64) == Some(listed_count as u64);
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());
-    let (created, recent) = channel_data.unwrap_or_default();
-    fresh.extend(recent);
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
-    let mut stale = HashSet::new();
-    for video in &mut videos {
-        let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64);
-        let shown = views(video).unwrap_or(0);
-        // Both feeds can have it, one newer than the other.
-        let mut fed = 0;
-        let url = video.url.clone();
-        for known in fresh.iter().filter(|f| f.url == url) {
-            fed = fed.max(views(known).unwrap_or(0));
-            video.fields.remove("age");
-            update(video, known.fields.clone());
-            // As its owner wrote it, not translated.
-            video.title.clone_from(&known.title);
-            if !marked(known, "missing", "description") {
-                video.text.clone_from(&known.text);
-                mark(video, "missing", "description", false);
-            }
-            video.published_date.clone_from(&known.published_date);
-        }
-        // The feeds lag by hours, which is most of the life of a new video. The page's count is
-        // rounded, but never up. When it is far ahead, the player has to say.
-        if video.published_date.is_some() && shown * 100 > fed * 103 {
-            stale.insert(url);
-        }
-        video.fields.extend(fields([
-            ("author", out[0].title.as_str().into()),
-            ("author_url", out[0].url.as_str().into()),
-            ("channel_id", id.into()),
-            (
-                "handle",
-                out[0].fields.get("handle").cloned().unwrap_or_default(),
-            ),
-        ]));
-    }
-    // Resolve from both feeds before truncating, then use any exact player times.
-    gaps.retain(|gap| !order_gap(&mut videos, gap));
-    if let Some(limit) = limit {
-        videos.truncate(limit);
-        gaps.retain(|&(start, _, _)| start < videos.len());
-        complete(&mut videos, true, &stale, http).await;
-        gaps.retain(|gap| !order_gap(&mut videos, gap));
-    } else {
-        only_listed(&mut videos);
-    }
     if limit != Some(0) && !complete_page && (!checked || !gaps.is_empty()) {
         lacks(&mut out[0], "unchecked order");
-    }
-    let kind = match listed {
-        "shorts" => "short",
-        "streams" => "live",
-        _ => "video",
-    };
-    for video in &mut videos {
-        video.fields.entry("kind").or_insert(kind.into());
     }
     out.extend(videos);
     Ok(out)
