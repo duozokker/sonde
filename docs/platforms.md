@@ -99,8 +99,9 @@ included, from Monday on. `special_hours` names those holidays with date, hours,
 place has `confirmed` them.
 
 A link with only a name, like `/maps/place/Starbucks/@47.61,-122.34,17z`, gives the branch of that
-name nearest to the middle of its map. Without the map, and with several of that name, Sonde lets
-the page itself answer instead of choosing one.
+name nearest to the middle of its map. An address after the name must be that of the place. When no
+branch fits, or several do and the link has no map, Sonde lets the page itself answer instead of
+choosing one.
 
 ## Posts of an X account
 

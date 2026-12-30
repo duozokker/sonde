@@ -363,17 +363,18 @@ async fn search(
         let url = search_url(query, view, i * PER_PAGE, lang)?;
         answer(&ask(http, url).await?)
     };
-    let pages = join_all((0..pages).map(page)).await;
-    let (pages, mut gaps): (Vec<_>, Vec<_>) = pages.into_iter().partition(Result::is_ok);
-    let mut pages = pages.into_iter().flatten();
-    let gap = gaps.pop().and_then(Result::err);
-    // What is there counts more than a page that fails.
-    let mut found = match (pages.next(), gap) {
-        (Some(first), gap) => Answer { gap, ..first },
-        (None, Some(gap)) => return Err(gap),
-        (None, None) => Answer::default(),
-    };
-    found.places.extend(pages.flat_map(|p| p.places));
+    let mut pages = join_all((0..pages).map(page)).await.into_iter();
+    let mut found = pages.next().unwrap_or_else(|| Ok(Answer::default()))?;
+    // Up to the first page that fails: what comes after it would hide that better ones are missing.
+    for page in pages {
+        match page {
+            Ok(page) => found.places.extend(page.places),
+            Err(gap) => {
+                found.gap = Some(gap);
+                break;
+            }
+        }
+    }
     let mut seen = HashSet::new();
     found.places.retain(|p| seen.insert(p.url.clone()));
     Ok(found)
@@ -410,7 +411,7 @@ async fn look(
         .zip(known.as_ref())
         .is_some_and(|(town, (_, known))| is_misread(town, known, found.corrected.as_ref()));
     if misread || !found.is_about(query, town.is_some() || shown.is_some()) {
-        return Ok(Vec::new());
+        return found.gap.map_or(Ok(Vec::new()), Err);
     }
     let mut places = found.places;
     let any = !places.is_empty();
@@ -460,25 +461,91 @@ async fn look(
     Ok(places)
 }
 
-/// The one place that a link means which has only its name, and perhaps the map around it.
-/// Rather none than another branch of the same chain.
-fn meant(name: &str, view: Option<View>, mut found: Vec<Record>) -> SondeResult<Record> {
-    if let Some(view) = view {
-        // Neighbours with other names are on the map too. One place alone may be written in
-        // another language than the link.
-        let holds = |text: &str, part: &str| {
-            let text = web::words(text);
-            web::words(part).iter().all(|w| text.contains(w))
+/// Every word and number, however short.
+fn parts(text: &str) -> Vec<String> {
+    let text = text.to_lowercase().replace('ß', "ss");
+    let parts = text.split(|c: char| !c.is_alphanumeric());
+    let parts = parts.filter(|w| !w.is_empty());
+    parts.map(str::to_owned).collect()
+}
+
+/// A link with the name of a place, after which some have its address.
+struct Label(Vec<Vec<String>>);
+
+impl Label {
+    fn new(label: &str) -> Self {
+        Self(label.split(',').map(parts).collect())
+    }
+
+    /// Whether the place goes by this name. The address may follow without a comma.
+    fn names(&self, p: &Record) -> bool {
+        let local = p.fields.get("local_name").and_then(Value::as_str);
+        let names = [parts(&p.title), parts(local.unwrap_or_default())];
+        let holds = |all: &[String], some: &[String]| some.iter().all(|w| all.contains(w));
+        holds(&names.concat(), &self.0[0])
+            || names.iter().any(|n| !n.is_empty() && holds(&self.0[0], n))
+    }
+
+    /// Whether what is left after the name is the place's address: street and house number, and
+    /// every other number. Towns and countries may be written in another language.
+    fn leads_to(&self, p: &Record) -> bool {
+        let field = |name| p.fields.get(name).and_then(Value::as_str);
+        let [local, address, there] = ["local_name", "address", "local_address"].map(field);
+        let known = [address, there].map(|a| parts(a.unwrap_or_default()));
+        let known = known.concat();
+        let is_number = |w: &str| w.contains(|c: char| c.is_numeric());
+        // "St" and "Street", "Hauptstr" and "Hauptstrasse".
+        let short = |a: &str, b: &str| a.chars().count() > 1 && b.starts_with(a);
+        let is_known = |w: &String| {
+            let same = |k: &String| k == w || !is_number(w) && (short(k, w) || short(w, k));
+            known.iter().any(same)
         };
-        // Some links go on with the address after the name.
-        let is_named = |p: &Record| {
-            let local = p.fields.get("local_name").and_then(Value::as_str);
-            holds(&format!("{} {}", p.title, local.unwrap_or_default()), name)
-                || holds(name, &p.title)
-        };
-        if found.len() > 1 {
-            found.retain(is_named);
+        let mut left = self.0.clone();
+        if self.names(p) {
+            let own: HashSet<_> = [Some(&*p.title), local]
+                .into_iter()
+                .flatten()
+                .flat_map(parts)
+                .collect();
+            for word in own {
+                // Once: "7-Eleven, 7 Main St".
+                for part in &mut left {
+                    if let Some(at) = part.iter().position(|w| *w == word) {
+                        part.remove(at);
+                        break;
+                    }
+                }
+            }
+        } else {
+            // The name in another language.
+            left.remove(0);
+            return left.concat().iter().all(|w| !is_number(w) || is_known(w));
         }
+        left.retain(|part| !part.is_empty());
+        let street = left
+            .first()
+            .is_none_or(|street| street.iter().all(is_known));
+        street && left.concat().iter().all(|w| !is_number(w) || is_known(w))
+    }
+}
+
+/// The one place that a link means which has only its name, and perhaps its address and the map
+/// around it. Rather none than another branch of the same chain.
+fn meant(label: &str, view: Option<View>, mut found: Vec<Record>) -> SondeResult<Record> {
+    let label = Label::new(label);
+    let cut = found.iter().any(|p| p.cut);
+    // Neighbours with other names are on the map too. One place alone, or the first where
+    // there is no map, may be written in another language than the link.
+    let named = match view {
+        Some(_) => found.len() > 1,
+        None => found.first().is_some_and(|p| label.names(p)),
+    };
+    if named {
+        found.retain(|p| label.names(p) && label.leads_to(p));
+    } else if found.first().is_some_and(|p| !label.leads_to(p)) {
+        found.clear();
+    }
+    if let Some(view) = view {
         let far = |p: &Record| from_centre(p, view).unwrap_or(f64::MAX);
         found.retain(|p| far(p) <= view[0].max(1_000.0));
         found.sort_by(|a, b| far(a).total_cmp(&far(b)));
@@ -489,7 +556,8 @@ fn meant(name: &str, view: Option<View>, mut found: Vec<Record>) -> SondeResult<
         SondeError::invalid("the link does not say which place it means")
             .with_fix("Use the link from the share button, or search for the name and the town.")
     };
-    found.into_iter().next().ok_or_else(none)
+    let place = found.into_iter().next().ok_or_else(none)?;
+    Ok(Record { cut, ..place })
 }
 
 #[async_trait]
@@ -581,7 +649,7 @@ fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
     if let Some(since) = list.since {
         place.fields.insert("reviews_since".into(), since.into());
     }
-    place.cut = list.more;
+    place.cut |= list.more;
     [place].into_iter().chain(list.found).collect()
 }
 
@@ -1388,17 +1456,70 @@ mod tests {
             let places: Vec<_> = ids.map(|i| found(i, "Cafe", "", 1.0, 2.0)).collect();
             list(json!([]), &places, Value::Null)
         };
-        for (lost, left) in [("!8i20!", 20), ("!8i0!", 20), ("!8i", 0)] {
+        for (lost, left) in [("!8i20!", 20), ("!8i40!", 40), ("!8i0!", 0), ("!8i", 0)] {
             let site = Site::new(|asked: &str| {
-                let first = if asked.contains("!8i20!") { 21 } else { 1 };
+                let first = [1, 21, 41][["!8i0!", "!8i20!", "!8i40!"]
+                    .iter()
+                    .position(|page| asked.contains(page))?];
                 (!asked.contains(lost)).then_some(page(first))
             });
             let mut ask = asking("cafe", None);
-            ask.max_results = 30;
+            ask.max_results = 45;
             let got = GoogleMaps.find(&ask, &site).await;
             assert_eq!(got.as_ref().map_or(0, Vec::len), left, "{lost}");
-            assert!(got.is_err() || got.unwrap()[0].cut, "{lost}");
+            // The best ones, and none from behind the gap.
+            assert!(got.as_ref().is_ok_and(|_| left > 0) || got.is_err());
+            if let Ok(got) = got {
+                assert!(got[0].cut, "{lost}");
+                assert_eq!(got[left - 1].url, link(left as u64), "{lost}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_that_fits_and_a_page_that_failed_is_an_error() {
+        // None of the words is in any of these, so they answer another question.
+        let places = [
+            found(1, "Coffee", "", 1.0, 2.0),
+            found(2, "Tea", "", 1.0, 2.0),
+        ];
+        for whole in [true, false] {
+            let site = Site::new(|asked: &str| {
+                let there = whole || !asked.contains("!8i20!");
+                there.then(|| list(json!([]), &places, Value::Null))
+            });
+            let mut ask = asking("Xqzznolm Brwtk", None);
+            ask.max_results = 30;
+            let got = GoogleMaps.find(&ask, &site).await;
+            assert_eq!(got.is_ok_and(|got| got.is_empty()), whole);
+        }
+    }
+
+    #[test]
+    fn what_was_known_to_be_missing_stays_known() {
+        for (known, more) in [(true, false), (false, true), (false, false)] {
+            let place = Record {
+                cut: known,
+                ..Record::default()
+            };
+            let list = Reviews {
+                more,
+                ..Reviews::default()
+            };
+            assert_eq!(with_reviews(place, Ok(list))[0].cut, known || more);
+        }
+        let mut found = ["A", "B"].map(|title| Record {
+            title: title.into(),
+            ..Record::default()
+        });
+        found[0].cut = true;
+        assert!(meant("B", Some([1e3, 0.0, 0.0]), found.to_vec()).is_err());
+        found[1].fields = web::fields([("lat", json!(0.0)), ("lon", json!(0.0))]);
+        assert!(
+            meant("B", Some([1e3, 0.0, 0.0]), found.to_vec())
+                .unwrap()
+                .cut
+        );
     }
 
     #[tokio::test]
@@ -1465,9 +1586,58 @@ mod tests {
         assert!(site.1.lock().unwrap()[0].contains("!2d-122.3421!3d47.6101!"));
         let near = read("Starbucks,+1912+Pike+Pl/@47.6101,-122.3421,17z").await;
         assert_eq!(near.unwrap(), link(4));
+        // The address counts more than the middle of the map, and one that no branch has fits none.
+        for path in [
+            "Starbucks,+9+Pine+Street,+Seattle,+WA/@47.6101,-122.3421,17z",
+            "Starbucks+9+Pine+St/@47.6101,-122.3421,17z",
+            "Starbucks,+9+Pine+St",
+        ] {
+            assert_eq!(read(path).await.unwrap(), link(2), "{path}");
+        }
+        for path in [
+            "Starbucks,+7+Pine+St/@47.6101,-122.3421,17z",
+            "Starbucks,+9+Pike+Pl/@47.6101,-122.3421,17z",
+            "Starbucks,+9+Pine+St,+98101+Seattle/@47.6101,-122.3421,17z",
+        ] {
+            assert!(read(path).await.is_err(), "{path}");
+        }
         // Another town, and no town at all.
         assert!(read("Starbucks/@52.5,13.4,17z").await.is_err());
         assert!(read("Starbucks").await.is_err());
+    }
+
+    #[test]
+    fn addresses_after_the_name() {
+        let place = |title: &str, address: &str| Record {
+            title: title.into(),
+            fields: web::fields([("address", address.into())]),
+            ..Record::default()
+        };
+        let main = place("7-Eleven", "7 Main St, Reno, NV 89501, United States");
+        let tor = place("Brandenburg Gate", "Pariser Platz, 10117 Berlin, Germany");
+        let muster = place("Muster", "Hauptstraße 12, 79098 Freiburg, Germany");
+        for (label, place, fits) in [
+            ("7-Eleven", &main, true),
+            ("7-Eleven, 7 Main Street, Reno", &main, true),
+            ("7-Eleven, 8 Main St", &main, false),
+            ("7-Eleven, 11 Main St", &main, false),
+            (
+                "Muster, Hauptstr. 12, 79098 Freiburg, Allemagne",
+                &muster,
+                true,
+            ),
+            ("Muster, Hauptstrasse 12", &muster, true),
+            ("Muster, Hauptstraße 1", &muster, false),
+            ("Muster, Hauptstraße 12, 10115 Berlin", &muster, false),
+            ("Brandenburger Tor, Pariser Platz, 10117 Berlin", &tor, true),
+            (
+                "Brandenburger Tor, Pariser Platz, 10115 Berlin",
+                &tor,
+                false,
+            ),
+        ] {
+            assert_eq!(Label::new(label).leads_to(place), fits, "{label}");
+        }
     }
 
     #[test]
