@@ -320,9 +320,16 @@ async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Re
     let mut record = video(&item).ok_or_else(|| upstream("the video names no author"))?;
     if let Some((language, url)) = captions(&item) {
         match page(http, url).await {
+            Ok(vtt) if !vtt.trim_start_matches('\u{feff}').starts_with("WEBVTT") => {
+                web::lacks(&mut record, &["transcript"]);
+            }
             Ok(vtt) => {
-                record.text += &format!("\n\n## Transcript\n\n{}", spoken(&vtt));
-                record.fields.insert("transcript".into(), language.into());
+                let words = spoken(&vtt);
+                // Captions without a word are whole: nobody speaks.
+                if !words.is_empty() {
+                    record.text += &format!("\n\n## Transcript\n\n{words}");
+                    record.fields.insert("transcript".into(), language.into());
+                }
             }
             Err(e) => {
                 tracing::debug!(code = %e.code, "no transcript");
@@ -732,7 +739,8 @@ mod tests {
                     };
                     json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
                 }
-                false if path == "/captions" => return Err(upstream("gone")),
+                false if path == "/captions" && !self.1 => return Err(upstream("gone")),
+                false if path == "/captions" => json!({}),
                 false if path == "/@museum/video/75" => {
                     json!({"itemStruct":{"id":"75","author":{"uniqueId":"museum"},
                         "video":{"claInfo":{"captionInfos":[{"languageCode":"en",
@@ -797,9 +805,11 @@ mod tests {
 
     #[tokio::test]
     async fn captions_that_do_not_load_are_missing() {
-        let got = read("https://www.tiktok.com/@museum/video/75", None, false).await;
-        assert_eq!(got[0].fields["missing"], json!(["transcript"]));
-        assert!(!got[0].fields.contains_key("transcript"));
+        for empty in [false, true] {
+            let got = read("https://www.tiktok.com/@museum/video/75", None, empty).await;
+            assert_eq!(got[0].fields["missing"], json!(["transcript"]));
+            assert!(!got[0].fields.contains_key("transcript"));
+        }
     }
 
     #[tokio::test]

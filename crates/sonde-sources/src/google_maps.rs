@@ -931,7 +931,9 @@ fn review(r: &Value, place: u64) -> Option<Review> {
     let shown = r[14].as_array().into_iter().flatten();
     let images: Vec<_> = shown
         .clone()
-        .filter_map(|i| Some(json!({"type": "image", "url": i[0].as_str()?})))
+        .map(|i| web::text(i, "/0"))
+        .filter(|url| !url.is_empty())
+        .map(|url| json!({"type": "image", "url": url}))
         .collect();
     let unread = images.len() < shown.count();
     let mut record = Record {
@@ -1159,7 +1161,7 @@ mod tests {
         let mut strange = full.clone();
         strange[27] = json!(["words", "in another form"]);
         let mut unseen = full.clone();
-        unseen[14] = json!([["https://images.example/1"], [null]]);
+        unseen[14] = json!([["https://images.example/1"], [""]]);
         let unseen = review(&json!(unseen), 255).unwrap().record;
         assert_eq!(unseen.fields["missing"], json!(["media"]));
         let mut answered = full.clone();

@@ -240,7 +240,7 @@ fn media(item: &Value) -> Vec<Value> {
         };
         (!url.is_empty()).then(|| json!({ "type": kind, "url": url }))
     };
-    match item["carousel_media"].as_array() {
+    match item["carousel_media"].as_array().filter(|a| !a.is_empty()) {
         Some(all) => all.iter().filter_map(one).collect(),
         None => one(item).into_iter().collect(),
     }
@@ -276,7 +276,7 @@ fn post(item: &Value) -> Option<Record> {
     let with: Vec<_> = with.map(home).collect();
     let media = media(item);
     // Without its list only the cover is there.
-    let unread = match item["carousel_media"].as_array() {
+    let unread = match item["carousel_media"].as_array().filter(|a| !a.is_empty()) {
         Some(shows) => media.len() < shows.len(),
         None => str_at(item, "/product_type") == "carousel_container",
     };
@@ -1114,8 +1114,13 @@ mod tests {
         let got = post(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
         assert_eq!(got.fields["missing"], json!(["media"]));
-        item["carousel_media"].take();
-        assert_eq!(post(&item).unwrap().fields["missing"], json!(["media"]));
+        item["display_uri"] = json!("https://a.example/cover.jpg");
+        for none in [json!([]), json!(null)] {
+            item["carousel_media"] = none;
+            let got = post(&item).unwrap();
+            assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
+            assert_eq!(got.fields["missing"], json!(["media"]));
+        }
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);
