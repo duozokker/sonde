@@ -309,7 +309,7 @@ impl Sources {
         let posts = stream::iter(posts).map(read).buffered(READERS);
         let posts = posts.filter_map(|r| async { r.filter(|r| r.topic == SearchTopic::Post) });
         let posts = posts.take(req.max_results).collect().await;
-        Ok(source.follow(req, posts, &*self.http).await)
+        source.follow(req, posts, &*self.http).await
     }
 }
 
