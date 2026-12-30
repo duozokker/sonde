@@ -6,6 +6,7 @@
 //! - [`classify`] recognises bot walls and unrendered SPA shells without any I/O.
 //! - [`TwoCaptchaSolver`] implements `sonde_proto::CaptchaSolver`.
 
+mod budget;
 mod captcha;
 mod challenge;
 mod dns;

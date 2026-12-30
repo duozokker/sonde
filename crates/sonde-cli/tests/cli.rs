@@ -614,6 +614,7 @@ fn flags_beat_environment_and_empty_means_unset() {
                 "SONDE_DATA_DIR" => "/data",
                 "SONDE_MAX_SESSIONS" => "3",
                 "SONDE_FALLBACK_PROXY" => "http://f:8, http://g:7",
+                "SONDE_FALLBACK_PROXY_MAX_MB" => "350",
                 _ => return None,
             }
             .to_owned(),
@@ -625,6 +626,7 @@ fn flags_beat_environment_and_empty_means_unset() {
     assert!(c.default_proxy.is_none() && c.public_url.is_none());
     assert_eq!(c.data_dir, Path::new("/data"));
     assert_eq!((c.max_sessions, c.warm_pool_size), (3, 1));
+    assert_eq!(c.fallback_proxy_max_mb, 350);
     assert!(
         parse(&["sonde", "serve"])
             .remote_url(&env)

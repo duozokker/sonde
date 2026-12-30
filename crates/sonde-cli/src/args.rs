@@ -469,6 +469,9 @@ impl Cli {
         if let Some(list) = secret_var("SONDE_FALLBACK_PROXY") {
             c.fallback_proxies = ProxyConfig::parse_list(list.expose())?;
         }
+        if let Some(raw) = var(env, "SONDE_FALLBACK_PROXY_MAX_MB") {
+            c.fallback_proxy_max_mb = parse_env("SONDE_FALLBACK_PROXY_MAX_MB", &raw)?;
+        }
         c.chromium_path = serve
             .and_then(|s| s.chromium.clone())
             .or_else(|| var(env, "SONDE_CHROMIUM_PATH").map(PathBuf::from));
