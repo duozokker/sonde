@@ -184,19 +184,16 @@ impl Sources {
         let mut lists = Vec::new();
         for (name, answer) in join_all(asked).await {
             match answer {
-                Ok((records, true)) => {
-                    response.engines_failed.push(EngineFailure {
+                Ok((records, gaps)) if !gaps.is_empty() => {
+                    let failed = gaps.into_iter().map(|error| EngineFailure {
                         engine: name.to_owned(),
-                        error: SondeError::new(
-                            ErrorCode::LoginRequired,
-                            "found by web search, not by the site's own; there are more",
-                        )
-                        .with_fix("For the newest, scrape a profile, community or hashtag."),
+                        error,
                     });
+                    response.engines_failed.extend(failed);
                     response.engines_used.push(name.to_owned());
                     lists.push((name, records));
                 }
-                Ok((records, false)) => {
+                Ok((records, _)) => {
                     if records.len() < req.max_results && records.iter().any(|r| r.cut) {
                         response.engines_failed.push(EngineFailure {
                             engine: name.to_owned(),
@@ -235,13 +232,13 @@ impl Sources {
         Ok(response)
     }
 
-    /// What the source finds, and whether that came from web search because its site has no
-    /// search for visitors.
+    /// What the source finds, and what is missing if that came from web search because its site
+    /// has no search for visitors.
     async fn ask(
         &self,
         source: &dyn Source,
         req: &SearchRequest,
-    ) -> SondeResult<(Vec<Record>, bool)> {
+    ) -> SondeResult<(Vec<Record>, Vec<SondeError>)> {
         let own = if source.topics().contains(&req.topic) {
             Some(source.find(req, &*self.http).await)
         } else {
@@ -249,22 +246,23 @@ impl Sources {
         };
         match own {
             Some(Ok(records)) if !records.is_empty() || req.topic != SearchTopic::Post => {
-                Ok((records, false))
+                Ok((records, Vec::new()))
             }
             Some(Err(e)) if req.topic != SearchTopic::Post => Err(e),
             // Without a site to look at, the other sources answer.
-            Some(answer) if req.include_domains.is_empty() => answer.map(|r| (r, false)),
-            _ => Ok((self.posts_by_web(source, req).await?, true)),
+            Some(answer) if req.include_domains.is_empty() => answer.map(|r| (r, Vec::new())),
+            _ => self.posts_by_web(source, req).await,
         }
     }
 
     /// Posts that web search knows of, each read from its own page. One that cannot be read
-    /// keeps what the search engine said about it.
+    /// keeps what the search engine said about it. Never all there are, as the first error says;
+    /// another one means that a part of the search failed.
     async fn posts_by_web(
         &self,
         source: &dyn Source,
         req: &SearchRequest,
-    ) -> SondeResult<Vec<Record>> {
+    ) -> SondeResult<(Vec<Record>, Vec<SondeError>)> {
         let (name, sites, marks) =
             site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
         let now = Utc::now().timestamp();
@@ -329,14 +327,22 @@ impl Sources {
         let posts = posts.filter_map(|found| async { found.filter(fits) });
         let posts = posts.map(|(post, _)| post).take(req.max_results);
         let mut posts: Vec<_> = posts.collect().await;
-        if let (true, Some(error)) = (posts.is_empty(), refused) {
+        let mut gaps = vec![
+            SondeError::new(
+                ErrorCode::LoginRequired,
+                "found by web search, not by the site's own; there are more",
+            )
+            .with_fix("For the newest, scrape a profile, community or hashtag."),
+        ];
+        match refused {
             // What was not asked may have some.
-            return Err(error);
+            Some(error) if posts.is_empty() => return Err(error),
+            refused => gaps.extend(refused.filter(|_| ranked)),
         }
         if ranked {
             by_web::in_order(&mut posts, req);
         }
-        source.follow(req, posts, &*self.http).await
+        Ok((source.follow(req, posts, &*self.http).await?, gaps))
     }
 }
 
@@ -421,20 +427,24 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
     named && here && !asked(&req.exclude_domains)
 }
 
+/// The moment of a date. A day counts from its start, as nothing else is known.
+fn began(date: &str) -> Option<DateTime<Utc>> {
+    let start = match date.len() {
+        10 => format!("{date}T00:00:00Z"),
+        _ => date.to_owned(),
+    };
+    let start = DateTime::parse_from_rfc3339(&start).ok()?;
+    Some(start.to_utc())
+}
+
 /// Whether a post is as new as was asked for. After an exact time only one that proves it, in
 /// a range also one without a date.
 fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
     let date = record.published_date.as_deref();
-    if let Some(after) = req.published_after {
-        // A day may have begun before.
-        let start = date.map(|date| match date.len() {
-            10 => format!("{date}T00:00:00Z"),
-            _ => date.to_owned(),
-        });
-        let time = start.and_then(|start| DateTime::parse_from_rfc3339(&start).ok());
-        if time.is_none_or(|time| time < after) {
-            return false;
-        }
+    if let Some(after) = req.published_after
+        && date.and_then(began).is_none_or(|time| time < after)
+    {
+        return false;
     }
     let oldest = req.time_range.and_then(web::since);
     date.zip(oldest)

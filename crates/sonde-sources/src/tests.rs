@@ -468,6 +468,7 @@ async fn no_usable_post_and_a_failure_is_an_error() {
                 (foreign, false, Err(ErrorCode::RateLimited)),
                 (foreign, true, Ok(0)),
                 (post, false, Ok(1)),
+                (post, true, Ok(1)),
             ] {
                 let mut s = sources(Vec::new());
                 s.list = vec![Box::new(Shut(name))];
@@ -479,6 +480,11 @@ async fn no_usable_post_and_a_failure_is_an_error() {
                 let got = s.search(&req).await;
                 if let Ok(Some(hit)) = got.as_ref().map(|got| got.results.first()) {
                     assert_eq!(hit.fields["missing"], json!(["text"]), "{name}");
+                    let failed = got.as_ref().unwrap().engines_failed.iter();
+                    let failed: Vec<_> = failed.map(|f| f.error.code).collect();
+                    let mut want = vec![ErrorCode::LoginRequired];
+                    want.extend((!google).then_some(ErrorCode::RateLimited));
+                    assert_eq!(failed, want, "{name}: a failed part is told");
                 }
                 let got = got.map(|got| got.results.len()).map_err(|e| e.code);
                 assert_eq!(got, want, "{name} {range:?} {url} {google}");

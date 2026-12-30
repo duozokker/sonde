@@ -159,6 +159,8 @@ Parallel if you set `SONDE_PARALLEL_SEARCH`. `newest_first` and `published_after
 Such a list is never complete, and the answer says so. It depends on the search engines, at about
 twelve requests a search: a server they block finds little without a proxy or a search key. When
 Google's results are blocked and no other engine finds a post, you get the error, not an empty list.
+When posts were found although a part of the search failed, `engines_failed` has that error too,
+next to the `login_required` that every such list carries.
 
 A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
 `published_after` leaves out what does not prove that it is newer: posts without a date, and those

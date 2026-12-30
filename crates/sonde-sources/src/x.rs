@@ -92,6 +92,14 @@ fn target(url: &Url) -> Option<Page<'_>> {
     }
 }
 
+/// The number of the post at this address.
+pub(crate) fn number(url: &Url) -> Option<&str> {
+    match target(url)? {
+        Page::Post { id, .. } => Some(id),
+        Page::Profile(_) => None,
+    }
+}
+
 impl X {
     async fn token(&self, http: &dyn Fetcher) -> SondeResult<String> {
         let mut guest = self.guest.lock().await;

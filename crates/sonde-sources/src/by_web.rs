@@ -1,6 +1,6 @@
 //! Posts of sites that show visitors no search: web search finds them, the site is read.
 
-use crate::web;
+use crate::{began, linkedin, web, x};
 use serde_json::json;
 use sonde_proto::{
     DateTime, Record, SearchHit, SearchRequest, SearchResponse, SearchTopic, TimeRange, Url,
@@ -108,14 +108,16 @@ pub(crate) fn since(req: &SearchRequest, now: i64) -> Option<i64> {
     range.max(req.published_after.map(|time| time.timestamp()))
 }
 
-fn number(url: &Url) -> Option<&str> {
-    let mut numbers = url.path().rsplit(|c: char| !c.is_ascii_digit());
-    numbers.find(|n| n.len() > 15)
+/// The number of the post, as those who read it take it from the address.
+fn number(url: &Url) -> Option<String> {
+    let on_x = x::number(url).map(str::to_owned);
+    on_x.or_else(|| linkedin::number_of(url))
 }
 
 /// When a post was written, in Unix seconds: X and LinkedIn count time in the number of a post.
 pub(crate) fn written(url: &Url) -> Option<i64> {
-    let number: u64 = number(url)?.parse().ok()?;
+    // The first posts of X were only counted.
+    let number: u64 = number(url).filter(|n| n.len() > 15)?.parse().ok()?;
     let host = url.host_str()?.trim_start_matches("www.");
     let ms = match host {
         "x.com" | "twitter.com" => (number >> 22) + 1_288_834_974_657,
@@ -150,7 +152,7 @@ pub(crate) fn candidates(
                 .zip(since)
                 .is_some_and(|(at, since)| at < since);
             // `/kim/status/1` and `/kim/status/1/photo/1` are one post.
-            let key = number(&url).unwrap_or(url.path()).to_owned();
+            let key = number(&url).unwrap_or_else(|| url.path().to_owned());
             (hint && !old && found.insert(key)).then_some((url, hit))
         })
         .collect();
@@ -208,8 +210,8 @@ pub(crate) fn fits((post, excerpt): &Found, req: &SearchRequest) -> bool {
 pub(crate) fn in_order(posts: &mut [Record], req: &SearchRequest) {
     if req.newest_first {
         posts.sort_by_cached_key(|post| {
-            let date = post.published_date.as_deref()?;
-            Some(DateTime::parse_from_rfc3339(date).ok()?.timestamp())
+            let start = began(post.published_date.as_deref()?)?;
+            Some(start.timestamp())
         });
         posts.reverse();
     } else {
@@ -239,17 +241,22 @@ fn share(query: &str, text: &str) -> f64 {
     let mut words = parts.next().unwrap_or_default().to_owned();
     while let Some(quoted) = parts.next() {
         match parts.next() {
-            Some(_) if !text.contains(&flat(quoted)) => return 0.0,
+            Some(_) if !quotes(&text, &flat(quoted)) => return 0.0,
             Some(rest) => words = words + " " + rest,
             // The mark was no quote: `5" pipe`.
             None => words = words + " " + quoted,
         }
     }
-    let says = |w: &&str| w.chars().nth(1).is_some() && !EMPTY.contains(&format!(" {w} "));
-    let words: Vec<_> = words
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(says)
-        .collect();
+    // One letter says nothing, one sign of Chinese is a word.
+    let long = |w: &str| w.chars().nth(1).is_some() || w.chars().any(is_unspaced);
+    let says = |w: &&str| long(w) && !EMPTY.contains(&format!(" {w} "));
+    let words = words.split(|c: char| !c.is_alphanumeric());
+    let all: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+    let mut words: Vec<_> = all.iter().copied().filter(says).collect();
+    if words.is_empty() {
+        // Better than to take every post for an answer.
+        words = all;
+    }
     let found = words.iter().filter(|w| has(&said, &text, w)).count();
     if words.is_empty() {
         1.0
@@ -257,6 +264,20 @@ fn share(query: &str, text: &str) -> f64 {
         found as f64 / words.len() as f64
     }
 }
+
+/// Whether the text has this very phrase, and not only inside of longer words.
+fn quotes(text: &str, phrase: &str) -> bool {
+    let inside = |a: Option<char>, b: Option<char>| {
+        a.zip(b)
+            .is_some_and(|(a, b)| [a, b].iter().all(|c| c.is_alphanumeric() && !is_joined(*c)))
+    };
+    let (first, last) = (phrase.chars().next(), phrase.chars().next_back());
+    text.match_indices(phrase).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + phrase.len()..]);
+        !inside(before.chars().next_back(), first) && !inside(last, after.chars().next())
+    })
+}
+
 fn flat(text: &str) -> String {
     let words: Vec<_> = text.split_whitespace().collect();
     words.join(" ").to_lowercase()
@@ -285,9 +306,13 @@ fn tokens(text: &str) -> HashSet<String> {
 
 /// Of a script that writes words without spaces, or puts `and` and `the` in front without one.
 fn is_joined(c: char) -> bool {
+    is_unspaced(c) || matches!(c, '\u{590}'..='\u{6ff}')
+}
+
+/// Of a script that writes words without spaces.
+fn is_unspaced(c: char) -> bool {
     matches!(c,
-        '\u{590}'..='\u{6ff}'
-        | '\u{e00}'..='\u{eff}'
+        '\u{e00}'..='\u{eff}'
         | '\u{1000}'..='\u{109f}'
         | '\u{1780}'..='\u{17ff}'
         | '\u{3040}'..='\u{30ff}'
@@ -342,6 +367,7 @@ mod tests {
     fn hits(urls: &[&str]) -> Vec<SearchHit> {
         let hit = |url: &&str| SearchHit {
             url: (*url).to_owned(),
+            title: "a".into(),
             ..SearchHit::default()
         };
         urls.iter().map(hit).collect()
@@ -466,7 +492,9 @@ mod tests {
         is("生成AI 活用", "生成AIの活用について", 1.0);
         is("إدارة", "والإدارة الحديثة", 1.0);
         is("التسويق الرقمي", "ذكاء التسويق", 0.5);
-        is("how to", "anything", 1.0);
+        is("how to", "anything", 0.0);
+        is("how to", "How to do it", 1.0);
+        is("\"\"", "anything", 1.0);
 
         let mut req = SearchRequest::new("remote work burnout");
         let posts = ["remote", "remote work", "burnout at remote work"].map(post);
@@ -482,6 +510,58 @@ mod tests {
         req.newest_first = true;
         in_order(&mut posts, &req);
         assert_eq!(posts[0].text, "remote work");
+    }
+
+    #[test]
+    fn a_number_in_the_title_is_not_that_of_the_post() {
+        let site = "https://www.linkedin.com/posts/";
+        let urls = [
+            "a-activity-7536361547238092800-x-7540000000000000000",
+            "b-activity-7536361547238092800-y",
+            "c-activity-7536361547238092801-x-7540000000000000000",
+        ];
+        let urls = urls.map(|end| format!("{site}{end}"));
+        let at = written(&Url::parse(&urls[0]).unwrap());
+        assert_eq!(at, Some(1_796_808_611));
+        let list = hits(&[&urls[0], &urls[1], &urls[2]]);
+        let kept = candidates(vec![list], &SearchRequest::new("a"), NOW);
+        let kept: Vec<_> = kept.into_iter().map(|(_, hit)| hit.url).collect();
+        assert_eq!(kept, [&*urls[0], &*urls[2]], "one post once, another too");
+    }
+
+    #[test]
+    fn one_sign_counts_and_a_quote_ends_with_its_words() {
+        let is = |query: &str, text: &str, want: f64| {
+            assert!((share(query, text) - want).abs() < 1e-9, "{query}: {text}");
+        };
+        // One sign can be the whole question.
+        is("猫", "電車の旅", 0.0);
+        is("猫", "うちの猫です", 1.0);
+        is("猫 旅", "電車の旅", 0.5);
+        // What stands in quotes is not a part of other words.
+        is("\"AI\"", "The chair is green", 0.0);
+        is("\"AI\"", "A chair, and AI.", 1.0);
+        is("\"AI\"", "生成AIの活用", 1.0);
+        is("\"art of war\"", "The start of warmth", 0.0);
+        is("\"C++\"", "I like C++, really", 1.0);
+        is("\"猫\"", "うちの猫です", 1.0);
+    }
+
+    #[test]
+    fn a_day_is_sorted_by_its_start() {
+        let mut posts =
+            ["2026-12-01T10:00:00Z", "2026-12-29", "2026-12-29T00:00:01Z"].map(|date| Record {
+                published_date: Some(date.into()),
+                ..Record::default()
+            });
+        let mut req = SearchRequest::new("a");
+        req.newest_first = true;
+        in_order(&mut posts, &req);
+        let dates = posts.map(|post| post.published_date.unwrap());
+        assert_eq!(
+            dates,
+            ["2026-12-29T00:00:01Z", "2026-12-29", "2026-12-01T10:00:00Z"]
+        );
     }
 
     #[test]
