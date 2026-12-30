@@ -803,6 +803,34 @@ async fn words_only_the_page_gives_are_named_as_translated() {
         let named = missing.is_some_and(|m| m.to_string().contains("original text"));
         assert_eq!(named, !proxy);
     }
+    // The player's title without its description.
+    let mut video = page_record("aaaaaaaaaa1");
+    translated(&mut video, &json!({ "videoDetails": { "title": "Own" } }));
+    assert_eq!(video.fields["missing"], json!(["original text"]));
+    // Without a limit nobody asks the player. The feed dated the first one.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube
+        .read(&url, None, &Site { proxy: true })
+        .await
+        .unwrap();
+    for video in &got[1..] {
+        let named = video.fields.contains_key("missing");
+        assert_eq!(named, video.published_date.is_none());
+    }
+    assert!(got[1..].iter().any(|v| v.published_date.is_none()));
+}
+
+#[tokio::test]
+async fn a_channel_without_its_own_description_says_so() {
+    let site = Hidden {
+        proxy: true,
+        list: "UULF1",
+        feed: WITH_HIDDEN,
+        own: json!({ "externalId": "UC1", "title": "Exemple" }),
+    };
+    let (got, _) = listed_with(site, 1).await;
+    assert_eq!(got[0].title, "Exemple");
+    assert_eq!(got[0].fields["missing"], json!(["original text"]));
 }
 
 #[test]

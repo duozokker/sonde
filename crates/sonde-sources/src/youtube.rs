@@ -213,8 +213,16 @@ fn lacks(record: &mut Record, what: &str) {
 
 /// The page translates titles and descriptions. Only the player has the owner's words.
 fn translated(record: &mut Record, player: &Value) {
-    if str_at(player, "/videoDetails/title").is_empty() {
+    let own = |key: &str| player["videoDetails"][key].is_string();
+    if !own("title") || !(own("shortDescription") || record.text.is_empty()) {
         lacks(record, "original text");
+    }
+}
+
+/// Without a limit nobody asks the player. What the feed has not dated has the page's words.
+fn only_listed(videos: &mut [Record]) {
+    for video in videos.iter_mut().filter(|v| v.published_date.is_none()) {
+        translated(video, &Value::Null);
     }
 }
 
@@ -1088,18 +1096,19 @@ async fn read_channel(
     }
     let own = own.ok().and_then(Result::ok).unwrap_or_default();
     let own = &own["metadata"]["channelMetadataRenderer"];
-    let said = data.pointer_mut("/metadata/channelMetadataRenderer");
-    if let Some(said) = said.and_then(Value::as_object_mut)
-        && own["externalId"] == id
-    {
+    let mut only_translated = false;
+    if let Some(said) = data.pointer_mut("/metadata/channelMetadataRenderer") {
         for key in ["title", "description"] {
-            if !str_at(own, &format!("/{key}")).trim().is_empty() {
-                said.insert(key.into(), own[key].clone());
+            let words = str_at(own, &format!("/{key}")).trim();
+            if own["externalId"] == id && !words.is_empty() {
+                said[key] = own[key].clone();
+            } else {
+                only_translated |= said[key].as_str().is_some_and(|w| !w.trim().is_empty());
             }
         }
     }
     let mut out = vec![channel(&data, &about)?];
-    if own["externalId"] != id || str_at(own, "/title").trim().is_empty() {
+    if only_translated {
         lacks(&mut out[0], "original text");
     }
     out[0].cut = cut;
@@ -1142,6 +1151,8 @@ async fn read_channel(
     if let Some(limit) = limit {
         videos.truncate(limit);
         complete(&mut videos, true, &stale, http).await;
+    } else {
+        only_listed(&mut videos);
     }
     let kind = match listed {
         "shorts" => "short",
@@ -1214,6 +1225,8 @@ async fn read_list(
     if let Some(limit) = limit {
         videos.truncate(limit);
         complete(&mut videos, true, &HashSet::new(), http).await;
+    } else {
+        only_listed(&mut videos);
     }
     let head = Record {
         title: title.to_owned(),
