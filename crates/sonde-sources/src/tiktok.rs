@@ -298,8 +298,13 @@ async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Val
 
 /// The words of WebVTT subtitles.
 fn spoken(vtt: &str) -> String {
-    let lines = vtt.lines().skip(1).map(str::trim);
-    let words = lines.filter(|l| !l.is_empty() && !l.contains("-->"));
+    // Only what follows a time is spoken, up to the next empty line.
+    let mut timed = false;
+    let words = vtt.lines().map(str::trim).filter(|line| {
+        let time = line.contains("-->");
+        timed = time || timed && !line.is_empty();
+        timed && !time
+    });
     words.collect::<Vec<_>>().join(" ")
 }
 
@@ -320,7 +325,10 @@ async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Re
     let mut record = video(&item).ok_or_else(|| upstream("the video names no author"))?;
     if let Some((language, url)) = captions(&item) {
         match page(http, url).await {
-            Ok(vtt) if !vtt.trim_start_matches('\u{feff}').starts_with("WEBVTT") => {
+            Ok(vtt)
+                if vtt.trim_start_matches('\u{feff}').split_whitespace().next()
+                    != Some("WEBVTT") =>
+            {
                 web::lacks(&mut record, &["transcript"]);
             }
             Ok(vtt) => {
@@ -681,6 +689,7 @@ mod tests {
         assert!(captions(&json!({})).is_none());
         let vtt = "WEBVTT\n\n00:00:00.560 --> 00:00:03.820\nGuten Tag\n\n00:00:04.480 --> 00:00:05.960\nzusammen";
         assert_eq!(spoken(vtt), "Guten Tag zusammen");
+        assert_eq!(spoken("WEBVTT\n\nNOTE\nNo dialogue\n"), "");
     }
 
     #[test]
