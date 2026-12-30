@@ -640,7 +640,8 @@ fn link(id: u64) -> String {
 
 fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
     let list = list.unwrap_or_else(|e| {
-        place.text += &format!("\n\nThe reviews did not load, ask again: {}.", e.message);
+        tracing::debug!(code = %e.code, "no reviews");
+        place.fields.insert("missing".into(), json!(["reviews"]));
         Reviews::default()
     });
     if let Some(read) = list.read {
@@ -1125,7 +1126,7 @@ mod tests {
         full[5] = json!("Ci9");
         full[14] = json!([["https://images.example/1"]]);
         full[26] = json!("de");
-        full[27] = json!("Gute Lage<br>und ruhig");
+        full[27] = json!("Gute Lage ~<br>und ruhig, 50 $");
         let mut bare = full.clone();
         (bare[1], bare[27]) = (json!(1), json!(""));
         let list = json!([
@@ -1148,7 +1149,7 @@ mod tests {
         assert_eq!((got.list.len(), got.next.as_deref()), (2, Some("next")));
         assert_eq!(got.list[0].id, "Ci9");
         let got: Vec<_> = got.list.into_iter().map(|r| r.record).collect();
-        assert_eq!(got[0].text, "Gute Lage\nund ruhig");
+        assert_eq!(got[0].text, "Gute Lage ~\nund ruhig, 50 $");
         assert_eq!(
             got[0].published_date.as_deref(),
             Some("2026-10-06T07:54:05Z")
