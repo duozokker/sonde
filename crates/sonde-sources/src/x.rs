@@ -422,6 +422,12 @@ fn tweet(value: &Value) -> Option<Record> {
         "/legacy/in_reply_to_status_id_str",
     ];
     let parent = either(t, &parent).as_str();
+    let answered = [
+        "/reply_to_user_results/result/core/screen_name",
+        "/legacy/in_reply_to_screen_name",
+    ];
+    // `i` stands for any account: X finds the post by its number.
+    let answered = either(t, &answered).as_str().unwrap_or("i");
     let (media, seconds) = media(t);
     let counted = |name: &str| {
         let places = [&*format!("/counts/{name}"), &*format!("/legacy/{name}")];
@@ -444,7 +450,7 @@ fn tweet(value: &Value) -> Option<Record> {
         (
             "parent_url",
             parent
-                .map(|id| format!("https://x.com/i/status/{id}"))
+                .map(|id| format!("https://x.com/{answered}/status/{id}"))
                 .into(),
         ),
     ]);
@@ -671,6 +677,19 @@ mod tests {
         assert_eq!(got[1].fields["parent_url"], "https://x.com/ada/status/1");
         assert_eq!(got[1].fields["replies"], 9);
         assert!(thread(&list, "4").is_err());
+    }
+
+    #[test]
+    fn a_reply_names_the_post_with_its_account_if_known() {
+        let parent = |answer: Value| tweet(&answer).unwrap().fields["parent_url"].clone();
+        let mut reply = old("5", "Yes", 2);
+        reply["legacy"]["in_reply_to_status_id_str"] = "4".into();
+        assert_eq!(parent(reply.clone()), "https://x.com/i/status/4");
+        reply["legacy"]["in_reply_to_screen_name"] = "ada".into();
+        assert_eq!(parent(reply.clone()), "https://x.com/ada/status/4");
+        // As the newer queries have it.
+        reply["reply_to_user_results"] = json!({ "result": { "core": { "screen_name": "bob" } } });
+        assert_eq!(parent(reply), "https://x.com/bob/status/4");
     }
 
     #[test]
