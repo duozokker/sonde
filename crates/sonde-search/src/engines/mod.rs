@@ -11,6 +11,7 @@ mod serper;
 mod startpage;
 pub(crate) mod tonline;
 mod wikipedia;
+mod yahoo;
 
 pub use arxiv::ArxivEngine;
 pub use bing::BingHtmlEngine;
@@ -23,6 +24,7 @@ pub use serper::SerperApiEngine;
 pub use startpage::StartpageHtmlEngine;
 pub use tonline::TonlineEngine;
 pub use wikipedia::WikipediaEngine;
+pub use yahoo::YahooHtmlEngine;
 
 use crate::{
     canonical::{DomainFilter, canonicalize_url, clean_url},
@@ -34,7 +36,7 @@ use scraper::Selector;
 use serde::de::DeserializeOwned;
 use sonde_proto::{
     BrowserProfile, Bytes, ChallengeKind, Citation, ErrorCode, FetchRequest, FetchResponse,
-    Fetcher, SearchHit, SearchRequest, SearchResponse, SondeError, SondeResult, Url,
+    Fetcher, SearchHit, SearchRequest, SearchResponse, SondeError, SondeResult, TimeRange, Url,
 };
 use std::{
     collections::HashSet,
@@ -348,6 +350,43 @@ fn query_with_sites(req: &SearchRequest, max_chars: usize) -> SondeResult<String
     Ok(query)
 }
 
+/// The same for engines that pass a question on to Google and refuse an address that sends
+/// `site:` twice: a domain in quotes finds its pages too, since Google shows the address with
+/// every result. Others that come along are dropped later, as are excluded domains.
+fn query_with_quoted_sites(req: &SearchRequest, max_chars: usize) -> SondeResult<String> {
+    let filter = DomainFilter::new(&req.include_domains, &[])?;
+    let mut query: String = req.query.chars().take(max_chars).collect();
+    let mut sites = String::new();
+    for domain in filter.include() {
+        let or = if sites.is_empty() { "" } else { " OR " };
+        let part = format!("{or}\"{domain}\"");
+        // Three more for the space and the parentheses.
+        if query.chars().count() + sites.len() + part.len() + 3 > max_chars {
+            break;
+        }
+        sites.push_str(&part);
+    }
+    if sites.contains(" OR ") {
+        query.push_str(&format!(" ({sites})"));
+    } else if !sites.is_empty() {
+        query.push_str(&format!(" {sites}"));
+    }
+    Ok(query)
+}
+
+/// The first day that `published_after` or `time_range` allows, for engines that take a date.
+fn after(req: &SearchRequest) -> Option<chrono::NaiveDate> {
+    let days = req.time_range.map(|range| match range {
+        TimeRange::Day => 1,
+        TimeRange::Week => 7,
+        TimeRange::Month => 31,
+        TimeRange::Year => 366,
+    });
+    let range = days.map(|days| chrono::Utc::now() - chrono::Duration::days(days));
+    let first = range.max(req.published_after)?;
+    Some(first.date_naive())
+}
+
 fn static_url(url: &str) -> Url {
     Url::parse(url).expect("static URL")
 }
@@ -385,8 +424,13 @@ mod tests {
             query_with_sites(&req, 400).unwrap(),
             "tokio (site:docs.rs OR site:tokio.rs) -site:old.docs.rs"
         );
+        assert_eq!(
+            query_with_quoted_sites(&req, 400).unwrap(),
+            r#"tokio ("docs.rs" OR "tokio.rs")"#
+        );
         req.include_domains = vec!["a.com OR site:evil.com".into()];
         assert!(query_with_sites(&req, 400).is_err());
+        assert!(query_with_quoted_sites(&req, 400).is_err());
     }
 
     proptest! {
@@ -398,6 +442,7 @@ mod tests {
             req.exclude_domains = sites.iter().map(|s| format!("x{s}")).collect();
             req.include_domains = sites;
             prop_assert!(query_with_sites(&req, max).unwrap().chars().count() <= max);
+            prop_assert!(query_with_quoted_sites(&req, max).unwrap().chars().count() <= max);
         }
     }
 }

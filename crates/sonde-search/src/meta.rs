@@ -3,7 +3,7 @@
 use crate::{
     ArxivEngine, BingHtmlEngine, BraveApiEngine, BreakerConfig, CacheConfig, DuckDuckGoHtmlEngine,
     EngineHealth, GitHubSearchEngine, ParallelEngine, RankedList, SearchCache, SearxngEngine,
-    SerperApiEngine, StartpageHtmlEngine, TonlineEngine, WikipediaEngine,
+    SerperApiEngine, StartpageHtmlEngine, TonlineEngine, WikipediaEngine, YahooHtmlEngine,
     canonical::{DomainFilter, canonical_key, canonicalize_url, clean_url},
     fusion::fuse_allowed,
     health::Breaker,
@@ -67,6 +67,8 @@ pub enum EngineRole {
     /// Slow or tightly limited single-site engine: advanced searches, or when
     /// `include_domains` asks for its site.
     Specialist,
+    /// Only when a request names it.
+    Named,
 }
 
 impl EngineRole {
@@ -161,7 +163,11 @@ impl Member {
         let permit = self.breaker.acquire(Instant::now(), *limit * 2)?;
         let outcome = match timeout(*limit, self.engine.search(req)).await {
             Ok(Ok(response))
-                if self.is(EngineRole::Web) && relevance.is_unrelated(&response.results) =>
+                // Who asks for posts puts the address of the site into the question, and
+                // looks at the answers without it.
+                if self.is(EngineRole::Web)
+                    && req.topic != SearchTopic::Post
+                    && relevance.is_unrelated(&response.results) =>
             {
                 Err(SondeError::new(
                     ErrorCode::UpstreamFailed,
@@ -342,7 +348,7 @@ impl MetaSearchEngine {
 
     /// The engines of [`Self::from_config`], without a cache.
     pub fn with_engines(config: &SondeConfig, fetcher: Arc<dyn Fetcher>) -> MetaSearchBuilder {
-        use EngineRole::{Fallback, Reference, Specialist, Web};
+        use EngineRole::{Fallback, Named, Reference, Specialist, Web};
         let f = || Arc::clone(&fetcher);
         // With more addresses the next try more likely comes from one that is let in.
         let addresses = u32::try_from(config.fallback_proxies.len()).unwrap_or(u32::MAX);
@@ -387,6 +393,10 @@ impl MetaSearchEngine {
             .engine(
                 Arc::new(ArxivEngine::new(f())),
                 EngineProfile::site(Specialist, "arxiv.org"),
+            )
+            .engine(
+                Arc::new(YahooHtmlEngine::new(f())),
+                EngineProfile::new(Named),
             );
         if config.default_proxy.is_some() || !config.fallback_proxies.is_empty() {
             b = b.engine(
@@ -560,6 +570,7 @@ impl MetaSearchEngine {
                     false
                 }
                 EngineRole::Specialist => advanced || !filter.include().is_empty(),
+                EngineRole::Named => false,
             };
             if first {
                 plan.first.push(i);
@@ -893,6 +904,7 @@ impl MetaSearchEngine {
             engines,
             (&req.query, req.max_results),
             (req.search_depth, req.topic, req.time_range),
+            req.published_after,
             (filter.include(), filter.exclude()),
         ))
     }
@@ -1797,6 +1809,7 @@ mod tests {
                 "wikipedia",
                 "github",
                 "arxiv",
+                "yahoo",
                 "brave"
             ]
         );
