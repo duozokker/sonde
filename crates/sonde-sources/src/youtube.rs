@@ -53,6 +53,8 @@ const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItems
 const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
     isShortsEligible,ownerProfileUrl),videoDetails(videoId,title,author,channelId,shortDescription,lengthSeconds,\
     isLiveContent)";
+/// A channel in its owner's words. YouTube translates them where it can, but hardly into Zulu.
+const OWN_WORDS: &str = "metadata.channelMetadataRenderer(externalId,title,description)";
 const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(videoId,title,shortDescription),\
     captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
     audioTracks(audioTrackId,defaultCaptionTrackIndex))";
@@ -144,7 +146,8 @@ async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> So
     let client = if app {
         json!({ "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" })
     } else {
-        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": "en", "gl": "US" })
+        let hl = if parts == OWN_WORDS { "zu" } else { "en" };
+        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": hl, "gl": "US" })
     };
     body["context"] = json!({ "client": client });
     let url = format!("{SITE}/youtubei/v1/{what}");
@@ -802,7 +805,10 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
-        let timed = record.published_date.is_some();
+        let dated = record.published_date.is_some();
+        // The feed knows no length, but every other place of a video does.
+        let timed =
+            dated && (record.fields.contains_key("duration_s") || record.fields["kind"] != "video");
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -825,7 +831,7 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
             };
             let (player, mut count) = futures_util::join!(details, count);
             // The player can refuse the exact time. The page still gives the day.
-            let fallback = !timed && !player["microformat"].is_object();
+            let fallback = !dated && !player["microformat"].is_object();
             let mut page = None;
             let mut off = false;
             if fallback || (counted && count.is_none()) {
@@ -864,6 +870,25 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
         if counted {
             engagement(record, count, off);
         }
+    }
+}
+
+/// The page of a channel lacks videos where the exit's country may not see them. The feed of
+/// the same list names them, so put them back in their place. One without views may yet premiere.
+fn fill(videos: &mut Vec<Record>, feed: &HashMap<String, Record>, kind: &str) {
+    let mut gone: Vec<_> = feed
+        .values()
+        .filter(|f| videos.iter().all(|v| v.url != f.url))
+        .filter(|f| f.fields.get("views").is_some_and(|views| *views != 0))
+        .cloned()
+        .collect();
+    gone.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+    for mut video in gone {
+        // Behind the last one that is newer.
+        let date = |v: &Record| feed.get(&v.url).and_then(|f| f.published_date.clone());
+        let newer = videos.iter().rposition(|v| date(v) > video.published_date);
+        video.fields.insert("kind".into(), kind.into());
+        videos.insert(newer.map_or(0, |at| at + 1), video);
     }
 }
 
@@ -953,12 +978,14 @@ async fn read_channel(
         )
     };
     let feed = list(tab);
-    let (data, mut fresh, channel_data) = futures_util::join!(
+    let (data, own, mut fresh, channel_data) = futures_util::join!(
         show(str_at(found, "/params")),
+        ask(http, "browse", OWN_WORDS, json!({ "browseId": id })),
         newest(&feed, http),
         channel_feed(id, http)
     );
     let mut data = data?;
+    let mut listed = tab;
     // A channel without long videos may have shorts or streams.
     let (shown, others) = tabs(&data);
     if shown != Some(tab) {
@@ -971,6 +998,7 @@ async fn read_channel(
         match other {
             Some((name, params)) => {
                 let feed = list(name);
+                listed = name;
                 let (tab, feed) = futures_util::join!(show(&params), newest(&feed, http));
                 (data, fresh) = (tab?, feed);
             }
@@ -979,6 +1007,14 @@ async fn read_channel(
     }
     if first(&data, "channelMetadataRenderer")["externalId"] != id {
         return Err(upstream("YouTube did not confirm the requested channel"));
+    }
+    if let Ok(own) = own
+        && first(&own, "channelMetadataRenderer")["externalId"] == id
+        && let Some(said) = data.pointer_mut("/metadata/channelMetadataRenderer")
+    {
+        for key in ["title", "description"] {
+            said[key] = own["metadata"]["channelMetadataRenderer"][key].clone();
+        }
     }
     let about = find(&data["header"], "showEngagementPanelEndpoint");
     let about = about.into_iter().find_map(|e| first(e, "token").as_str());
@@ -992,6 +1028,12 @@ async fn read_channel(
     let grid = first(&data, "richGridRenderer");
     let (about, videos) = futures_util::join!(about, all("browse", grid, limit.unwrap_or(0), http));
     let (mut videos, cut) = videos?;
+    let kind = match listed {
+        "shorts" => "short",
+        "streams" => "live",
+        _ => "video",
+    };
+    fill(&mut videos, &fresh, kind);
     let mut out = vec![channel(&data, &about)?];
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());

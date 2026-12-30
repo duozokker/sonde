@@ -658,3 +658,62 @@ async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
     );
     assert_eq!(got[1].fields["comments"], 9886);
 }
+
+/// A channel page of an exit that may not see one video, and one not yet shown.
+struct Hidden;
+
+#[async_trait]
+impl Fetcher for Hidden {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let own = req.headers.get("X-Goog-FieldMask") == Some(OWN_WORDS);
+        let feed = req.url.query().unwrap_or_default() == "playlist_id=UULF1";
+        let body = req.body.as_ref().map_or("", |b| b.expose()).to_owned();
+        let mut response = Site { proxy: true }.fetch(req).await?;
+        if own {
+            assert!(body.contains(r#""hl":"zu""#));
+            let own = json!({ "metadata": { "channelMetadataRenderer": {
+                "externalId": "UC1", "title": "Exemple", "description": "Tout sur les exemples." } } });
+            response.body = own.to_string().into_bytes().into();
+        }
+        if feed {
+            let entry = |id: &str, day: &str, views: &str| {
+                FEED.trim_start_matches("<feed>")
+                    .trim_end_matches("</feed>")
+                    .replace("aaaaaaaaaa1", id)
+                    .replace("12-23", day)
+                    .replace("2401", views)
+            };
+            let feed = [
+                entry("premiere001", "12-24", "0"),
+                entry("aaaaaaaaaa1", "12-23", "2401"),
+                entry("hidden00001", "12-22", "7"),
+                entry("aaaaaaaaaa2", "12-21", "2401"),
+            ];
+            response.body = format!("<feed>{}</feed>", feed.concat())
+                .into_bytes()
+                .into();
+        }
+        Ok(response)
+    }
+
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test]
+async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, Some(3), &Hidden).await.unwrap();
+    let ids: Vec<_> = got[1..]
+        .iter()
+        .map(|r| &r.url[r.url.len() - 11..])
+        .collect();
+    assert_eq!(ids, ["aaaaaaaaaa1", "hidden00001", "aaaaaaaaaa2"]);
+    let hidden = &got[2];
+    assert_eq!(hidden.fields["kind"], "video");
+    assert_eq!(hidden.fields["author"], "Exemple");
+    assert_eq!(hidden.fields["comments"], 9886);
+    assert!(hidden.fields.contains_key("duration_s"));
+    assert_eq!(got[0].fields["description"], "Tout sur les exemples.");
+}
