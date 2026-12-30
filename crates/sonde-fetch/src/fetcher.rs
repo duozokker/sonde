@@ -282,7 +282,8 @@ impl WreqFetcher {
             return self.run_fallbacks(&req, known.proxy).await;
         }
         let direct = self.run(req.clone(), None).await?;
-        if !refused(&direct) {
+        // Others may have used up the rest in the meantime.
+        if !refused(&direct) || self.budget.is_spent() {
             return Ok(direct);
         }
         match self.run_fallbacks(&req, known.proxy).await {
@@ -331,6 +332,9 @@ impl WreqFetcher {
                 answer = got;
             }
             proxy = self.after(host, proxy);
+            if self.budget.is_spent() {
+                break;
+            }
         }
         answer
     }
@@ -473,7 +477,7 @@ impl WreqFetcher {
             let Some(next) = next else {
                 break (response, shared);
             };
-            drain(response).await;
+            drain(response, count).await;
 
             if rewrites_to_get(status, &method) {
                 method = Method::GET;
@@ -678,12 +682,12 @@ pub(crate) async fn read_body(
     Ok((body.into(), false))
 }
 
-async fn drain(response: Response) {
+async fn drain(response: Response, count: impl Fn(usize)) {
     let small = response
         .content_length()
         .is_some_and(|n| n <= REDIRECT_DRAIN_BYTES as u64);
     if small {
-        let read = read_body(response, REDIRECT_DRAIN_BYTES, "", |_| ());
+        let read = read_body(response, REDIRECT_DRAIN_BYTES, "", count);
         let _ = tokio::time::timeout(REDIRECT_DRAIN_TIME, read).await;
     }
 }

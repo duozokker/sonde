@@ -31,13 +31,17 @@ impl Budget {
     }
 
     fn add_on(&self, day: i64, bytes: u64) {
+        if self.max == 0 {
+            return;
+        }
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if used.0 != day {
+        // At midnight somebody may still come with yesterday.
+        if used.0 < day {
             *used = (day, 0);
         }
         let before = used.1;
         used.1 = before.saturating_add(bytes);
-        if self.max > 0 && before < self.max && used.1 >= self.max {
+        if before < self.max && used.1 >= self.max {
             let mb = self.max / MB;
             tracing::warn!(
                 mb,
@@ -48,7 +52,7 @@ impl Budget {
 
     fn is_spent_on(&self, day: i64) -> bool {
         let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        self.max > 0 && used.0 == day && used.1 >= self.max
+        self.max > 0 && used.0 >= day && used.1 >= self.max
     }
 }
 
@@ -66,6 +70,10 @@ mod tests {
         assert!(!budget.is_spent_on(2));
         budget.add_on(2, 1);
         assert!(!budget.is_spent_on(2), "yesterday's does not count");
+        budget.add_on(1, 1);
+        budget.add_on(2, MB - 2);
+        assert!(budget.is_spent_on(2), "nothing of today is lost");
+        assert!(budget.is_spent_on(1));
         let off = Budget::default();
         off.add_on(1, u64::MAX);
         assert!(!off.is_spent_on(1));
