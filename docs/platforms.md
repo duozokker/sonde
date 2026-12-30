@@ -16,9 +16,9 @@ refused the direct request, or where the last column says so.
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, connections up to 500, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, reposts, media, up to about 10 comments with their replies counted | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
-| Instagram | profile | Biography, website, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 12 of 12 | not needed | 2.2 s, 3.3 s for 10 posts, 11 s for 50 | Public JSON of its pages |
-| Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
-| Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
+| Instagram | profile | Biography, website, category, whether it is a business, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 36 of 40 | not needed | 1.1 s, 1.4 s for 10 posts | Public JSON of its pages |
+| Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 38 of 38 | not needed | 0.7 s | Public JSON of its pages |
+| Instagram | hashtag | The newest posts of up to 36 accounts behind its popular reels, half of them from the last two days. No list of the latest of everybody | 34 of 39 | not needed | 4.3 s | Public JSON of its pages |
 | TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
 | TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, comment count and up to `--max-items` public comments ranked by likes, including pictures and stickers | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
@@ -37,6 +37,13 @@ refused the direct request, or where the last column says so.
 | XING | company | The page as Markdown | 3 of 3 | 3 of 3 | 0.6 s | Normal |
 | Reddit | post | **Title and author.** Text, date, counts and comments when the archive Arctic Shift answers; it was down that day | 11 of 11 | not needed | 0.3 s | Official embed endpoint, archive |
 | Reddit | subreddit | Posts with counts and sometimes members, from an archive: each record names it and says how old its counts are. While Arctic Shift is down, 3 to 25 posts of the last front page the Internet Archive copied, hours to 16 months old. About three communities a minute | 11 of 11, first round 10 | not needed | 4.3 s | Archives. Reddit itself refuses servers and the proxy |
+
+Instagram was measured again on 30 December 2026 with 40 targets per row, once, from a server in
+Germany. Of the four profiles, two are for adults only and ask visitors to log in, one is private, and
+one has no embed page to tell its number of posts. 37 posts were compared with
+another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
+Likes are missing where the account hides them.
+The time for 10 posts is from before 12 more were read to find the newest.
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
 compared with what the page or another reader shows. YouTube and LinkedIn were read twice too
@@ -107,10 +114,10 @@ queries, a third of them technical and a third German:
 | Source | Queries with results | Note |
 |---|---|---|
 | Bluesky | 12 of 12 | |
-| YouTube | 12 of 12 | Exact time, likes and whole description of every hit with the proxy, else the day. No number of comments: scrape the video for it. `time_range` holds |
+| YouTube | 12 of 12 | Exact time, likes and description with the proxy, else the day. Use `--depth advanced` to request comment counts too |
 | Hacker News | 7 of 12 | English and technical. Slow on some days, left out after 5 s |
 | Mastodon | 4 of 12 | Hashtags only: the words of the query joined to one tag |
-| Instagram | 6 of 6 | Reels only. `#hashtag` finds those that carry it |
+| Instagram | 6 of 6 | Popular reels. For a single `#hashtag` the newest posts of the accounts behind them. Where Instagram has no popular ones, those of the accounts that web search finds |
 | TikTok | 6 of 6 | About 10 popular videos of one hashtag: the words of the query joined to one tag. Seldom recent |
 | Threads | 2 of 12 | Shows visitors results only for popular topics |
 
@@ -124,6 +131,21 @@ like any other. Such a list is never complete, favours older and popular posts, 
 so. It depends on the search engines: a server they block finds little without a proxy or a search
 key.
 
+## YouTube dates and counts
+
+For video search alone, pass `{"query":"space telescope","topic":"post","engines":["youtube"],
+"max_results":10,"search_depth":"advanced","newest_first":true,"published_after":"2026-12-01T00:00:00Z"}`
+to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cutoff wins.
+Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
+and may omit recent uploads.
+Basic search skips the extra request for each comment count. Advanced search, video pages and
+channel lists with a limit report zero when the page says comments are off. The `missing`
+list names unknown totals and absent channel IDs. When comments were requested,
+`comments_end: true` on the video means the last page of top-level comments was returned
+or comments are off. The displayed total includes replies.
+Channel profiles include `channel_id`, the original `description` and the creation date
+in `joined`, with the UTC time when the channel feed supplies it.
+
 ## Transcripts
 
 A YouTube transcript is in the language of the video: the captions that people wrote, else the
@@ -132,6 +154,12 @@ where a video has captions only in others. YouTube dubs many videos by machine a
 for every dub; these come last. Where people wrote all captions, YouTube does not say what is
 spoken. Then the owner's description decides, `lang` is missing, and a song described in another
 language may come with a translation. Sonde never asks YouTube to translate captions.
+
+Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
+regional variant. Human captions come first, then automatic ones, including those of a dub.
+Without a match the normal choice applies. `automatic_captions` identifies an automatic
+track. A playable video with an explicitly empty track list has `captions_available: false`.
+When the request failed, the text says so and neither field is present.
 
 ## When only a login helps
 
@@ -156,6 +184,14 @@ embed page shows. An answer that has less than usual says so in `missing`, for e
 A profile page may send the address of a server to the login form, and then needs the proxy. The
 page of a post does not. Tested on 29 December 2026 with 6 profiles and 5 posts while Sonde's
 queries were blocked on purpose: Instagram itself refused none of 410 from one address that day.
+A hashtag takes about 50 requests, an account with 10 posts about 28: its list is only roughly by
+time, so 12 more posts are read before the newest are chosen.
+
+The list of an account is what Instagram counts. On 30 December 2026 it refused that query to one
+address after roughly 2,000 of them within 13 minutes, while posts and profiles still answered. A
+hashtag needs up to 36 lists, an account with 10 posts two. Posts that come from the embed page
+instead are always named in `missing`, as `older posts` when there are fewer than asked for, else
+as `some posts`.
 
 ## Terms and personal data
 
