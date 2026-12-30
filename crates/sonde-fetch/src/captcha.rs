@@ -120,7 +120,7 @@ impl TwoCaptchaSolver {
             .send()
             .await
             .map_err(unreachable)?;
-        let (bytes, _) = read_body(response, MAX_REPLY_BYTES, PROVIDER)
+        let (bytes, _) = read_body(response, MAX_REPLY_BYTES, PROVIDER, |_| ())
             .await
             .map_err(|_| upstream("could not read the 2captcha reply"))?;
         // Parse errors can quote the input, which may hold the token.

@@ -1,6 +1,7 @@
 //! `wreq`-backed [`Fetcher`].
 
 use crate::{
+    budget::Budget,
     challenge,
     dns::{Pin, PinnedResolver},
     error::{proxy_auth_error, transport_error, unreachable_through_proxy},
@@ -161,6 +162,7 @@ pub struct WreqFetcher {
     guard: Arc<dyn EgressGuard>,
     default_proxy: Option<ProxyConfig>,
     fallback_proxies: Vec<ProxyConfig>,
+    budget: Budget,
     walled: Mutex<HashMap<String, Wall>>,
     resting: Resting,
     spread: RandomState,
@@ -221,6 +223,7 @@ impl WreqFetcher {
             guard,
             default_proxy,
             fallback_proxies: Vec::new(),
+            budget: Budget::default(),
             walled: Mutex::default(),
             resting: Resting::default(),
             spread: RandomState::new(),
@@ -232,7 +235,17 @@ impl WreqFetcher {
 
     pub fn from_config(config: &SondeConfig, guard: Arc<dyn EgressGuard>) -> SondeResult<Self> {
         let new = Self::new(guard, config.default_proxy.clone())?;
-        Ok(new.with_fallback_proxies(config.fallback_proxies.clone()))
+        Ok(new
+            .with_fallback_proxies(config.fallback_proxies.clone())
+            .with_fallback_budget(config.fallback_proxy_max_mb))
+    }
+
+    /// Do without the fallback proxies for the rest of the day (UTC) after so many megabytes.
+    /// 0 is unlimited.
+    #[must_use]
+    pub fn with_fallback_budget(mut self, mb: u64) -> Self {
+        self.budget = Budget::of_mb(mb);
+        self
     }
 
     /// Repeat a `GET` through one of `proxies` when the site turned the direct request away,
@@ -260,7 +273,7 @@ impl WreqFetcher {
             && (req.only_asks
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
-        if self.fallback_proxies.is_empty() || !eligible {
+        if self.fallback_proxies.is_empty() || !eligible || self.budget.is_spent() {
             return self.run(req, default).await;
         }
         let host = req.url.host_str().unwrap_or_default();
@@ -384,6 +397,13 @@ impl WreqFetcher {
         let mut redirects = Vec::new();
         let jar = self.redirect_cookies.then(|| Arc::new(Jar::default()));
         let mut proxy_pin = None;
+        // Without a default proxy, `standard` is a fallback proxy.
+        let paid = standard.is_some() && self.default_proxy.is_none();
+        let count = |bytes: usize| {
+            if paid {
+                self.budget.add(bytes);
+            }
+        };
 
         let (response, shared) = loop {
             require_http(&url)?;
@@ -426,6 +446,8 @@ impl WreqFetcher {
             if shared {
                 self.resting.check(&url)?;
             }
+            let sent = headers.iter().map(|(k, v)| k.as_str().len() + v.len());
+            count(url.as_str().len() + sent.sum::<usize>() + body.as_ref().map_or(0, |b| b.len()));
             let response = send(
                 &client,
                 &url,
@@ -440,6 +462,8 @@ impl WreqFetcher {
                 return Err(unreachable_through_proxy(&host));
             }
 
+            let got = response.headers().iter();
+            count(got.map(|(k, v)| k.as_str().len() + v.len()).sum());
             let status = response.status().as_u16();
             let next = if redirects.len() < usize::from(req.max_redirects) {
                 redirect_target(status, response.headers(), &url)
@@ -474,7 +498,7 @@ impl WreqFetcher {
             (Bytes::new(), has_body)
         } else if has_body {
             let host = url.host_str().unwrap_or_default();
-            read_body(response, req.max_bytes, host).await?
+            read_body(response, req.max_bytes, host, count).await?
         } else {
             (Bytes::new(), false)
         };
@@ -632,6 +656,7 @@ pub(crate) async fn read_body(
     response: Response,
     max: usize,
     host: &str,
+    count: impl Fn(usize),
 ) -> SondeResult<(Bytes, bool)> {
     let expected = response.content_length().unwrap_or(0);
     let capacity = usize::try_from(expected)
@@ -642,6 +667,7 @@ pub(crate) async fn read_body(
     let mut stream = std::pin::pin!(response.bytes_stream());
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| transport_error(&e, host, false))?;
+        count(chunk.len());
         let room = max - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
@@ -657,7 +683,7 @@ async fn drain(response: Response) {
         .content_length()
         .is_some_and(|n| n <= REDIRECT_DRAIN_BYTES as u64);
     if small {
-        let read = read_body(response, REDIRECT_DRAIN_BYTES, "");
+        let read = read_body(response, REDIRECT_DRAIN_BYTES, "", |_| ());
         let _ = tokio::time::timeout(REDIRECT_DRAIN_TIME, read).await;
     }
 }

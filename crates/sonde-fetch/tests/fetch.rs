@@ -612,6 +612,35 @@ async fn the_fallback_proxy_serves_only_sites_that_refuse() {
 }
 
 #[tokio::test]
+async fn the_fallback_proxy_is_not_used_past_its_budget() {
+    let site = Server::start(|seen| match seen.target.as_str() {
+        "/open" => Reply::html(&"x".repeat(2_000_000)),
+        _ => Reply::new(403, "no"),
+    })
+    .await;
+    let proxy = Server::start(tunnel_to(|_| Reply::html(&"x".repeat(600_000)))).await;
+    let config = ProxyConfig::parse(&format!("http://localhost:{}", proxy.addr.port())).unwrap();
+    for (mb, through) in [(1, 2), (0, 4)] {
+        let fetcher = WreqFetcher::new(TestGuard::with(&[("wall.test", site.addr)]), None)
+            .unwrap()
+            .with_fallback_proxies([config.clone()])
+            .with_fallback_budget(mb);
+        let ask = async |path: &str, via_fallback| {
+            let mut req = FetchRequest::new(site.url_for("wall.test", path));
+            req.via_fallback = via_fallback;
+            fetcher.fetch(req).await.unwrap().status
+        };
+        assert_eq!(ask("/open", false).await, 200, "direct traffic is free");
+        let mut got = Vec::new();
+        for via_fallback in [false, false, false, true] {
+            got.push(ask("/x", via_fallback).await);
+        }
+        let past = vec![403; 4 - through];
+        assert_eq!(got, [vec![200; through], past].concat(), "{mb} MB");
+    }
+}
+
+#[tokio::test]
 async fn too_many_requests_is_no_reason_to_take_another_address() {
     let site = Server::start(|seen| match seen.target.as_str() {
         "/busy" => Reply::new(429, "").header("Retry-After", "1"),
