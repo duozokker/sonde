@@ -1011,6 +1011,9 @@ async fn complete(
             {
                 record.text = page.text;
                 mark(record, "missing", "description", false);
+                if dated && !record.text.is_empty() {
+                    lacks(record, "original text");
+                }
             }
             update(record, page.fields);
         }
@@ -1043,22 +1046,67 @@ async fn complete(
 /// The page of a channel lacks videos depending on the exit, perhaps those its country may not
 /// see. The feed of the same list names them: put them where the feed has them, next to one that
 /// both have. One without views stays out, it may yet premiere. These have no `kind` yet.
-fn fill(videos: &mut Vec<Record>, feed: &[Record]) -> bool {
+fn fill(videos: &mut Vec<Record>, feed: &[Record], gaps: &mut Vec<(usize, usize, usize)>) -> bool {
     let place = |videos: &[Record], f: &Record| videos.iter().position(|v| v.url == f.url);
     let shared: Vec<_> = feed.iter().filter_map(|f| place(videos, f)).collect();
     // In another order the feed cannot tell a place.
-    if shared.is_empty() || !shared.is_sorted() {
+    let mut seen = HashSet::new();
+    if shared.is_empty() || !shared.is_sorted() || !feed.iter().all(|v| seen.insert(&v.url)) {
         return false;
     }
+    // Between two shared videos each source may have its own run of videos.
+    // Before the first shared video the page comes first, elsewhere the feed does.
+    let mut start = 0;
+    let mut gap = |end: usize, added: usize| {
+        if added > 0 && start + added < end {
+            let split = if start == 0 {
+                end - added
+            } else {
+                start + added
+            };
+            gaps.push((start, split, end));
+        }
+        start = end + 1;
+    };
     let mut at = shared[0];
+    let mut added = 0;
     for video in feed {
         if let Some(there) = place(videos, video) {
+            gap(there, added);
+            added = 0;
             at = there + 1;
         } else if video.fields.get("views").is_some_and(|n| *n != 0) {
             videos.insert(at, video.clone());
+            added += 1;
             at += 1;
         }
     }
+    gap(videos.len(), added);
+    true
+}
+
+/// Order only a mixed gap, preserving each source's own sequence. A day or a tie
+/// between sources cannot establish which video came first.
+fn order_gap(videos: &mut [Record], &(start, split, end): &(usize, usize, usize)) -> bool {
+    let Some(run) = videos.get_mut(start..end) else {
+        return false;
+    };
+    let (a, b) = run.split_at(split - start);
+    let dated = |r: &Record| {
+        r.published_date
+            .as_deref()
+            .is_some_and(|s| s.ends_with('Z'))
+    };
+    let newest = |x: &Record, y: &Record| x.published_date >= y.published_date;
+    if !run.iter().all(dated)
+        || !a.is_sorted_by(newest)
+        || !b.is_sorted_by(newest)
+        || a.iter()
+            .any(|x| b.iter().any(|y| x.published_date == y.published_date))
+    {
+        return false;
+    }
+    run.sort_by(|x, y| y.published_date.cmp(&x.published_date));
     true
 }
 
@@ -1196,7 +1244,10 @@ async fn read_channel(
     // the feed does not.
     let empty_playlist = fresh.as_ref().is_some_and(Vec::is_empty);
     let mut fresh = fresh.unwrap_or_default();
-    let checked = listed != "streams" && tabs(&data).0 == Some(listed) && fill(&mut videos, &fresh);
+    let mut gaps = Vec::new();
+    let checked = listed != "streams"
+        && tabs(&data).0 == Some(listed)
+        && fill(&mut videos, &fresh, &mut gaps);
     let own = own.ok().and_then(Result::ok).unwrap_or_default();
     let own = &own["metadata"]["channelMetadataRenderer"];
     let mut only_translated = false;
@@ -1219,9 +1270,6 @@ async fn read_channel(
         && !cut
         && !marked(&out[0], "rounded", "posts")
         && out[0].fields.get("posts").and_then(Value::as_u64) == Some(videos.len() as u64);
-    if limit != Some(0) && !checked && !complete_page {
-        lacks(&mut out[0], "unchecked order");
-    }
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());
     let (created, recent) = channel_data.unwrap_or_default();
@@ -1263,11 +1311,17 @@ async fn read_channel(
             ),
         ]));
     }
+    // Resolve from both feeds before truncating, then use any exact player times.
+    gaps.retain(|gap| !order_gap(&mut videos, gap));
     if let Some(limit) = limit {
         videos.truncate(limit);
         complete(&mut videos, true, &stale, http).await;
+        gaps.retain(|gap| !order_gap(&mut videos, gap));
     } else {
         only_listed(&mut videos);
+    }
+    if limit != Some(0) && !complete_page && (!checked || !gaps.is_empty()) {
+        lacks(&mut out[0], "unchecked order");
     }
     let kind = match listed {
         "shorts" => "short",

@@ -137,6 +137,7 @@ impl Fetcher for Site {
             "player" => json!({
                 "microformat": { "playerMicroformatRenderer": {
                     "publishDate": match id {
+                        "aaaaaaaaaa2" => "2026-12-22T20:00:02Z",
                         "searchhit01" => "2017-10-06T03:11:24Z",
                         "searchhit02" => "2017-10-06T03:11:25Z",
                         "searchhit03" => "2017-10-06T03:11:26Z",
@@ -1063,5 +1064,42 @@ async fn an_empty_playlist_needs_the_full_page_total() {
         };
         let (got, _) = listed_with(site, limit).await;
         assert_eq!(marked(&got[0], "missing", "unchecked order"), unchecked);
+    }
+}
+
+#[tokio::test]
+async fn a_dated_video_can_still_have_only_a_translated_description() {
+    let mut list = feed(&FEED.replace("<media:description>Two\nlines</media:description>", ""));
+    let stale = HashSet::from([list[0].url.clone()]);
+    complete(&mut list, false, &stale, &Site { proxy: false }).await;
+    assert_eq!(list[0].text, "Short.");
+    assert_eq!(
+        list[0].fields.get("missing"),
+        Some(&json!(["original text"]))
+    );
+}
+
+#[tokio::test]
+async fn two_videos_in_the_same_gap_need_exact_times_to_decide_their_order() {
+    // The page has 1, 2, 3. The playlist has 1, hidden, 3.
+    for proxy in [false, true] {
+        let site = Hidden {
+            proxy,
+            list: "UULF1",
+            feed: &[
+                ("aaaaaaaaaa1", "12-23", "2401"),
+                ("hidden00000", "12-22", "7"),
+                ("aaaaaaaaaa3", "12-21", "2401"),
+            ],
+            own: json!({}),
+        };
+        let (got, ids) = listed_with(site, 4).await;
+        // The player dates 2 one second after the hidden upload. The page gives only a day.
+        let mut expected = ["aaaaaaaaaa1", "hidden00000", "aaaaaaaaaa2", "aaaaaaaaaa3"];
+        if proxy {
+            expected.swap(1, 2);
+        }
+        assert_eq!(ids, expected);
+        assert_eq!(marked(&got[0], "missing", "unchecked order"), !proxy);
     }
 }
