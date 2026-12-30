@@ -56,10 +56,22 @@ fn home(name: &str) -> String {
     format!("https://www.tiktok.com/@{name}")
 }
 
-/// Exact numbers come as text, rounded ones as numbers.
+/// Exact numbers come as text. Those that come as numbers are rounded from ten thousand on, and
+/// then they are none.
 fn count(item: &Value, key: &str) -> Value {
     let exact = str_at(&item["statsV2"], &format!("/{key}")).parse::<u64>();
-    exact.map_or_else(|_| item["stats"][key].clone(), Value::from)
+    let small = || item["stats"][key].as_u64().filter(|n| *n < 10_000);
+    exact.ok().or_else(small).into()
+}
+
+/// Names the counts that are not there.
+fn lacks_counts(record: &mut Record, names: &[&str]) {
+    let fields = &record.fields;
+    let gone = names.iter().filter(|name| !fields.contains_key(**name));
+    let gone: Vec<_> = gone.copied().collect();
+    if !gone.is_empty() {
+        web::lacks(record, &gone);
+    }
 }
 
 /// The flat description loses line breaks. Only replace it when every word survives.
@@ -108,7 +120,7 @@ fn video(item: &Value) -> Option<Record> {
     };
     let lang = Some(str_at(item, "/textLanguage")).filter(|l| *l != "un");
     let seconds = item["video"]["duration"].as_u64().filter(|s| *s > 0);
-    Some(Record {
+    let mut record = Record {
         topic: SearchTopic::Post,
         title: format!("{name}: {}", headline(&text)),
         url: format!("{}/{part}/{id}", home(name)),
@@ -135,7 +147,12 @@ fn video(item: &Value) -> Option<Record> {
             ("missing", missing.into()),
         ]),
         ..Record::default()
-    })
+    };
+    lacks_counts(&mut record, &["likes", "comments", "shares", "views"]);
+    if !item["desc"].is_string() {
+        web::lacks(&mut record, &["text"]);
+    }
+    Some(record)
 }
 
 /// What a page holds for its own scripts.
@@ -150,7 +167,7 @@ fn account(info: &Value) -> Option<Record> {
     if name.is_empty() {
         return None;
     }
-    Some(Record {
+    let mut record = Record {
         title: str_at(user, "/nickname").to_owned(),
         url: home(name),
         text: str_at(user, "/signature").trim().to_owned(),
@@ -170,7 +187,9 @@ fn account(info: &Value) -> Option<Record> {
             ),
         ]),
         ..Record::default()
-    })
+    };
+    lacks_counts(&mut record, &["followers", "following", "posts", "likes"]);
+    Some(record)
 }
 
 /// A video published on the full second ends one page and starts the next.
@@ -240,8 +259,10 @@ fn embedded_profile(data: &Value) -> Option<Vec<Record>> {
     let mut videos: Vec<_> = videos.collect();
     videos.sort_by_key(|v| std::cmp::Reverse(str_at(v, "/id").parse::<u64>().ok()));
     out.extend(videos.into_iter().filter_map(|v| {
-        video(&json!({ "id": v["id"], "desc": v["desc"], "author": user,
-            "stats": { "playCount": v["playCount"] } }))
+        let mut video = video(&json!({ "id": v["id"], "desc": v["desc"], "author": user,
+            "stats": { "playCount": v["playCount"] } }))?;
+        web::lacks(&mut video, &["time"]);
+        Some(video)
     }));
     Some(out)
 }
@@ -375,7 +396,9 @@ fn comment(video: &str, c: &Value) -> Record {
     let name = str_at(c, "/user/nickname");
     let text = str_at(c, "/text");
     let profile = (!handle.is_empty()).then(|| home(handle));
-    Record {
+    let media = attachments(c);
+    let empty = text.trim().is_empty() && media.as_array().is_none_or(Vec::is_empty);
+    let mut record = Record {
         topic: SearchTopic::Post,
         title: format!("{name}: {}", headline(text)),
         // As in the links that TikTok makes for sharing a comment.
@@ -389,10 +412,14 @@ fn comment(video: &str, c: &Value) -> Record {
             ("author_url", profile.into()),
             ("likes", c["digg_count"].clone()),
             ("replies", c["reply_comment_total"].clone()),
-            ("media", attachments(c)),
+            ("media", media),
         ]),
         ..Record::default()
+    };
+    if empty {
+        web::lacks(&mut record, &["text"]);
     }
+    record
 }
 
 /// TikTok can return fewer than 50 comments even when asked for 100. Read overlapping
@@ -577,6 +604,41 @@ mod tests {
     use sonde_proto::mock::MockRuntime;
     use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList, SondeRuntime};
 
+    /// The numbers of a post with so many comments.
+    fn counts(comments: u64) -> Value {
+        json!({ "diggCount": 9, "commentCount": comments, "shareCount": 0, "playCount": 99 })
+    }
+
+    #[test]
+    fn a_rounded_or_absent_number_is_missing() {
+        let mut item = json!({ "id": "71", "desc": "One", "author": { "uniqueId": "ada" },
+            "stats": { "diggCount": 2_800_000, "commentCount": 9_999, "shareCount": 0 },
+            "statsV2": { "playCount": "2795940" } });
+        let got = video(&item).unwrap();
+        assert_eq!(got.fields["comments"], 9_999);
+        assert_eq!(got.fields["views"], 2_795_940);
+        assert!(!got.fields.contains_key("likes"));
+        assert_eq!(got.fields["missing"], json!(["likes"]));
+        item["statsV2"] = json!({ "diggCount": "2795940" });
+        item["desc"].take();
+        let got = video(&item).unwrap();
+        assert_eq!(got.fields["missing"], json!(["views", "text"]));
+        let info = json!({ "user": { "uniqueId": "ada" }, "stats": { "followerCount": 10_000,
+            "followingCount": 0, "videoCount": 7, "heartCount": 1 } });
+        assert_eq!(
+            account(&info).unwrap().fields["missing"],
+            json!(["followers"])
+        );
+    }
+
+    #[test]
+    fn a_comment_without_words_or_a_picture_says_so() {
+        let mut said = json!({ "cid": "1", "text": " ", "user": { "unique_id": "bob" } });
+        assert_eq!(comment("v", &said).fields["missing"], json!(["text"]));
+        said["image_list"] = json!([{ "origin_url": { "url_list": ["https://a.example/1.jpg"] } }]);
+        assert!(!comment("v", &said).fields.contains_key("missing"));
+    }
+
     #[test]
     fn an_account_with_exact_numbers() {
         let info = json!({
@@ -636,7 +698,7 @@ mod tests {
     #[test]
     fn photos_are_posts() {
         let mut item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
-            "author": { "uniqueId": "ada" }, "textLanguage": "un",
+            "stats": counts(0), "author": { "uniqueId": "ada" }, "textLanguage": "un",
             "imagePost": { "images": [{ "imageURL": { "urlList": ["https://a.example/1.jpg"] } }] } });
         let got = video(&item).unwrap();
         assert_eq!(got.url, "https://www.tiktok.com/@ada/photo/71");
@@ -662,6 +724,8 @@ mod tests {
         assert_eq!(got[0].fields["followers"], 28);
         assert_eq!(got[1].url, "https://www.tiktok.com/@ada/video/71");
         assert_eq!(got[1].fields["views"], 37);
+        let gone = json!(["likes", "comments", "shares", "time"]);
+        assert_eq!(got[1].fields["missing"], gone);
         assert!(embedded_profile(&json!({})).is_none());
     }
 
@@ -738,7 +802,7 @@ mod tests {
                 }
                 false if path == "/@museum/video/74" => {
                     json!({"itemStruct":{"id":"74","author":{"uniqueId":"museum"},
-                        "stats":{"commentCount":1}}})
+                        "desc":"","stats":counts(1)}})
                 }
                 true => {
                     let page = match query.rsplit('=').next() {
@@ -754,7 +818,7 @@ mod tests {
                 false if path == "/captions" && !self.1 => return Err(upstream("gone")),
                 false if path == "/captions" => json!({}),
                 false if path == "/@museum/video/75" => {
-                    json!({"itemStruct":{"id":"75","author":{"uniqueId":"museum"},
+                    json!({"itemStruct":{"id":"75","author":{"uniqueId":"museum"},"desc":"","stats":counts(0),
                         "video":{"claInfo":{"captionInfos":[{"languageCode":"en",
                             "captionFormat":"webvtt","url":"https://a.example/captions"}]}}}})
                 }
@@ -767,7 +831,7 @@ mod tests {
                 false if path == "/p" || path == "/@museum/photo/73" => json!({}),
                 false => {
                     json!({ "a": {"itemStruct":{"id":"99"}}, "itemStruct": { "id": "71", "desc": "One",
-                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } })
+                    "author": { "uniqueId": "ada" }, "stats": counts(4) } })
                 }
             };
             let mut got = self.0.fetcher().fetch(req).await?;
