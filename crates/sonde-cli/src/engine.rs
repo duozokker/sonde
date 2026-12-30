@@ -44,8 +44,10 @@ impl Engine {
             .mode(0o700)
             .create(&config.data_dir)?;
         let egress: Arc<dyn EgressGuard> = Arc::new(DefaultEgressGuard::from(&config));
-        let fetcher: Arc<dyn Fetcher> =
-            Arc::new(WreqFetcher::from_config(&config, egress.clone())?);
+        let fetcher: Arc<dyn Fetcher> = Arc::new(
+            // Some sites answer only who comes back from a redirect with its cookie.
+            WreqFetcher::from_config(&config, egress.clone())?.with_redirect_cookies(true),
+        );
         let extractor: Arc<dyn Extractor> = Arc::new(DefaultExtractor::default());
         let proxy = LocalEgressProxy::new(egress.clone())
             .with_trusted_proxies(config.default_proxy.clone())

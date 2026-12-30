@@ -10,7 +10,7 @@ Sonde runs without any of these. All are environment variables.
 | `SONDE_FALLBACK_PROXY` | `http://` or `socks5://` proxy for pages that refuse a direct request. With several, separated by commas, a site that refuses one is asked through the next, three at most for one page. Browsers use the first. Also turns on Startpage as a search engine, asked only when the free ones fall short. Suits residential proxies billed by traffic |
 | `SONDE_DEFAULT_PROXY` | The same for all traffic, always |
 | `SONDE_BRAVE_API_KEY`, `SONDE_SERPER_API_KEY`, `SONDE_SEARXNG_URL` | More search engines |
-| `SONDE_PARALLEL_SEARCH` | `1` also asks Parallel's hosted search when the other engines come up short. Sends those queries to a third party; read its terms first |
+| `SONDE_PARALLEL_SEARCH` | `1` also asks Parallel's hosted search when the other engines come up short, and for posts on LinkedIn. Sends those queries to a third party; read its terms first |
 | `SONDE_TWOCAPTCHA_KEY` | Solves captchas for requests that ask with `solve_challenges` |
 | `SONDE_BROWSER_DISPLAY` | `xvfb` gives every browser a screen of its own, `headless` none, `headed` uses `DISPLAY`. Default: `xvfb` if installed |
 | `SONDE_MAX_SESSIONS` | Open browser sessions, default 10 |

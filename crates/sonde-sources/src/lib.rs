@@ -6,6 +6,7 @@
 mod arbeitsagentur;
 mod ats;
 mod bluesky;
+mod by_web;
 mod company;
 pub mod contacts;
 mod email;
@@ -45,8 +46,9 @@ pub use email::email;
 use futures_util::{StreamExt as _, future::join_all, stream};
 use serde_json::{Value, json};
 use sonde_proto::{
-    Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
-    SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
+    Citation, DateTime, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit,
+    SearchRequest, SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, Utc,
+    async_trait,
 };
 use std::{
     collections::HashMap,
@@ -59,8 +61,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The sites of the sources of posts, by source, and what the address of a single post there
-/// contains. Where a source cannot search its site itself, web search looks for these. With a
-/// path it looks below that only, instead of at jobs and profiles too.
+/// contains. Where a source cannot search its site itself, web search looks for these.
 const SITES: [(&str, &[&str], &[&str]); 12] = [
     ("bluesky", &["bsky.app"], &["/post/"]),
     (
@@ -70,17 +71,13 @@ const SITES: [(&str, &[&str], &[&str]); 12] = [
     ),
     ("hackernews", &["news.ycombinator.com"], &["/item"]),
     ("instagram", &["instagram.com"], &["/p/", "/reel/"]),
-    (
-        "linkedin",
-        &["linkedin.com/posts"],
-        &["/posts/", "/feed/update/"],
-    ),
+    ("linkedin", &["linkedin.com"], &["/posts/", "/feed/update/"]),
     ("mastodon", &["mastodon.social"], &["/@"]),
     ("reddit", &["reddit.com"], &["/comments/"]),
     ("telegram", &["t.me"], &["/"]),
     ("threads", &["threads.com", "threads.net"], &["/post/"]),
     ("tiktok", &["tiktok.com"], &["/video/"]),
-    ("x", &["x.com/*/status", "twitter.com"], &["/status/"]),
+    ("x", &["x.com", "twitter.com"], &["/status/"]),
     (
         "youtube",
         &["youtube.com", "youtu.be"],
@@ -268,29 +265,55 @@ impl Sources {
         source: &dyn Source,
         req: &SearchRequest,
     ) -> SondeResult<Vec<Record>> {
-        let (_, sites, marks) = site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
-        let mut ask = SearchRequest::new(&req.query);
-        ask.max_results = SearchTopic::General.max_results();
-        if sites[0].contains('/') {
-            ask.query += &format!(" site:{}", sites[0]);
-        } else {
+        let (name, sites, marks) =
+            site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
+        let now = Utc::now().timestamp();
+        let known = by_web::questions(name, req, now);
+        let ranked = known.is_some();
+        let asks = known.unwrap_or_else(|| {
+            let mut ask = SearchRequest::new(&req.query);
+            ask.max_results = SearchTopic::General.max_results();
             ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
-        }
-        ask.exclude_domains.clone_from(&req.exclude_domains);
-        ask.time_range = req.time_range;
-        let found = self.web.search(&ask).await?;
-        // Nothing from one engine while others are blocked does not mean that there is nothing.
-        if let ([], Some(blocked)) = (&found.results[..], found.engines_failed.first()) {
-            return Err(blocked.error.clone());
-        }
-        let hits = found.results.into_iter();
-        let posts = hits.filter_map(|hit| {
-            let url = Url::parse(&hit.url).ok()?;
-            let post = marks.iter().any(|m| url.path().contains(m)) && source.reads(&url);
-            post.then_some((url, hit))
+            ask.exclude_domains.clone_from(&req.exclude_domains);
+            ask.time_range = req.time_range;
+            vec![ask]
         });
+        let mut lists = Vec::new();
+        let mut refused = None;
+        let answers = join_all(asks.iter().map(|ask| self.web.search(ask))).await;
+        for (ask, answer) in asks.iter().zip(answers) {
+            match answer {
+                Ok(found) => {
+                    // Nothing from one engine while others are blocked does not mean that
+                    // there is nothing.
+                    if found.results.is_empty() {
+                        refused =
+                            refused.or(found.engines_failed.into_iter().next().map(|f| f.error));
+                    }
+                    lists.push(found.results);
+                }
+                // A single engine asked besides all of them adds what it can.
+                Err(_) if !ask.engines.is_empty() => {}
+                Err(error) => refused = Some(error),
+            }
+        }
+        if let (true, Some(error)) = (lists.iter().all(Vec::is_empty), refused) {
+            return Err(error);
+        }
+        for hits in &mut lists {
+            hits.retain(|hit| {
+                Url::parse(&hit.url).is_ok_and(|url| {
+                    marks.iter().any(|m| url.path().contains(m)) && source.reads(&url)
+                })
+            });
+        }
+        let mut posts = by_web::candidates(lists, req, now);
+        // The rest fits even less.
+        posts.truncate(req.max_results.saturating_mul(3));
         let read = |(url, hit): (Url, SearchHit)| async move {
-            let read = timeout(READING, source.read(&url, None, &*self.http)).await;
+            // The post alone, not what others say about it.
+            let read = source.read(&url, ranked.then_some(0), &*self.http);
+            let read = timeout(READING, read).await;
             let snippet = Record {
                 topic: SearchTopic::Post,
                 title: hit.title,
@@ -300,14 +323,21 @@ impl Sources {
                 ..Record::default()
             };
             match read {
-                Ok(Ok(records)) => records.into_iter().next(),
+                Ok(Ok(records)) => records
+                    .into_iter()
+                    .next()
+                    .map(|post| by_web::whole(post, snippet)),
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
                 _ => Some(snippet),
             }
         };
         let posts = stream::iter(posts).map(read).buffered(READERS);
         let posts = posts.filter_map(|r| async { r.filter(|r| r.topic == SearchTopic::Post) });
-        let posts = posts.take(req.max_results).collect().await;
+        let fits = |post: &Record| std::future::ready(!ranked || by_web::fits(post, req));
+        let mut posts: Vec<_> = posts.filter(fits).take(req.max_results).collect().await;
+        if ranked {
+            by_web::in_order(&mut posts, req);
+        }
         source.follow(req, posts, &*self.http).await
     }
 }
@@ -396,7 +426,18 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
 /// Whether a post is as new as was asked for. One without a date may be.
 fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
     let oldest = req.time_range.and_then(web::since);
-    !matches!((&oldest, &record.published_date), (Some(oldest), Some(date)) if date < oldest)
+    let Some(date) = &record.published_date else {
+        return true;
+    };
+    if oldest.is_some_and(|oldest| *date < oldest) {
+        return false;
+    }
+    // A day without a time may be late enough.
+    match (DateTime::parse_from_rfc3339(date), req.published_after) {
+        (Ok(time), Some(after)) => time >= after,
+        (Err(_), Some(after)) => web::day(after.timestamp()).is_none_or(|day| *date >= day),
+        _ => true,
+    }
 }
 
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,

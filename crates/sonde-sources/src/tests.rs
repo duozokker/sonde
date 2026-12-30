@@ -182,6 +182,7 @@ impl Source for Closed {
             "/a/status/1" => Ok(vec![Record {
                 topic: SearchTopic::Post,
                 published_date: Some("2020-01-01T10:00:00Z".into()),
+                text: "Two examples".into(),
                 ..record(url.as_str(), ("author", "Kim"))
             }]),
             "/a/status/2" => Err(SondeError::not_found("post", "2")),
@@ -198,10 +199,11 @@ impl SearchEngine for Web {
         "web"
     }
     async fn search(&self, req: &SearchRequest) -> SondeResult<SearchResponse> {
-        assert!(req.query.ends_with(" site:x.com/*/status"), "{}", req.query);
+        let quoted = req.query.contains(r#""x.com" "status""#);
+        assert!(quoted || req.engines == ["yahoo"], "{}", req.query);
         let hit = |url: &&str| SearchHit {
             url: (*url).to_owned(),
-            snippet: "snippet".into(),
+            snippet: "an example".into(),
             ..SearchHit::default()
         };
         Ok(SearchResponse {
@@ -240,7 +242,7 @@ async fn posts_of_a_site_without_search_come_from_the_web() {
         ["https://x.com/a/status/1", "https://x.com/a/status/3"]
     );
     assert_eq!(found.results[0].fields["author"], "Kim");
-    assert_eq!(found.results[1].snippet, "snippet");
+    assert_eq!(found.results[1].snippet, "an example");
     // Never without saying that there is more.
     assert_eq!(found.engines_failed[0].engine, "x");
     // The old name of a site finds what is under the new one.

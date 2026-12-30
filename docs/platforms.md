@@ -118,9 +118,16 @@ queries, a third of them technical and a third German:
 Instagram and TikTok were tested later, with 6 queries. X, LinkedIn, Facebook and Reddit show
 visitors no search. When you name one of them, or one that finds nothing itself, Sonde asks web
 search for its posts and then reads each from the platform, so they come back with text and author
-like any other. Such a list is never complete, favours older and popular posts, and the answer says
-so. It depends on the search engines: a server they block finds little without a proxy or a search
-key.
+like any other.
+
+For X, LinkedIn and Reddit it cuts the time asked for into up to ten parts and asks for each,
+because every part brings results of its own. It leaves out posts that lack more than about a
+third of your words, or a phrase you put in quotes, so words of the subject find more than a whole
+sentence. X is also looked up on Yahoo, which knows posts that are only hours old, and LinkedIn on
+Parallel if you set `SONDE_PARALLEL_SEARCH`. `newest_first` and `published_after` work here too.
+
+Such a list is never complete, and the answer says so. It depends on the search engines, at about
+twelve requests a search: a server they block finds little without a proxy or a search key.
 
 ## YouTube dates and counts
 
