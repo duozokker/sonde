@@ -8,6 +8,8 @@ use sonde_proto::{
 };
 
 const GUEST: &str = "https://www.linkedin.com/jobs-guest/jobs/api";
+/// The first 60 jobs at once. It ignores every number of a later page.
+const SEARCH: &str = "https://www.linkedin.com/jobs/search/";
 const HINTS: &str = "https://www.linkedin.com/jobs-guest/api/typeaheadHits";
 const PER_PAGE: usize = 10;
 /// Jobs of a list whose own pages are read at once.
@@ -133,12 +135,25 @@ async fn hint(kind: &str, name: &str, http: &dyn Fetcher) -> SondeResult<Option<
     Ok(exact.or(first))
 }
 
+/// What the search page shows, or nothing where LinkedIn does not answer the question.
+async fn at_once(query: &[(String, String)], http: &dyn Fetcher) -> Option<Vec<Record>> {
+    let query: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
+    let page = web::page(http, web::with_query(SEARCH, &query).ok()?).await;
+    let html = String::from_utf8_lossy(&page.ok()?.body).into_owned();
+    let found = cards(&html);
+    // Only this says that there are none.
+    (!found.is_empty() || html.contains("no-results")).then_some(found)
+}
+
 /// The jobs, and whether LinkedIn refused a later page of them.
 async fn pages(
     query: &[(String, String)],
     limit: usize,
     http: &dyn Fetcher,
 ) -> SondeResult<(Vec<Record>, bool)> {
+    if let Some(found) = at_once(query, http).await {
+        return Ok((found, false));
+    }
     let mut found: Vec<Record> = Vec::new();
     while found.len() < limit {
         let start = found.len().to_string();
@@ -359,7 +374,9 @@ mod tests {
                 u if u.contains("typeahead") => (200, "[]".to_owned()),
                 u if u.contains("4000000002") => (500, String::new()),
                 u if u.contains("jobPosting/") => (200, include_str!("../fixtures/linkedin_job.html").to_owned()),
-                u if u.contains("Nowhere") => (200, String::new()),
+                u if u.contains("Nowhere") => (200, "<section class=\"no-results\">".to_owned()),
+                u if u.contains("keywords=empty") && u.starts_with(SEARCH) => (200, String::new()),
+                u if u.contains("keywords=many") && u.starts_with(SEARCH) => (500, String::new()),
                 u if u.contains("keywords=busy") && u.contains("geoId=9") => (500, String::new()),
                 u if u.contains("keywords=many") && u.contains("start=0") => (200, two.repeat(5)),
                 u if u.contains("keywords=many") => (500, String::new()),
@@ -425,6 +442,8 @@ mod tests {
         assert_eq!((got.len(), &got[0].fields["missing"]), (3, &short));
         let (got, _) = asked_for("keywords=many", 20).await;
         assert_eq!((got.len(), &got[0].fields["missing"]), (11, &short));
+        let (got, _) = asked("keywords=empty").await;
+        assert_eq!(got.len(), 3);
         let (got, _) = asked("keywords=many").await;
         assert_eq!(got.len(), 6);
         assert!(!got[0].fields.contains_key("missing"));
