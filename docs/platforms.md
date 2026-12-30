@@ -162,6 +162,9 @@ Google's results are blocked and no other engine finds a post, you get the error
 When posts were found although a part of the search failed, `engines_failed` has that error too,
 next to the `login_required` that every such list carries.
 
+X lets a visitor read about 500 posts in 15 minutes, which is some 20 to 25 searches for 25 posts.
+After that posts come from its embed page: without counts, and long ones cut. `missing` names both.
+
 A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
 `published_after` leaves out what does not prove that it is newer: posts without a date, and those
 of the same day whose hour is unknown.
