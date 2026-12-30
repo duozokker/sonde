@@ -25,7 +25,7 @@ description: Web search, page scraping, site crawls and real browser sessions th
 | A link to a post, video, profile or place on a large platform | `sonde scrape https://www.youtube.com/watch?v=…` | Text and `records` with author, date and counts; for videos the transcript, in the language that `transcript` names. `missing` lists what X or Instagram did not show |
 | A topic people post about | `sonde search "heat pump noise" --topic post` | Posts from Bluesky, Hacker News, Mastodon, Threads and YouTube |
 | What people post on one platform | `sonde search "heat pump noise" --topic post --include-domain reddit.com --time-range month` | Its posts with text and author, and a note when the list is incomplete |
-| What customers say about a place | `sonde scrape "<Google Maps link>" --max-items 50` | Rating, text, time and the owner's reply, newest first; `sort=lowest` in the link for the worst |
+| What customers say about a place | `sonde scrape "<Google Maps link>" --max-items 50` | Rating, text, time and the owner's reply, newest first; `sort=lowest` in the link for the worst, `stars=3` for one rating |
 | A company, looking for its people | `sonde search "who runs example.de" --topic person` | Names, roles and work addresses |
 | A name and a company, or an address | `sonde email "Erika Mustermann@example.de"` | The address and whether its server takes mail |
 | A site, unknown pages | `sonde map https://example.com` | Its URLs, without content |
