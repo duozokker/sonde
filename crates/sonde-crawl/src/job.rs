@@ -294,6 +294,14 @@ async fn load_page(
                 };
                 return done(outcome, throttled, spaced);
             }
+            // The site has asked for a pause before, and was not asked again.
+            Err(e) if e.code == ErrorCode::RateLimited && attempt < RATE_LIMIT_RETRIES => {
+                throttled = true;
+                let pause = e.retry_after_ms.map(Duration::from_millis);
+                let pause = pause.unwrap_or(Duration::from_secs(1 << attempt));
+                ctx.inner.limiter.penalize(&host, pause);
+                attempt += 1;
+            }
             Err(e) if e.is_retryable() && attempt == 0 => attempt += 1,
             Err(e) => return done(Outcome::Failed(e), throttled, spaced),
         }

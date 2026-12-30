@@ -94,6 +94,10 @@ impl Fetcher for Web {
         self.peak.fetch_max(active, Ordering::SeqCst);
         tokio::time::sleep(found.delay).await;
         self.active.fetch_sub(1, Ordering::SeqCst);
+        if found.body == "resting" {
+            let error = SondeError::new(ErrorCode::RateLimited, "not asked");
+            return Err(error.with_retry_after_ms(30_000));
+        }
         // Like any server that has given out an ETag.
         let etag = found.headers.iter().find(|(k, _)| k == "ETag");
         if etag.is_some_and(|(_, v)| req.headers.get("if-none-match") == Some(v)) {
@@ -132,6 +136,8 @@ impl Fetcher for Web {
     fn classify(&self, _: u16, _: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         let kind = if body.starts_with(b"still-blocked") {
             ChallengeKind::CloudflareTurnstile
+        } else if body.starts_with(b"too-many") {
+            ChallengeKind::RateLimited
         } else {
             ChallengeKind::None
         };
@@ -214,11 +220,12 @@ impl Chromium {
 impl BrowserPool for Chromium {
     async fn render(&self, req: RenderRequest) -> SondeResult<FetchResponse> {
         self.renders.lock().unwrap().push(req.clone());
+        let html = self.html.clone()?;
         Ok(FetchResponse {
             final_url: req.url,
-            status: 200,
+            status: if html == "too-many" { 429 } else { 200 },
             headers: HeaderList::default(),
-            body: self.html.clone()?.into(),
+            body: html.into(),
             truncated: false,
             redirects: Vec::new(),
             challenge: ChallengeVerdict::default(),
@@ -520,9 +527,11 @@ async fn nobody_can_hold_a_slot_for_hours() {
 #[tokio::test]
 async fn refused_renders_go_through_the_fallback_proxy() {
     let run = async |kind, html, available, own_proxy: bool| {
+        let limited = html == "slow-down";
         let web = Web::new([(
             "https://a.test/",
             Reply {
+                status: if limited { 429 } else { 200 },
                 challenge: kind,
                 ..reply("shell")
             },
@@ -551,6 +560,9 @@ async fn refused_renders_go_through_the_fallback_proxy() {
     assert_eq!(run(shell, "still-blocked", false, false).await, [false]);
     assert_eq!(run(shell, "still-blocked", true, true).await, [false]);
     assert_eq!(run(wall, "fine", true, false).await, [true]);
+    // A 429 with such a page asks us to slow down.
+    assert_eq!(run(wall, "slow-down", true, false).await, [false]);
+    assert_eq!(run(shell, "too-many", true, false).await, [false]);
 }
 
 #[tokio::test]
@@ -2258,6 +2270,27 @@ fn a_refused_host_gets_its_pace_back() {
         slow.answered(4);
     }
     assert_eq!(slow.gap(), Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crawl_waits_for_a_site_that_is_left_alone() {
+    let limited = "https://a.test/p";
+    let web = Web::new([
+        ("https://a.test/", page(&["/p"])),
+        (limited, reply("resting")),
+    ]);
+    let crawler = crawler(&web);
+    let job = crawler.start(request("https://a.test/")).await.unwrap();
+    until("the refusal", || web.count(limited) > 0).await;
+    let asked = tokio::time::Instant::now();
+    web.pages.lock().unwrap().insert(limited.into(), page(&[]));
+    while !crawler.job(&job.id).await.unwrap().status.is_terminal() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(crawler.job(&job.id).await.unwrap().completed, 2);
+    assert_eq!(web.count(limited), 2);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_secs(29), "{waited:?}");
 }
 
 #[tokio::test(start_paused = true)]

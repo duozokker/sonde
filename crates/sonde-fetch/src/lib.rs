@@ -12,6 +12,7 @@ mod dns;
 mod error;
 mod fetcher;
 mod headers;
+mod rest;
 mod retry_after;
 
 pub use captcha::{TWOCAPTCHA_BASE_URL, TwoCaptchaSolver, TwoCaptchaTiming};

@@ -179,7 +179,10 @@ impl Pipeline {
             if escalate {
                 // The fetcher tried the fallback proxy already, so a wall is still there. Where
                 // a browser often passes by itself, it need not pay for the proxy.
-                let rendered = if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
+                let rendered = if got.status == 429 {
+                    // Asks us to slow down, which another address would get around.
+                    self.render(&url, &options, remaining, false).await
+                } else if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
                     self.render(&url, &options, remaining, true).await
                 } else {
                     self.render_past_walls(&url, &options, remaining).await
@@ -272,6 +275,7 @@ impl Pipeline {
         let direct = self.render(url, options, budget, false).await?;
         let left = budget.saturating_sub(started.elapsed());
         if !direct.challenge.is_wall()
+            || direct.status == 429
             || !self.fallback_proxy
             || options.proxy.is_some()
             || left.is_zero()
