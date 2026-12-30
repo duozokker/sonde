@@ -77,6 +77,11 @@ impl Visitors {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn keep(&self, design: Design, cookie: &str) {
+        self.slot(design).lock().await.cookie = Some(cookie.to_owned());
+    }
+
     /// The page in this design.
     pub(crate) async fn page(
         &self,
@@ -186,7 +191,7 @@ pub(crate) fn counts(html: &str) -> Counts {
     let live = own.is_some_and(|own| own.contains("id=\"liveVideoUpdate"));
     let live = live.then(|| LIVE.captures(&state)).flatten();
     let known = SHARES.captures_iter(&state);
-    let mut known = known.filter_map(|c| c[1].parse::<u64>().ok());
+    let known = known.filter_map(|c| c[1].parse::<u64>().ok());
     let shares = shown.and_then(|shown| {
         // `12K` is one of the known ones, rounded.
         let slack = match shown.chars().last()? {
@@ -195,7 +200,10 @@ pub(crate) fn counts(html: &str) -> Counts {
             _ => 0,
         };
         let shown = number(shown)?;
-        known.find(|n| n.abs_diff(shown) <= slack)
+        let mut fits = known.filter(|n| n.abs_diff(shown) <= slack);
+        let first = fits.next()?;
+        // Of two that it may be, neither is.
+        fits.all(|n| n == first).then_some(first)
     });
     let own: HashSet<&str> = OWN
         .captures_iter(&state)
@@ -228,6 +236,11 @@ mod tests {
         );
         let shown = |text: &str| counts(&app.replace("1,314", text)).shares;
         assert_eq!(shown("1.3K"), Some(1314));
+        let of_another = "\"intValue\":2}";
+        assert!(app.contains(of_another));
+        let two = app.replacen(of_another, "\"intValue\":1290}", 1);
+        assert_eq!(counts(&two.replace("1,314", "1.3K")).shares, None);
+        assert_eq!(counts(&two).shares, Some(1314));
         // Two numbers that disagree are no answer.
         assert_eq!(shown("77"), None);
         assert_eq!(counts(&app.replace("Repost", "Other")).shares, None);

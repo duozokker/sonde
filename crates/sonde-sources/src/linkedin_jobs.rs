@@ -7,6 +7,9 @@ use sonde_proto::{
     async_trait,
 };
 
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+
 const GUEST: &str = "https://www.linkedin.com/jobs-guest/jobs/api";
 /// The first 60 jobs at once. It ignores every number of a later page.
 const SEARCH: &str = "https://www.linkedin.com/jobs/search/";
@@ -14,6 +17,8 @@ const HINTS: &str = "https://www.linkedin.com/jobs-guest/api/typeaheadHits";
 const PER_PAGE: usize = 10;
 /// Jobs of a list whose own pages are read at once.
 const AT_ONCE: usize = 5;
+/// The jobs' own pages end then, so that a slow one costs only its text. A source has 20 s.
+const BUDGET: Duration = Duration::from_secs(14);
 
 pub(crate) struct LinkedInJobs;
 
@@ -66,15 +71,33 @@ fn criterion(html: &str, at: usize) -> String {
     said.map(|(said, _)| plain(said)).unwrap_or_default()
 }
 
+/// What stands before the `</div>` that ends this element, whatever is in it.
+fn to_its_end(html: &str) -> &str {
+    let mut depth = 0u32;
+    for (at, _) in html.match_indices("div") {
+        let before = &html[..at];
+        if before.ends_with("</") {
+            if depth == 0 {
+                return &before[..at - 2];
+            }
+            depth -= 1;
+        } else if before.ends_with('<') {
+            depth += 1;
+        }
+    }
+    html
+}
+
 fn posting(html: &str, id: &str) -> Record {
-    let text = between(html, "show-more-less-html__markup", "</section>")
-        .and_then(|rest| rest.split_once('>'))
-        .and_then(|(_, rest)| rest.split_once("</div>"));
+    let text = html.split_once("show-more-less-html__markup");
+    let text = text.and_then(|(_, rest)| rest.split_once('>'));
+    let text = markdown(text.map(|(_, rest)| to_its_end(rest)).unwrap_or_default());
+    let missing: &[&str] = if text.is_empty() { &["text"] } else { &[] };
     Record {
         topic: SearchTopic::Job,
         title: part(html, "topcard__title"),
         url: format!("https://www.linkedin.com/jobs/view/{id}"),
-        text: markdown(text.unwrap_or_default().0),
+        text,
         fields: web::fields([
             ("company", part(html, "topcard__org-name-link").into()),
             ("company_url", company_url(html).into()),
@@ -82,6 +105,7 @@ fn posting(html: &str, id: &str) -> Record {
             ("employment_type", criterion(html, 1).into()),
             ("location", part(html, "topcard__flavor--bullet").into()),
             ("salary", part(html, "compensation__salary").into()),
+            ("missing", missing.into()),
         ]),
         ..Record::default()
     }
@@ -98,7 +122,19 @@ fn job_id(url: &Url) -> Option<&str> {
 async fn board(http: &dyn Fetcher, query: &[(&str, &str)]) -> SondeResult<Vec<Record>> {
     let url = web::with_query(&format!("{GUEST}/seeMoreJobPostings/search"), query)?;
     let page = web::page(http, url).await?;
-    Ok(cards(&String::from_utf8_lossy(&page.body)))
+    listed(&String::from_utf8_lossy(&page.body))
+}
+
+/// The list is a piece of a page. A whole page without a job is a login.
+fn listed(html: &str) -> SondeResult<Vec<Record>> {
+    let found = cards(html);
+    if found.is_empty() && html.contains("<html") {
+        return Err(SondeError::new(
+            ErrorCode::LoginRequired,
+            "LinkedIn asked for a login instead of listing jobs",
+        ));
+    }
+    Ok(found)
 }
 
 /// The name in the address of the company with this number, which its jobs link to.
@@ -173,12 +209,13 @@ async fn pages(
     Ok((found, false))
 }
 
-async fn details(job: Record, http: &dyn Fetcher) -> Record {
+async fn details(job: Record, end: Instant, http: &dyn Fetcher) -> Record {
     let id = job.url.rsplit('/').next().unwrap_or_default().to_owned();
     // The same job at two addresses. A refusal may come as a page without one.
     let mut more = None;
     for url in [format!("{GUEST}/jobPosting/{id}"), job.url.clone()] {
-        let page = async { web::page(http, web::url(&url)?).await }.await;
+        let page = timeout_at(end, async { web::page(http, web::url(&url)?).await });
+        let Ok(page) = page.await else { break };
         let read = page.map(|page| posting(&String::from_utf8_lossy(&page.body), &id));
         more = read.ok().filter(|job| !job.title.is_empty());
         if more.is_some() {
@@ -204,6 +241,7 @@ async fn details(job: Record, http: &dyn Fetcher) -> Record {
 /// A search as in the address of the job board. `company` takes a name as well, which the
 /// board itself only knows by its number.
 async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    let end = Instant::now() + BUDGET;
     let asked: Vec<(String, String)> = url.query_pairs().into_owned().collect();
     let value = |key: &str| asked.iter().find(|(k, v)| k == key && !v.is_empty());
     let mut query: Vec<(String, String)> = Vec::new();
@@ -246,7 +284,7 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
         }
     }
     found.truncate(limit);
-    let jobs = stream::iter(found).map(|job| details(job, http));
+    let jobs = stream::iter(found).map(|job| details(job, end, http));
     let jobs: Vec<_> = jobs.buffered(AT_ONCE).collect().await;
     let words: Vec<_> = ["keywords", "company", "location"]
         .into_iter()
@@ -257,6 +295,7 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
         title: format!("LinkedIn jobs: {}", words.join(", ")),
         url: url.to_string(),
         fields: web::fields([("kind", "jobs".into()), ("missing", missing.into())]),
+        cut: short,
         ..Record::default()
     };
     Ok(std::iter::once(head).chain(jobs).collect())
@@ -291,10 +330,15 @@ impl Source for LinkedInJobs {
             query.extend(req.location.as_deref().map(|l| ("location", l)));
             query.extend(since.as_deref().map(|s| ("f_TPR", s)));
             let url = web::with_query(&format!("{GUEST}/seeMoreJobPostings/search"), &query)?;
-            let page = match web::page(http, url).await {
+            let page = web::page(http, url).await;
+            let page = page.and_then(|page| listed(&String::from_utf8_lossy(&page.body)));
+            let page = match page {
                 Err(e) if found.is_empty() => return Err(e),
-                Err(_) => break,
-                Ok(page) => cards(&String::from_utf8_lossy(&page.body)),
+                Err(_) => {
+                    found[0].cut = true;
+                    break;
+                }
+                Ok(page) => page,
             };
             let full = page.len() >= PER_PAGE;
             found.extend(page);
@@ -460,6 +504,35 @@ mod tests {
         let (got, _) = asked("keywords=many").await;
         assert_eq!(got.len(), 6);
         assert!(!got[0].fields.contains_key("missing"));
+    }
+
+    #[test]
+    fn a_text_ends_where_its_element_does() {
+        let html = include_str!("../fixtures/linkedin_job.html");
+        let inner = "<p>We work with DATEV.</p>";
+        assert!(html.contains(inner));
+        let nested = format!("<div><div>One</div>{inner}</div><p>Two</p>");
+        let job = posting(&html.replace(inner, &nested), "1");
+        assert!(job.text.contains("DATEV"), "{}", job.text);
+        assert!(job.text.ends_with("Two"), "{}", job.text);
+        assert!(!job.fields.contains_key("missing"));
+        // A page that names the job and hides the rest behind a login.
+        let hidden = html.replace("show-more-less-html__markup", "x");
+        let job = posting(&hidden, "1");
+        assert_eq!(job.fields["missing"], serde_json::json!(["text"]));
+    }
+
+    #[tokio::test]
+    async fn a_login_is_not_an_empty_list() {
+        let login = "<!DOCTYPE html><html><form>Sign in</form></html>";
+        assert_eq!(listed(login).unwrap_err().code, ErrorCode::LoginRequired);
+        assert!(listed("<!DOCTYPE html>\n<!---->").unwrap().is_empty());
+        // Neither is ten jobs and then a refusal the whole.
+        let mut req = SearchRequest::new("many");
+        req.max_results = 20;
+        let board = Board(std::sync::Mutex::default());
+        let got = LinkedInJobs.find(&req, &board).await.unwrap();
+        assert_eq!((got.len(), got[0].cut), (10, true));
     }
 
     #[tokio::test]

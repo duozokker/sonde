@@ -15,12 +15,18 @@ use sonde_proto::{
     ErrorCode, FetchRequest, Fetcher, Record, SearchTopic, SondeError, SondeResult, Source, Url,
     async_trait,
 };
-use std::{collections::HashSet, sync::LazyLock};
+use std::{collections::HashSet, sync::LazyLock, time::Duration};
+use tokio::time::{Instant, timeout_at};
 
 const SITE: &str = "https://www.linkedin.com";
 const PER_PAGE: usize = 10;
+/// Where an organisation's page gets the posts after its ten.
+const NEXT: &str = "/organization-guest/api/feedUpdates/";
 /// Posts of a list whose own pages are read at once.
 const AT_ONCE: usize = 5;
+/// What is read after the page itself ends then, all of it together, so that a slow answer
+/// costs only what it would have added. A source has 20 s.
+const BUDGET: Duration = Duration::from_secs(12);
 
 /// `activity-123` in the address of a post, `urn:li:activity:123` elsewhere.
 static URN: LazyLock<Regex> = LazyLock::new(|| {
@@ -83,6 +89,17 @@ fn lacks(record: &mut Record, what: &str) {
     if let Some(all) = missing.as_array_mut() {
         all.push(what.into());
     }
+}
+
+/// The start of a text that ends in `…see more`.
+fn preview(said: &str) -> Option<&str> {
+    let said = said.trim_end();
+    let start = ["see more", "more"]
+        .iter()
+        .find_map(|m| said.strip_suffix(m))?;
+    let start = start.trim_end();
+    let start = ["…", "..."].iter().find_map(|m| start.strip_suffix(m))?;
+    Some(start.trim_end())
 }
 
 /// Without the tracking, and on the main host: the others answer in other languages.
@@ -168,8 +185,10 @@ fn media(card: &str) -> Value {
 }
 
 /// One post as an organisation's page and the pages after it show it. `owner` is whose page
-/// it is, and what others wrote there is reposted.
-fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
+/// it is, and what others wrote there is reposted. Without one the card stands on its own page,
+/// which shows a repost as the original in everything but the address. `full` is the text from
+/// elsewhere, for a card with only its start.
+fn card(card: &str, owner: Option<(&str, &str)>, full: &str) -> Option<Record> {
     let url = clean(between(card, "href=\"", "\"")?);
     let card = &card[..card.find("social-action-bar").unwrap_or(card.len())];
     let (own, shared) = match card.split_once("data-test-id=\"feed-reshare-content\"") {
@@ -185,13 +204,24 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
         ))
     };
     let writer = by(own)?;
+    let here = between(card, "data-activity-urn=\"", "\"").unwrap_or(&url);
+    let tag = card.split('>').next().unwrap_or_default();
+    let passed_on = between(tag, "data-featured-activity-urn=\"", "\"").filter(|f| *f != here);
     let mut said = inside(own, "card__commentary\"", "</p>");
+    let mut partly = false;
+    if let Some(start) = preview(&said).map(str::to_owned) {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        partly = !words(full).starts_with(&words(&start)) || preview(full).is_some();
+        said = if partly { start } else { full.to_owned() };
+    }
     let (name, home) = owner.unwrap_or((&writer.0, &writer.1));
     let mut original = (!same(home, &writer.1)).then(|| writer.0.clone());
     if let Some(shared) = shared {
         let (name, _) = by(shared).unwrap_or_default();
         let quoted = inside(shared, "feed-reshare-content__commentary\"", "</p>");
-        let quoted = quoted.trim().replace('\n', "\n> ");
+        let start = preview(&quoted);
+        partly |= start.is_some();
+        let quoted = start.unwrap_or(&quoted).trim().replace('\n', "\n> ");
         let quoted = format!("\n\n> {name}: {quoted}");
         // With words of its own it is a post that quotes another.
         if said.trim().is_empty() {
@@ -199,11 +229,15 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
         }
         said += &quoted;
     }
-    Some(Record {
+    if owner.is_some() && passed_on.is_some() {
+        original.get_or_insert(writer.0.clone());
+    }
+    let shown = passed_on.filter(|_| owner.is_none());
+    let mut post = Record {
         topic: SearchTopic::Post,
         title: format!("{name}: {}", headline(&said)),
-        published_date: made(between(card, "data-activity-urn=\"", "\"").unwrap_or(&url)),
-        url,
+        published_date: made(shown.unwrap_or(here)),
+        url: url.clone(),
         text: said.trim().to_owned(),
         fields: fields([
             (
@@ -214,13 +248,21 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
             ("author_url", home.into()),
             ("handle", handle(home).into()),
             ("original_author", original.into()),
+            (
+                "original_url",
+                shown.map(|s| format!("{SITE}/feed/update/{s}")).into(),
+            ),
             ("likes", tally(card, "reactions")),
             ("comments", tally(card, "comments")),
             ("media", media(card)),
             ("images", images(card).into()),
         ]),
         ..Record::default()
-    })
+    };
+    if partly {
+        lacks(&mut post, "text");
+    }
+    Some(post)
 }
 
 /// How many pictures a post has when the page shows only the first of them, with `+3` on the last.
@@ -257,7 +299,7 @@ fn cards(html: &str, owner: Option<(&str, &str)>) -> Vec<Record> {
             let post = between(shown, "data-activity-urn=\"", "\"")?;
             Some(format!("{SITE}/feed/update/{post}"))
         })?;
-        card(&format!("href=\"{link}\" {shown}"), owner)
+        card(&format!("href=\"{link}\" {shown}"), owner, "")
     });
     read.collect()
 }
@@ -279,9 +321,12 @@ fn activity(html: &str, name: &str, home: &str) -> Vec<Record> {
         // Another account's name in the address: they passed it on as it was.
         let original = handle(&url).filter(|h| Some(*h) != handle(home));
         let link = &link[..link.find("social-action-bar").unwrap_or(link.len())];
-        Some(Record {
+        let start = preview(&said).or_else(|| said.trim_end().strip_suffix('…'));
+        let partly = start.is_some();
+        let said = start.unwrap_or(&said);
+        let mut post = Record {
             topic: SearchTopic::Post,
-            title: format!("{name}: {}", headline(&said)),
+            title: format!("{name}: {}", headline(said)),
             published_date: made(&url),
             text: said.trim().to_owned(),
             fields: fields([
@@ -299,7 +344,11 @@ fn activity(html: &str, name: &str, home: &str) -> Vec<Record> {
             ]),
             url,
             ..Record::default()
-        })
+        };
+        if partly {
+            lacks(&mut post, "text");
+        }
+        Some(post)
     });
     read.collect()
 }
@@ -344,7 +393,7 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
     let home = clean(str_at(author, "/url"));
     // The card shows the pictures and a quoted post too.
     let shown = html.split_once("<article").map(|(_, rest)| rest);
-    let shown = shown.and_then(|rest| card(&format!("href=\"{url}\" {rest}"), None));
+    let shown = shown.and_then(|rest| card(&format!("href=\"{url}\" {rest}"), None, body));
     let mut own = shown.unwrap_or_else(|| {
         let link = |key: &str, kind: &str| {
             let url = [&p[key]["url"], &p[key]]
@@ -356,10 +405,11 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
             .into_iter()
             .flatten()
             .collect();
-        Record {
+        let start = preview(body);
+        let mut post = Record {
             topic: SearchTopic::Post,
             title: format!("{name}: {}", headline(body)),
-            text: body.to_owned(),
+            text: start.unwrap_or(body).to_owned(),
             fields: fields([
                 ("kind", "post".into()),
                 ("author", name.into()),
@@ -370,13 +420,29 @@ fn post(p: &Value, html: &str) -> Vec<Record> {
                 ("media", media.into()),
             ]),
             ..Record::default()
+        };
+        if start.is_some() {
+            lacks(&mut post, "text");
         }
+        post
     });
     let seconds = str_at(p, "/duration").trim_start_matches("PT");
     own.fields
         .extend(fields([("duration_s", length(seconds).into())]));
     own.url.clone_from(&url);
-    own.published_date = time(p).or(own.published_date);
+    // A card without a number says 0, but the data may know better.
+    for (key, known) in [
+        ("likes", count(p, "LikeAction")),
+        ("comments", p["commentCount"].clone()),
+    ] {
+        if known.is_u64() && own.fields.get(key).is_none_or(|n| *n == 0) {
+            own.fields.insert(key.into(), known);
+        }
+    }
+    // The data of a repost has the time at which it was passed on.
+    if !own.fields.contains_key("original_url") {
+        own.published_date = time(p).or(own.published_date);
+    }
     let homes = comment_cards(html);
     let all = p["comment"].as_array().into_iter().flatten();
     let comments = all.enumerate().map(|(i, c)| {
@@ -595,12 +661,18 @@ fn records(html: &str) -> Vec<Record> {
                 .map(|a| article(a)),
         );
         posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
+        // The address is that of the original, and so was the time.
+        for post in posts.iter_mut().filter(|p| p.fields["kind"] == "repost") {
+            post.published_date = None;
+            lacks(post, "published_date");
+        }
         out[0].cut = !posts.is_empty();
         out.extend(posts);
         return out;
     }
     if let Some(c) = graph.iter().find(|i| is(i, "Organization")) {
         let mut out = vec![organization(c, html)];
+        out[0].cut = html.contains(NEXT);
         out.extend(cards(html, Some((&out[0].title, &out[0].url))));
         return out;
     }
@@ -614,11 +686,11 @@ fn records(html: &str) -> Vec<Record> {
 }
 
 /// The posts after the ten on the page, as its own script asks for them.
-async fn more(html: &str, limit: usize, known: &mut Vec<Record>, http: &dyn Fetcher) {
-    let Some(next) = between(html, "\"/organization-guest/api/feedUpdates/", "\"") else {
+async fn more(html: &str, limit: usize, known: &mut Vec<Record>, end: Instant, http: &dyn Fetcher) {
+    let Some(next) = between(html, &format!("\"{NEXT}"), "\"") else {
         return;
     };
-    let base = format!("{SITE}/organization-guest/api/feedUpdates/{}", text(next));
+    let base = format!("{SITE}{NEXT}{}", text(next));
     let load = |page: usize| {
         let url = format!("{base}&paginationStart={}", page * PER_PAGE);
         async move {
@@ -635,16 +707,17 @@ async fn more(html: &str, limit: usize, known: &mut Vec<Record>, http: &dyn Fetc
     // Some pages hold fewer than ten, and after the ninth there are none.
     let at_once = (limit / PER_PAGE).clamp(1, 4);
     let mut pages = stream::iter(1..=9).map(load).buffered(at_once);
-    while known.len() <= limit
-        && let Some(html) = pages.next().await
-    {
-        let Ok(html) = html else {
+    known[0].cut = false;
+    while known.len() <= limit {
+        let Ok(Some(Ok(html))) = timeout_at(end, pages.next()).await else {
             // It ends after some 80 posts, however many there are.
             known[0].cut = true;
             return;
         };
         let found = cards(&html, Some((&owner.0, &owner.1)));
         if found.is_empty() {
+            // The end of the list is no page of its own, a login is.
+            known[0].cut = html.contains("<html");
             return;
         }
         known.extend(found.into_iter().filter(|r| seen.insert(r.url.clone())));
@@ -653,9 +726,14 @@ async fn more(html: &str, limit: usize, known: &mut Vec<Record>, http: &dyn Fetc
 
 /// What only the rarer design tells of a post.
 fn complete(post: &mut Record, counts: &Counts) {
-    match counts.shares {
-        Some(shares) => drop(post.fields.insert("shares".into(), shares.into())),
-        None => lacks(post, "shares"),
+    // The page of a repost counts for the original.
+    let repost = post.fields.get("kind").is_some_and(|k| k == "repost");
+    let key = if repost { "original_shares" } else { "shares" };
+    if let Some(shares) = counts.shares {
+        post.fields.insert(key.into(), shares.into());
+    }
+    if repost || counts.shares.is_none() {
+        lacks(post, "shares");
     }
     if let Some(live) = &counts.live
         && !post.fields.contains_key("media")
@@ -666,25 +744,30 @@ fn complete(post: &mut Record, counts: &Counts) {
 }
 
 impl LinkedIn {
-    async fn post(&self, urn: &str, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
+    async fn post(&self, urn: &str, end: Instant, http: &dyn Fetcher) -> SondeResult<Vec<Record>> {
         let link = format!("{SITE}/feed/update/{urn}");
         let url = web::url(&link)?;
         let (html, app) = futures_util::join!(
             self.visitors.page(&url, Design::Classic, http),
-            self.visitors.page(&url, Design::App, http),
+            timeout_at(end, self.visitors.page(&url, Design::App, http)),
         );
         let mut found = html.as_deref().map(records).unwrap_or_default();
         let shown = html.as_deref().map(comment_cards).unwrap_or_default();
-        let ids: Vec<_> = shown.iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<_> = shown
+            .iter()
+            .filter_map(|c| Some((c.by.clone(), born(c.id.as_ref()?), c.id.clone()?)))
+            .collect();
         if found.is_empty() {
             // Some posts, such as those that quote another, come without data.
             let page = match &html {
                 Err(e) if e.code == ErrorCode::NotFound => return Err(hidden()),
                 Ok(html) if html.contains("<article") => html.clone(),
-                _ => page(http, web::url(&format!("{SITE}/embed/feed/update/{urn}"))?).await?,
+                _ => page(http, web::url(&format!("{SITE}/embed/feed/update/{urn}"))?)
+                    .await
+                    .map_err(unproven)?,
             };
             let own = page.split_once("<article");
-            let own = own.and_then(|(_, own)| card(&format!("href=\"{link}\" {own}"), None));
+            let own = own.and_then(|(_, own)| card(&format!("href=\"{link}\" {own}"), None, ""));
             let Some(mut own) = own else {
                 return Err(html.err().unwrap_or_else(hidden));
             };
@@ -692,13 +775,17 @@ impl LinkedIn {
             found.push(own);
             found.extend(shown.into_iter().map(|c| c.record(&link)));
         }
+        let app = app.ok().and_then(Result::ok);
         let counts = app.as_deref().map(counts).unwrap_or_default();
         complete(&mut found[0], &counts);
-        // Only where each comment has its card, they are surely the same.
-        let same = ids.len() + 1 == found.len();
-        for (at, comment) in found.iter_mut().skip(1).enumerate() {
-            let id = ids.get(at).filter(|_| same).and_then(Option::as_ref);
-            match id.and_then(|id| counts.replies.get(id)) {
+        for comment in found.iter_mut().skip(1) {
+            let by = comment.fields.get("author").and_then(Value::as_str);
+            let mut same = ids
+                .iter()
+                .filter(|(who, at, _)| Some(&**who) == by && *at == comment.published_date);
+            // Two in one second by one person cannot be told apart.
+            let id = same.next().filter(|_| same.next().is_none());
+            match id.and_then(|(_, _, id)| counts.replies.get(id)) {
                 Some(&n) => drop(comment.fields.insert("replies".into(), n.into())),
                 None => lacks(comment, "replies"),
             }
@@ -707,15 +794,16 @@ impl LinkedIn {
     }
 
     /// A list does not say how often its posts were passed on, their own pages do.
-    async fn shares(&self, posts: &mut [Record], http: &dyn Fetcher) {
+    async fn shares(&self, posts: &mut [Record], end: Instant, http: &dyn Fetcher) {
         let urls = posts.iter().map(|post| {
             let urn = URN.captures_iter(&post.url).last()?;
             let urn = format!("urn:li:{}:{}", &urn[1], &urn[2]);
             web::url(&format!("{SITE}/feed/update/{urn}")).ok()
         });
         let ask = |url: Option<Url>| async move {
-            let html = self.visitors.page(&url?, Design::App, http).await.ok()?;
-            Some(counts(&html))
+            let url = url?;
+            let html = timeout_at(end, self.visitors.page(&url, Design::App, http)).await;
+            Some(counts(&html.ok()?.ok()?))
         };
         let urls: Vec<_> = urls.collect();
         let found = stream::iter(urls).map(ask).buffered(AT_ONCE);
@@ -729,6 +817,7 @@ impl LinkedIn {
         &self,
         page_of: Target,
         limit: Option<usize>,
+        end: Instant,
         http: &dyn Fetcher,
     ) -> SondeResult<Vec<Record>> {
         let (kind, name) = match page_of {
@@ -736,21 +825,18 @@ impl LinkedIn {
                 let mut req = FetchRequest::new(web::url(&format!("{SITE}/in/{name}"))?);
                 req.via_fallback = true;
                 req.timeout_ms = 8_000;
-                let html = match send(http, req).await {
-                    // One address without a page proves nothing.
-                    Err(e) if e.code == ErrorCode::NotFound => return Err(hidden()),
-                    html => html?,
-                };
+                let html = send(http, req).await.map_err(unproven)?;
                 let found = records(&html);
                 return (!found.is_empty()).then_some(found).ok_or_else(hidden);
             }
             Target::Organization(kind, name) => (kind, name),
-            Target::Post(urn) => return self.post(&urn, http).await,
+            Target::Post(urn) => return self.post(&urn, end, http).await,
         };
         // Visitors see an organisation only under its name, and its jobs know that.
         let name = match name.bytes().all(|b| b.is_ascii_digit()) {
             true => linkedin_jobs::company(&name, http)
-                .await?
+                .await
+                .map_err(unproven)?
                 .ok_or_else(hidden)?,
             false => name,
         };
@@ -758,9 +844,14 @@ impl LinkedIn {
         // An organisation is gone when none of its addresses has a page.
         let mut gone = Vec::new();
         // A school is also known as a company, but not under that address.
+        let other = if kind == "school" {
+            "company"
+        } else {
+            "school"
+        };
         let paths = [
             format!("/organization-guest/{kind}/{name}"),
-            format!("/organization-guest/school/{name}"),
+            format!("/organization-guest/{other}/{name}"),
             format!("/{kind}/{name}"),
         ];
         let addresses = paths.len();
@@ -769,8 +860,13 @@ impl LinkedIn {
                 Ok(html) => {
                     let mut found = records(&html);
                     if !found.is_empty() {
-                        if let Some(limit) = limit.filter(|n| *n >= found.len()) {
-                            more(&html, limit, &mut found, http).await;
+                        match limit {
+                            Some(limit) if limit >= found.len() => {
+                                more(&html, limit, &mut found, end, http).await;
+                            }
+                            // As many as were asked for.
+                            Some(_) => found[0].cut = false,
+                            None => {}
                         }
                         return Ok(found);
                     }
@@ -781,6 +877,15 @@ impl LinkedIn {
         }
         let sure = gone.len() == addresses;
         Err(gone.pop().filter(|_| sure).unwrap_or(last))
+    }
+}
+
+/// One address without a page does not prove that there is none.
+fn unproven(e: SondeError) -> SondeError {
+    if e.code == ErrorCode::NotFound {
+        hidden()
+    } else {
+        e
     }
 }
 
@@ -809,11 +914,12 @@ impl Source for LinkedIn {
             return Err(SondeError::invalid("not a page LinkedIn shows visitors"));
         };
         let of_post = matches!(target, Target::Post(_));
-        let mut found = self.list(target, limit, http).await?;
+        let end = Instant::now() + BUDGET;
+        let mut found = self.list(target, limit, end, http).await?;
         // One more page per post, so only for those that were asked for.
         if let Some(limit) = limit.filter(|_| !of_post) {
-            let end = found.len().min(limit.saturating_add(1));
-            self.shares(&mut found[1..end], http).await;
+            let asked = found.len().min(limit.saturating_add(1));
+            self.shares(&mut found[1..asked], end, http).await;
         }
         Ok(found)
     }

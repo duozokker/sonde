@@ -241,7 +241,8 @@ async fn more_posts_come_page_by_page() {
     let site = Site(Mutex::default());
     let url = Url::parse("https://www.linkedin.com/company/example").unwrap();
     let first = LinkedIn::default().read(&url, None, &site).await.unwrap();
-    assert_eq!((first.len(), first[0].cut), (5, false));
+    // The page after it was not asked for.
+    assert_eq!((first.len(), first[0].cut), (5, true));
     assert_eq!(
         *site.0.lock().unwrap(),
         ["https://www.linkedin.com/organization-guest/company/example"]
@@ -422,4 +423,195 @@ async fn a_slow_search_for_the_app_does_not_cost_the_post() {
         .unwrap();
     assert_eq!(got[0].fields["missing"], json!(["shares"]));
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// Answers by address, and `slow` addresses never.
+struct Script(fn(&str) -> (u16, String), fn(&str) -> bool);
+
+#[async_trait]
+impl Fetcher for Script {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        if self.1(req.url.as_str()) {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let (status, body) = self.0(req.url.as_str());
+        Site::answer(req.url, status, body)
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+async fn read(url: &str, limit: Option<usize>, site: &Script) -> SondeResult<Vec<Record>> {
+    let url = Url::parse(url).unwrap();
+    LinkedIn::default().read(&url, limit, site).await
+}
+
+const LOGIN: &str = "<html><body><form>Sign in</form></body></html>";
+
+#[tokio::test]
+async fn only_three_addresses_without_a_page_prove_that_there_is_none() {
+    let at_once = |_: &str| false;
+    let code = async |url: &str, site: Script| read(url, None, &site).await.unwrap_err().code;
+    // The page asks for a login, and only the embedded one is missing.
+    let embed = |url: &str| match url.contains("/embed/") {
+        true => (404, String::new()),
+        false => (200, LOGIN.to_owned()),
+    };
+    let got = code(post_url().as_str(), Script(embed, at_once)).await;
+    assert_eq!(got, ErrorCode::LoginRequired);
+    let nowhere = |_: &str| (404, String::new());
+    // The search for the name of a number.
+    let number = "https://www.linkedin.com/company/1035";
+    let got = code(number, Script(nowhere, at_once)).await;
+    assert_eq!(got, ErrorCode::LoginRequired);
+    let school = "https://www.linkedin.com/school/x";
+    let got = code(school, Script(nowhere, at_once)).await;
+    assert_eq!(got, ErrorCode::NotFound);
+    // The third address of a school is another one, not the first again.
+    let as_company = |url: &str| match url.contains("/organization-guest/company/") {
+        true => (200, LOGIN.to_owned()),
+        false => (404, String::new()),
+    };
+    let got = code(school, Script(as_company, at_once)).await;
+    assert_eq!(got, ErrorCode::LoginRequired);
+}
+
+/// The first post of the company, passed on from another one.
+fn passed_on(html: &str) -> String {
+    let own = "data-activity-urn=\"urn:li:activity:7542574946422579201\"";
+    assert!(html.contains(own));
+    let original = "data-featured-activity-urn=\"urn:li:activity:7540441598204186624\"";
+    html.replacen(own, &format!("{own} {original}"), 1)
+}
+
+#[test]
+fn a_repost_does_not_pass_for_the_original() {
+    let counts = || Counts {
+        shares: Some(1315),
+        ..Counts::default()
+    };
+    // In a list it is of the day it was passed on, and the count is not its own.
+    let mut listed = records(&passed_on(COMPANY)).remove(1);
+    assert_eq!(listed.fields["kind"], "repost");
+    assert_eq!(
+        listed.published_date.as_deref(),
+        Some("2026-12-26T13:00:01Z")
+    );
+    complete(&mut listed, &counts());
+    assert_eq!(listed.fields["missing"], json!(["shares"]));
+    assert_eq!(listed.fields["original_shares"], 1315);
+    // Its own page shows the original, so the time and the count are those of that.
+    let mut own = records(&passed_on(POST)).remove(0);
+    assert_eq!(own.published_date, born("7540441598204186624"));
+    assert_eq!(
+        own.fields["original_url"],
+        "https://www.linkedin.com/feed/update/urn:li:activity:7540441598204186624"
+    );
+    complete(&mut own, &counts());
+    assert_eq!(own.fields["shares"], 1315);
+    // The address on the page of a person is the original's, so nobody knows when.
+    let person = records(include_str!("../fixtures/linkedin_person.html"));
+    assert_eq!(person[3].published_date, None);
+    assert_eq!(person[3].fields["missing"], json!(["published_date"]));
+}
+
+#[test]
+fn a_card_without_numbers_does_not_undo_those_of_the_data() {
+    let bare = POST
+        .replace("data-num-reactions=\"138\"", "")
+        .replace("data-num-comments=\"27\"", "");
+    let own = records(&bare).remove(0).fields;
+    assert_eq!((&own["likes"], &own["comments"]), (&json!(138), &json!(27)));
+}
+
+#[test]
+fn the_start_of_a_text_is_not_the_text() {
+    let shown = "__commentary\">An invented post.</p>";
+    assert!(POST.contains(shown));
+    let start = POST.replace(shown, "__commentary\">An invented… see more</p>");
+    let own = records(&start).remove(0);
+    assert_eq!(own.text, "An invented post.");
+    assert!(!own.fields.contains_key("missing"));
+    // Nothing else has the whole.
+    let (_, card) = start.split_once("<article").unwrap();
+    let own = super::card(&format!("href=\"x\" {card}"), None, "").unwrap();
+    assert_eq!(own.text, "An invented");
+    assert_eq!(own.fields["missing"], json!(["text"]));
+    assert_eq!(preview("I want to see more"), None);
+}
+
+#[tokio::test]
+async fn a_list_that_ends_at_a_login_is_not_whole() {
+    let url = "https://www.linkedin.com/company/example";
+    let to_login = |url: &str| match url.contains("paginationStart") {
+        true => (200, LOGIN.to_owned()),
+        false => (200, COMPANY.to_owned()),
+    };
+    let site = Script(to_login, |_| false);
+    assert!(read(url, Some(20), &site).await.unwrap()[0].cut);
+    // As many as were asked for, or no more to come.
+    assert!(!read(url, Some(2), &site).await.unwrap()[0].cut);
+    let to_end = |url: &str| match url.contains("paginationStart") {
+        true => (200, "<!DOCTYPE html>".to_owned()),
+        false => (200, COMPANY.to_owned()),
+    };
+    let site = Script(to_end, |_| false);
+    assert!(!read(url, Some(20), &site).await.unwrap()[0].cut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_comes_late_does_not_cost_the_list() {
+    let url = "https://www.linkedin.com/company/example";
+    let site = |_: &str| (200, COMPANY.to_owned());
+    for late in [
+        |url: &str| url.contains("/feed/update/"),
+        |url: &str| url.contains("/feed/update/") || url.contains("paginationStart"),
+    ] {
+        let start = Instant::now();
+        let got = read(url, Some(20), &Script(site, late)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(got.len() >= 5);
+        assert!(
+            got[1..]
+                .iter()
+                .all(|p| p.fields["missing"] == json!(["shares"]))
+        );
+    }
+}
+
+#[tokio::test]
+async fn replies_go_to_the_comment_of_that_author_and_time() {
+    // As many cards as comments, but the first card is somebody else's.
+    let other = POST.replacen("Ada Example\n</a>", "Eve Example\n</a>", 1);
+    assert_ne!(other, POST);
+    let read = async |classic: String| {
+        let reader = LinkedIn::default();
+        for (design, cookie) in [(Design::Classic, "classic"), (Design::App, "app")] {
+            reader.visitors.keep(design, cookie).await;
+        }
+        let site = Two(classic);
+        reader.read(&post_url(), None, &site).await.unwrap()
+    };
+    assert_eq!(read(POST.to_owned()).await[1].fields["replies"], 11);
+    let got = read(other).await;
+    assert_eq!(got[1].fields["missing"], json!(["replies"]));
+}
+
+/// The classic page to one visitor, the app to the other.
+struct Two(String);
+
+#[async_trait]
+impl Fetcher for Two {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let app = req
+            .headers
+            .get("cookie")
+            .is_some_and(|c| c.contains("bcookie=app"));
+        let app = app.then(|| include_str!("../fixtures/linkedin_app.html").to_owned());
+        Site::answer(req.url, 200, app.unwrap_or_else(|| self.0.clone()))
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
 }
