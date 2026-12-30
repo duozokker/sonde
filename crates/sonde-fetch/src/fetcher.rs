@@ -35,8 +35,9 @@ const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
 /// How many fallback proxies one request tries. The next request goes on from there.
 const MAX_PROXIES: usize = 3;
-/// A proxy that says nothing for this long is not waited for again.
-const STUCK: Duration = Duration::from_secs(3);
+/// A proxy that says nothing for this long is not waited for again. Less than what a search
+/// gives the reading of one post.
+const STUCK: Duration = Duration::from_secs(2);
 /// Redirect bodies up to this size are read so the connection can be reused.
 const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
@@ -180,19 +181,21 @@ struct Wall {
     refused: Vec<(usize, Instant)>,
 }
 
-/// Waits for a proxy. Whoever gives up before it has answered, because a search has to go on,
-/// leaves it behind for the next request too.
+/// Waits for a proxy. Whoever gives up before it has answered, because the time of the request
+/// is over or a search has to go on, leaves it behind for the next request too.
 struct Waiting<'a> {
     fetcher: &'a WreqFetcher,
     host: &'a str,
     proxy: usize,
     since: Instant,
+    /// How long it may say nothing.
+    patience: Duration,
     answered: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if !self.answered && self.since.elapsed() >= STUCK {
+        if !self.answered && self.since.elapsed() >= self.patience {
             self.fetcher.after(self.host, self.proxy);
         }
     }
@@ -296,6 +299,7 @@ impl WreqFetcher {
                 host,
                 proxy,
                 since: Instant::now(),
+                patience: STUCK.min(Duration::from_millis(req.timeout_ms / 2)),
                 answered: false,
             };
             let got = self.run(req.clone(), all.get(proxy)).await;
@@ -333,7 +337,10 @@ impl WreqFetcher {
             wall.refused.push((refused, Instant::now()));
             let mut others = (1..all).map(|step| (refused + step) % all);
             let free = others.find(|p| wall.refused.iter().all(|(r, _)| r != p));
-            wall.proxy = free.unwrap_or(wall.refused[0].0);
+            // Somebody else may have found one that works in the meantime.
+            if wall.proxy == refused {
+                wall.proxy = free.unwrap_or(wall.refused[0].0);
+            }
         });
         self.wall(host).proxy
     }
@@ -527,7 +534,6 @@ impl Fetcher for WreqFetcher {
             || self.default_proxy.is_some()
             || !self.fallback_proxies.is_empty();
         let age = self.guarded.age(profile);
-        let host = req.url.host_str().unwrap_or_default().to_owned();
         tokio::time::timeout(Duration::from_millis(ms), self.fetch_any_way(req))
             .await
             .unwrap_or_else(|_| {
@@ -535,7 +541,6 @@ impl Fetcher for WreqFetcher {
                 // request into it.
                 if proxied {
                     self.guarded.renew(profile, age);
-                    self.after(&host, self.wall(&host).proxy);
                 }
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
             })
