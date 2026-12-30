@@ -188,9 +188,9 @@ signed in, or hand a session to a person who signs in. `refused` means that the 
 away the address of the server.
 
 Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
-private profiles everywhere, some public Threads profiles, the latest posts of an Instagram
-hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only
-after a captcha.
+private profiles everywhere (an account of TikTok, Instagram or X has the field `private`),
+some public Threads profiles, the latest posts of an Instagram hashtag, Facebook groups and
+older posts. TikTok lists the latest videos of a hashtag only after a captcha.
 
 ## When Instagram refuses
 

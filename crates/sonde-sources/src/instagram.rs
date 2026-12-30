@@ -563,17 +563,13 @@ fn account(user: &Value, posts: Value) -> Option<Record> {
     if name.is_empty() {
         return None;
     }
-    let mut text = str_at(user, "/biography").to_owned();
-    if user["is_private"] == true {
-        text += "\n\nThis account is private: only followers it accepted see its posts.";
-    }
     Some(Record {
         title: match str_at(user, "/full_name") {
             "" => name.to_owned(),
             full => full.to_owned(),
         },
         url: home(name),
-        text: text.trim().to_owned(),
+        text: str_at(user, "/biography").trim().to_owned(),
         fields: fields([
             ("kind", "account".into()),
             ("handle", name.into()),
@@ -581,6 +577,7 @@ fn account(user: &Value, posts: Value) -> Option<Record> {
             ("following", user["following_count"].clone()),
             ("posts", count(&posts)),
             ("verified", user["is_verified"].clone()),
+            ("private", user["is_private"].clone()),
             ("website", str_at(user, "/bio_links/0/url").into()),
             // 1 is a person, 2 a business, 3 a creator.
             (
@@ -1108,7 +1105,8 @@ mod tests {
     fn a_private_account_says_so() {
         let user = json!({ "username": "example", "biography": "Hi", "is_private": true });
         let got = account(&user, 3.into()).unwrap();
-        assert!(got.text.starts_with("Hi\n\nThis account is private"));
+        assert_eq!(got.text, "Hi");
+        assert_eq!(got.fields["private"], true);
         assert_eq!(got.fields["posts"], 3);
     }
 
@@ -1748,7 +1746,7 @@ mod tests {
                 r#"{"contextJSON":"{\"context\":{\"username\":\"example\",\"posts_count\":6}}"}"#;
             let site = Embeds(says, page.to_owned());
             let got = ask_for(&site, "example/", Some(6)).await.unwrap();
-            assert!(got[0].text.contains("This account is private"));
+            assert_eq!(got[0].fields["private"], true);
             assert_eq!(got[0].fields["missing"], json!(["category"]));
         }
     }

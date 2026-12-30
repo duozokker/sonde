@@ -145,14 +145,10 @@ fn account(info: &Value) -> Option<Record> {
     if name.is_empty() {
         return None;
     }
-    let mut text = str_at(user, "/signature").to_owned();
-    if user["privateAccount"] == true {
-        text += "\n\nThis account is private: only followers it accepted see its videos.";
-    }
     Some(Record {
         title: str_at(user, "/nickname").to_owned(),
         url: home(name),
-        text: text.trim().to_owned(),
+        text: str_at(user, "/signature").trim().to_owned(),
         fields: fields([
             ("kind", "account".into()),
             ("handle", name.into()),
@@ -161,6 +157,7 @@ fn account(info: &Value) -> Option<Record> {
             ("posts", count(info, "videoCount")),
             ("likes", count(info, "heartCount")),
             ("verified", user["verified"].clone()),
+            ("private", user["privateAccount"].clone()),
             ("website", str_at(user, "/bioLink/link").into()),
             (
                 "category",
@@ -447,11 +444,6 @@ async fn thread(
     if incomplete {
         record.fields.insert("missing".into(), json!(["comments"]));
     }
-    if let Err(e) = asked
-        && said.is_empty()
-    {
-        record.text += &format!("\n\n## Comments\n\nNot loaded: {}.", e.message);
-    }
     let said: Vec<_> = said
         .iter()
         .take(wanted)
@@ -573,7 +565,8 @@ mod tests {
         assert_eq!(got.fields["followers"], 2_795_940);
         assert_eq!(got.fields["posts"], 7);
         assert_eq!(got.fields["website"], "https://a.example");
-        assert!(got.text.starts_with("Hi\n\nThis account is private"));
+        assert_eq!(got.text, "Hi");
+        assert_eq!(got.fields["private"], true);
         assert!(account(&json!({})).is_none());
     }
 
@@ -815,7 +808,10 @@ mod tests {
         assert_eq!(read(url, None, true).await.len(), 1);
         assert!(started.elapsed() < Duration::from_secs(1), "not even asked");
         let got = read(url, Some(10), true).await;
-        assert!(got[0].text.contains("## Comments\n\nNot loaded: "));
+        assert!(
+            !got[0].text.contains("Comments"),
+            "the text is the author's"
+        );
         assert_eq!((got.len(), got[0].cut), (1, true));
         assert_eq!(got[0].fields["missing"], json!(["comments"]));
         assert!(started.elapsed() < Duration::from_secs(4));
