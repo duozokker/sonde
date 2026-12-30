@@ -148,7 +148,11 @@ async fn serve(
         for (name, value) in &reply.headers {
             head += &format!("{name}: {value}\r\n");
         }
-        head += &format!("Content-Length: {}\r\n\r\n", reply.body.len());
+        // A reply that names a length itself never gets there.
+        if !head.contains("Content-Length") {
+            head += &format!("Content-Length: {}\r\n", reply.body.len());
+        }
+        head += "\r\n";
         stream.write_all(head.as_bytes()).await.ok()?;
         if seen.method != "HEAD" {
             stream.write_all(&reply.body).await.ok()?;
@@ -163,6 +167,8 @@ pub struct TestGuard {
     pub policy: EgressPolicy,
     pub hosts: HashMap<String, SocketAddr>,
     pub calls: Mutex<Vec<String>>,
+    /// How long the next answers take.
+    pub waits: Mutex<Vec<Duration>>,
 }
 
 impl TestGuard {
@@ -188,6 +194,8 @@ impl EgressGuard for TestGuard {
     async fn resolve_and_validate(&self, url: &Url) -> SondeResult<ValidatedAddr> {
         let host = url.host_str().unwrap();
         self.calls.lock().unwrap().push(host.to_owned());
+        let wait = self.waits.lock().unwrap().pop();
+        tokio::time::sleep(wait.unwrap_or_default()).await;
         let addr = self
             .hosts
             .get(host)

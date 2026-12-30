@@ -31,6 +31,8 @@ use wreq_util::{Emulation, Platform, Profile};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_PER_HOST: usize = 32;
+/// The page of a `429` is worth no longer wait.
+const PAGE_OF_429: Duration = Duration::from_secs(2);
 /// How long a host that refused a direct request is asked through the fallback proxy.
 const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
@@ -273,11 +275,15 @@ impl WreqFetcher {
         }
         match self.run_fallbacks(&req, known.proxy).await {
             Ok(mut got) if !refused(&got) => {
-                self.update(host, |wall| wall.since = Some(Instant::now()));
+                // A site that has enough of us did not show that it lets the proxy in.
+                if got.status != 429 {
+                    self.update(host, |wall| wall.since = Some(Instant::now()));
+                }
                 got.elapsed_ms += direct.elapsed_ms;
                 Ok(got)
             }
             Ok(_) => Ok(direct),
+            Err(e) if e.code == ErrorCode::RateLimited => Err(e),
             Err(e) => {
                 tracing::warn!(code = %e.code, "no fallback proxy helped");
                 Ok(direct)
@@ -379,17 +385,14 @@ impl WreqFetcher {
         let mut redirects = Vec::new();
         let jar = self.redirect_cookies.then(|| Arc::new(Jar::default()));
         let mut proxy_pin = None;
-        // Who brings a proxy or a key is counted by the site on their own.
-        let shared = req.proxy.is_none() && req.trust == EgressTrust::Untrusted;
 
-        let response = loop {
+        let (response, shared) = loop {
             require_http(&url)?;
             let host = url.host_str().unwrap_or_default().to_owned();
             // Trust covers the configured origin only, not wherever it redirects.
             let trusted = req.trust == EgressTrust::Operator && url.origin() == req.url.origin();
-            if shared {
-                self.resting.check(&url)?;
-            }
+            // Who brings a proxy or a key is counted by the site on their own.
+            let shared = req.proxy.is_none() && !trusted;
             let _target_pin = if trusted {
                 None
             } else {
@@ -419,8 +422,12 @@ impl WreqFetcher {
             } else {
                 &self.guarded
             };
+            let client = clients.get(req.profile)?;
+            if shared {
+                self.resting.check(&url)?;
+            }
             let response = send(
-                &clients.get(req.profile)?,
+                &client,
                 &url,
                 &method,
                 &headers,
@@ -440,7 +447,7 @@ impl WreqFetcher {
                 None
             };
             let Some(next) = next else {
-                break response;
+                break (response, shared);
             };
             drain(response).await;
 
@@ -464,7 +471,16 @@ impl WreqFetcher {
         let has_body = method != Method::HEAD && !matches!(status, 204 | 304);
         let (body, truncated) = if has_body {
             let host = url.host_str().unwrap_or_default();
-            read_body(response, req.max_bytes, host).await?
+            let read = read_body(response, req.max_bytes, host);
+            if status == 429 {
+                // An answer already, whatever becomes of its page.
+                let read = tokio::time::timeout(PAGE_OF_429, read).await;
+                read.ok()
+                    .and_then(Result::ok)
+                    .unwrap_or((Bytes::new(), true))
+            } else {
+                read.await?
+            }
         } else {
             (Bytes::new(), false)
         };
@@ -557,6 +573,12 @@ impl Fetcher for WreqFetcher {
 
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         challenge::classify(status, headers, body)
+    }
+    fn may_ask(&self, url: &Url) -> SondeResult<()> {
+        self.resting.check(url)
+    }
+    fn rest(&self, url: &Url, headers: &HeaderList) {
+        self.resting.add(url, headers);
     }
 }
 

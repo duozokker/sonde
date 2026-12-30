@@ -1,7 +1,6 @@
 use crate::{
     CrawlerBuilder, DATABASE_FILE, DefaultCrawler, Robots, dedup_key, normalize_url,
     politeness::{HostLimiter, Pace, Slots},
-    scrape::parse_retry_after,
     store::{Change, NewPage, PageRecord, PageState, Store},
 };
 use proptest::prelude::*;
@@ -220,10 +219,17 @@ impl Chromium {
 impl BrowserPool for Chromium {
     async fn render(&self, req: RenderRequest) -> SondeResult<FetchResponse> {
         self.renders.lock().unwrap().push(req.clone());
-        let html = self.html.clone()?;
+        let mut html = self.html.clone()?;
+        if html == "too-many by proxy" && !req.via_fallback {
+            html = "still-blocked".into();
+        }
         Ok(FetchResponse {
             final_url: req.url,
-            status: if html == "too-many" { 429 } else { 200 },
+            status: if html.starts_with("too-many") {
+                429
+            } else {
+                200
+            },
             headers: HeaderList::default(),
             body: html.into(),
             truncated: false,
@@ -544,8 +550,10 @@ async fn refused_renders_go_through_the_fallback_proxy() {
             .unwrap();
         let mut req = ScrapeRequest::new(url("https://a.test/"));
         req.options.proxy = own_proxy.then(|| "http://93.184.215.14:1".parse().unwrap());
-        assert!(c.scrape(req).await.unwrap().rendered);
+        let got = c.scrape(req).await.unwrap();
         let renders = chromium.renders.lock().unwrap();
+        assert_eq!(got.rendered, !renders.is_empty());
+        assert_eq!(got.status == 429, limited || html.starts_with("too-many"));
         renders.iter().map(|r| r.via_fallback).collect::<Vec<_>>()
     };
     let (shell, wall) = (
@@ -560,9 +568,13 @@ async fn refused_renders_go_through_the_fallback_proxy() {
     assert_eq!(run(shell, "still-blocked", false, false).await, [false]);
     assert_eq!(run(shell, "still-blocked", true, true).await, [false]);
     assert_eq!(run(wall, "fine", true, false).await, [true]);
-    // A 429 with such a page asks us to slow down.
-    assert_eq!(run(wall, "slow-down", true, false).await, [false]);
+    // A 429 with such a page asks us to slow down, also from the browser.
+    assert!(run(wall, "slow-down", true, false).await.is_empty());
     assert_eq!(run(shell, "too-many", true, false).await, [false]);
+    assert_eq!(
+        run(shell, "too-many by proxy", true, false).await,
+        [false, true]
+    );
 }
 
 #[tokio::test]
@@ -1601,26 +1613,6 @@ async fn waiting_requests_respect_a_later_pause() {
     assert!(other >= first + second, "{other:?}");
 }
 
-#[test]
-fn retry_after_accepts_seconds_and_http_dates() {
-    let now = chrono::DateTime::parse_from_rfc3339("1994-11-06T08:49:00Z")
-        .unwrap()
-        .to_utc();
-    let secs = |v| parse_retry_after(v, now).map(|d| d.as_secs());
-    for date in [
-        "Sun, 06 Nov 1994 08:49:37 GMT",
-        "Sunday, 06-Nov-94 08:49:37 GMT",
-        "Sun Nov  6 08:49:37 1994",
-        " 37 ",
-    ] {
-        assert_eq!(secs(date), Some(37), "{date}");
-    }
-    assert_eq!(secs("Sun, 06 Nov 1994 08:00:00 GMT"), Some(0));
-    for bad in ["", "-5", "soon"] {
-        assert_eq!(secs(bad), None, "{bad:?}");
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn page_and_job_limits_hold_across_the_process() {
     let slow = || delayed(1, page(&["/1", "/2", "/3", "/4"]));
@@ -2294,6 +2286,51 @@ async fn a_crawl_waits_for_a_site_that_is_left_alone() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pause_of_another_host_does_not_hold_up_this_one() {
+    let refused = Reply {
+        final_url: Some("https://b.test/".into()),
+        headers: vec![("Retry-After".into(), "30".into())],
+        ..status(429)
+    };
+    let paths: Vec<String> = (0..20).map(|i| format!("/p{i}")).collect();
+    let links: Vec<&str> = paths.iter().map(String::as_str).collect();
+    for limited in [reply("resting"), refused] {
+        let web = Web::new([
+            ("https://a.test/", page(&links)),
+            ("https://a.test/p0", limited),
+        ]);
+        let started = tokio::time::Instant::now();
+        let crawler = crawler(&web);
+        crawler.start(request("https://a.test/")).await.unwrap();
+        until("the last page", || web.count("https://a.test/p19") > 0).await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn robots_txt_that_was_put_off_is_asked_for_again() {
+    let robots = "https://a.test/robots.txt";
+    let refused = Reply {
+        headers: vec![("Retry-After".into(), "30".into())],
+        ..status(429)
+    };
+    for limited in [reply("resting"), refused] {
+        let web = Web::new([("https://a.test/", page(&["/no"])), (robots, limited)]);
+        let crawler = crawler(&web);
+        let job = crawler.start(request("https://a.test/")).await.unwrap();
+        until("the refusal", || web.count(robots) > 0).await;
+        let rules = reply("User-agent: *\nDisallow: /no");
+        web.pages.lock().unwrap().insert(robots.into(), rules);
+        while !crawler.job(&job.id).await.unwrap().status.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(crawler.job(&job.id).await.unwrap().completed, 1);
+        assert_eq!(web.count("https://a.test/no"), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_429_does_not_slow_down_the_whole_crawl() {
     let paths: Vec<String> = (0..60).map(|i| format!("/p{i}")).collect();
     let links: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -2375,6 +2412,14 @@ async fn sitemaps_beyond_fifty_are_read_and_missing_ones_reported() {
         !mapped(&broken).await.truncated,
         "404: there is nothing to miss"
     );
+    // Whether there is one is not known.
+    for limited in [status(429), reply("resting")] {
+        let web = Web::new([
+            ("https://a.test/", page(&[])),
+            ("https://a.test/sitemap.xml", limited),
+        ]);
+        assert!(mapped(&web).await.truncated);
+    }
 }
 
 #[tokio::test]

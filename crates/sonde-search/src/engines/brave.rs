@@ -2,8 +2,8 @@ use super::{Client, RawHit, api_request, json, query_with_sites, static_url};
 use crate::text::{Language, strip_html};
 use serde::Deserialize;
 use sonde_proto::{
-    ErrorCode, Fetcher, SearchEngine, SearchRequest, SearchResponse, SearchTopic, Secret,
-    SondeResult, TimeRange, Url, async_trait,
+    EgressTrust, ErrorCode, Fetcher, SearchEngine, SearchRequest, SearchResponse, SearchTopic,
+    Secret, SondeResult, TimeRange, Url, async_trait,
 };
 use std::sync::Arc;
 
@@ -100,6 +100,8 @@ impl SearchEngine for BraveApiEngine {
         request
             .headers
             .push("X-Subscription-Token", self.key.expose());
+        // Counted by the key, not with what is asked for as a visitor.
+        request.trust = EgressTrust::Operator;
         self.client.run(req, request, parse).await.map_err(|e| {
             if matches!(e.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) {
                 e.with_fix("Check SONDE_BRAVE_API_KEY.")
@@ -138,6 +140,7 @@ mod tests {
         let sent = &mock.requests()[0];
         assert_eq!(sent.headers.get("x-subscription-token"), Some("sk-brave"));
         assert_eq!(sent.max_redirects, 0, "the key must not follow redirects");
+        assert_eq!(sent.trust, EgressTrust::Operator);
         assert!(sent.url.as_str().contains("freshness=py"));
         assert!(!format!("{engine:?} {sent:?}").contains("sk-brave"));
     }

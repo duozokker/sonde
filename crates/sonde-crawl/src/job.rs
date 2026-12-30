@@ -135,9 +135,24 @@ impl Context {
             .entry(origin_of(url).into())
             .or_default()
             .clone();
-        cell.get_or_init(|| self.net(self.job_delay()).robots(url))
-            .await
-            .clone()
+        cell.get_or_init(async || {
+            let mut attempt = 0;
+            loop {
+                match self.net(self.job_delay()).robots(url).await {
+                    // Every page of the site depends on it.
+                    RobotsState::Unreachable(e)
+                        if e.code == ErrorCode::RateLimited && attempt < RATE_LIMIT_RETRIES =>
+                    {
+                        let pause = e.retry_after_ms.unwrap_or(0).max(1000);
+                        sleep(Duration::from_millis(pause)).await;
+                        attempt += 1;
+                    }
+                    known => return known,
+                }
+            }
+        })
+        .await
+        .clone()
     }
 
     /// Without any I/O: is this URL known to be disallowed?
@@ -258,11 +273,13 @@ async fn load_page(
                 if response.status == 429 || response.challenge.kind == ChallengeKind::RateLimited {
                     throttled = true;
                     let backoff = Duration::from_secs(1 << attempt);
-                    ctx.inner
-                        .limiter
-                        .penalize(&host, scraped.retry_after.unwrap_or(backoff));
+                    let pause = scraped.retry_after.unwrap_or(backoff);
+                    // Who refused may be another host than the one that led there.
+                    let refused = scraped.final_url.host_str().unwrap_or(&host);
+                    ctx.inner.limiter.penalize(refused, pause);
                     if attempt < RATE_LIMIT_RETRIES {
                         attempt += 1;
+                        sleep(pause).await;
                         continue;
                     }
                     let error = SondeError::new(ErrorCode::RateLimited, "target is rate limiting")
@@ -294,12 +311,9 @@ async fn load_page(
                 };
                 return done(outcome, throttled, spaced);
             }
-            // The site has asked for a pause before, and was not asked again.
+            // Not asked: this host, or one it leads to, wanted a pause before.
             Err(e) if e.code == ErrorCode::RateLimited && attempt < RATE_LIMIT_RETRIES => {
-                throttled = true;
-                let pause = e.retry_after_ms.map(Duration::from_millis);
-                let pause = pause.unwrap_or(Duration::from_secs(1 << attempt));
-                ctx.inner.limiter.penalize(&host, pause);
+                sleep(Duration::from_millis(e.retry_after_ms.unwrap_or(1000))).await;
                 attempt += 1;
             }
             Err(e) if e.is_retryable() && attempt == 0 => attempt += 1,

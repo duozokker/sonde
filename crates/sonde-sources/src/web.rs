@@ -40,6 +40,9 @@ pub(crate) fn parse(body: &[u8]) -> SondeResult<Value> {
 
 pub(crate) fn good(got: FetchResponse) -> SondeResult<FetchResponse> {
     match got.status {
+        429 => Err(SondeError::slow_down(sonde_proto::pause_after_429(
+            &got.headers,
+        ))),
         200..300 if !got.challenge.is_wall() => Ok(got),
         _ if got.challenge.is_wall() => Err(got.challenge.to_error()),
         404 | 410 => Err(SondeError::new(

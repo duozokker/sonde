@@ -273,7 +273,13 @@ async fn in_context(
         }
         std::future::pending::<()>().await
     };
+    // Who brings a proxy is counted by the site on their own.
+    let fetcher = pool.solver.get().filter(|_| req.proxy.is_none());
+    let fetcher = fetcher.map(|solver| &solver.fetcher);
     let work = async {
+        if let Some(fetcher) = fetcher {
+            fetcher.may_ask(&req.url)?;
+        }
         let mut loader = tab.navigate(&req.url).await?["loaderId"].clone();
         // Leave a fifth of the time for reading the page.
         let settle = (started + limit.mul_f32(0.8)).min(Instant::now() + IDLE_MAX);
@@ -286,6 +292,14 @@ async fn in_context(
             }
             let page = tab.library("html()").await?;
             documents.read(&mut network, &frame);
+            if let Some(last) = documents.last.as_ref().filter(|r| status(r) == 429) {
+                let asked = last["url"].as_str().and_then(|u| Url::parse(u).ok());
+                if let Some(fetcher) = fetcher {
+                    let asked = asked.as_ref().unwrap_or(&req.url);
+                    fetcher.rest(asked, &response_headers(&last["headers"]));
+                }
+                break page;
+            }
             // A bot check that lets us through loads the page again: this is then the check
             // itself, or the first half of the page behind it.
             let moved = replaced(&mut lifecycle, &frame, &mut loader) || documents.last.is_none();
@@ -293,7 +307,8 @@ async fn in_context(
                 break page;
             }
         };
-        if req.solve_challenges {
+        let limited = documents.last.as_ref().is_some_and(|r| status(r) == 429);
+        if req.solve_challenges && !limited {
             // Leave a tenth of the time for the page behind the captcha.
             let deadline = started + limit.mul_f32(0.9);
             let (status, headers) = documents.last.as_ref().map_or_else(

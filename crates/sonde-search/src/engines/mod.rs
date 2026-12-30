@@ -232,18 +232,14 @@ impl Client {
         let quota_spent = number("x-ratelimit-remaining") == Some(0);
         let status = resp.status;
         if status == 429 || (status == 403 && quota_spent) {
-            let wait_s = number("retry-after").or_else(|| {
-                let reset = number("x-ratelimit-reset").filter(|_| quota_spent)?;
-                Some(reset.saturating_sub(chrono::Utc::now().timestamp()))
-            });
-            let error = SondeError::new(
-                ErrorCode::RateLimited,
-                format!("{} is rate limiting", self.engine),
-            );
-            return match wait_s.and_then(|s| u64::try_from(s).ok()) {
-                Some(s) => error.with_retry_after_ms(s.saturating_mul(1000)),
-                None => error,
-            };
+            let reset = number("x-ratelimit-reset").filter(|_| quota_spent);
+            let left = reset.map(|at| at.saturating_sub(chrono::Utc::now().timestamp()));
+            let left = left.and_then(|s| u64::try_from(s).ok());
+            let said = sonde_proto::retry_after(&resp.headers).or(left.map(Duration::from_secs));
+            let wait = said.unwrap_or_else(|| sonde_proto::pause_after_429(&resp.headers));
+            let mut error = SondeError::slow_down(wait);
+            error.message = format!("{} is rate limiting", self.engine);
+            return error;
         }
         if resp.challenge.is_blocked() && resp.challenge.kind != ChallengeKind::EmptySpaShell {
             return resp.challenge.to_error();
@@ -395,6 +391,32 @@ fn static_url(url: &str) -> Url {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_429_says_how_long_to_wait() {
+        let client = Client::new("some", crate::testing::MockFetcher::new().shared());
+        let wait = |headers: &[(&str, &str)]| {
+            let mut resp = crate::testing::reply(429, "");
+            resp.headers = headers.iter().copied().collect();
+            let error = client.status_error(&resp);
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            error.retry_after_ms.unwrap()
+        };
+        assert_eq!(wait(&[]), 60_000);
+        assert_eq!(
+            wait(&[("Retry-After", "soon"), ("Retry-After", "7")]),
+            7_000
+        );
+        let reset = (chrono::Utc::now().timestamp() + 900).to_string();
+        let spent = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+        ];
+        assert!((890_000..=900_000).contains(&wait(&spent)));
+        assert_eq!(wait(&[spent[0], spent[1], ("Retry-After", "7")]), 7_000);
+        let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(90)).to_rfc2822();
+        assert!((80_000..=90_000).contains(&wait(&[("Retry-After", &date)])));
+    }
 
     #[tokio::test]
     async fn only_large_answers_leave_the_async_worker() {

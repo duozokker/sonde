@@ -9,6 +9,7 @@ use crate::{
 use futures_util::future::join_all;
 use sonde_proto::{
     ErrorCode, FetchRequest, FetchResponse, ScrapeOptions, SitemapEntry, SondeError, SondeResult,
+    pause_after_429,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -99,7 +100,10 @@ impl Net<'_> {
         };
         match response.status {
             200..=299 => RobotsState::Rules(Robots::parse(&response.body)),
-            status @ (429 | 500..) => RobotsState::Unreachable(
+            429 => {
+                RobotsState::Unreachable(SondeError::slow_down(pause_after_429(&response.headers)))
+            }
+            status @ 500.. => RobotsState::Unreachable(
                 SondeError::new(
                     ErrorCode::UpstreamFailed,
                     format!("robots.txt answered {status}"),
@@ -180,7 +184,12 @@ impl Net<'_> {
                 let read = match read {
                     Ok(read) => read,
                     // Nobody said that there is one.
-                    Err(e) if file.guessed && e.code != ErrorCode::Timeout => continue,
+                    Err(e)
+                        if file.guessed
+                            && !matches!(e.code, ErrorCode::Timeout | ErrorCode::RateLimited) =>
+                    {
+                        continue;
+                    }
                     Err(e) => {
                         let host = file.url.host_str().unwrap_or_default();
                         tracing::warn!(host, code = %e.code, "sitemap not read, entries are missing");
@@ -235,7 +244,8 @@ impl Net<'_> {
         }
         match response.status {
             200..=299 => {}
-            status @ (429 | 500..) => {
+            429 => return Err(SondeError::slow_down(pause_after_429(&response.headers))),
+            status @ 500.. => {
                 return Err(SondeError::new(
                     ErrorCode::UpstreamFailed,
                     format!("sitemap answered {status}"),

@@ -641,7 +641,7 @@ async fn too_many_requests_is_no_reason_to_take_another_address() {
     let proxies = all
         .each_ref()
         .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
-    let hosts = ["busy.test", "page.test", "query.test", "refused.test"];
+    let hosts = ["busy.test", "page.test", "api.x.com", "refused.test"];
     let fetcher = WreqFetcher::new(TestGuard::with(&hosts.map(|h| (h, site.addr))), None)
         .unwrap()
         .with_fallback_proxies(proxies.clone());
@@ -687,11 +687,11 @@ async fn too_many_requests_is_no_reason_to_take_another_address() {
     }
 
     // X counts every query on its own.
-    fetcher.fetch(ask("query.test", "/query")).await.unwrap();
-    let error = fetcher.fetch(ask("query.test", "/query")).await;
+    fetcher.fetch(ask("api.x.com", "/query")).await.unwrap();
+    let error = fetcher.fetch(ask("api.x.com", "/query")).await;
     let left = error.unwrap_err().retry_after_ms.unwrap();
     assert!((890_000..=900_000).contains(&left), "{left}");
-    let got = fetcher.fetch(ask("query.test", "/other")).await.unwrap();
+    let got = fetcher.fetch(ask("api.x.com", "/other")).await.unwrap();
     assert_eq!(got.body, "open");
 
     // A refusal still goes through a proxy, and a 429 there ends it.
@@ -708,7 +708,111 @@ async fn too_many_requests_is_no_reason_to_take_another_address() {
     assert_eq!(error.unwrap_err().code, ErrorCode::RateLimited);
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let got = fetcher.fetch(ask("refused.test", "/refused")).await;
+    // It did not let us in, so the site itself is asked first again.
     assert_eq!((got.unwrap().status, through()), (429, 1), "the same one");
+    let direct = site.seen();
+    assert_eq!(direct.iter().filter(|s| s.target == "/refused").count(), 2);
+}
+
+#[tokio::test]
+async fn a_429_counts_without_its_page() {
+    let site = Server::start(|_| Reply::new(403, "no")).await;
+    let limited = || {
+        let reply = |seen: &Seen| match seen.target.as_str() {
+            "/broken" => Reply::new(429, "junk").header("Content-Encoding", "gzip"),
+            _ => Reply::new(429, "").header("Content-Length", "9"),
+        };
+        Server::start(tunnel_to(move |seen| {
+            reply(seen).header("Retry-After", "0")
+        }))
+    };
+    let all = [limited().await, limited().await];
+    let proxies = all
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(TestGuard::with(&[("a.test", site.addr)]), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    for (n, path) in ["/broken", "/stalled"].into_iter().enumerate() {
+        let got = fetcher
+            .fetch(FetchRequest::new(site.url_for("a.test", path)))
+            .await
+            .unwrap();
+        assert_eq!((got.status, got.truncated), (429, true), "{path}");
+        let asked = all.iter().flat_map(Server::seen);
+        let asked = asked.filter(|seen| seen.method != "CONNECT").count();
+        assert_eq!(asked, n + 1, "{path}: one proxy each");
+    }
+}
+
+#[tokio::test]
+async fn a_pause_holds_for_who_is_on_the_way_already() {
+    let site = Server::start(|_| Reply::new(429, "")).await;
+    let guard = TestGuard::with(&[("a.test", site.addr)]);
+    let fetcher = WreqFetcher::new(guard.clone(), None).unwrap();
+    let ask = |path| fetcher.fetch(FetchRequest::new(site.url_for("a.test", path)));
+    // The second one still looks up the name when the first has its answer.
+    guard.waits.lock().unwrap().push(Duration::from_millis(400));
+    guard.waits.lock().unwrap().push(Duration::ZERO);
+    let (first, second) = tokio::join!(ask("/1"), ask("/2"));
+    assert_eq!(first.unwrap().status, 429);
+    assert_eq!(second.unwrap_err().code, ErrorCode::RateLimited);
+    assert_eq!(site.seen().len(), 1);
+
+    // Nor is a refusal handed on when the pause came before the try through the proxy.
+    let site = Server::start(|seen| match seen.target.as_str() {
+        "/refused" => Reply::new(403, "no"),
+        _ => Reply::new(429, ""),
+    })
+    .await;
+    let proxy = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let guard = TestGuard::with(&[("a.test", site.addr)]);
+    let fetcher = WreqFetcher::new(guard.clone(), None)
+        .unwrap()
+        .with_fallback_proxies([ProxyConfig::parse(&format!(
+            "http://localhost:{}",
+            proxy.addr.port()
+        ))
+        .unwrap()]);
+    let ask = |path| fetcher.fetch(FetchRequest::new(site.url_for("a.test", path)));
+    let waits = [0, 600, 0].map(Duration::from_millis);
+    guard.waits.lock().unwrap().extend(waits);
+    let (refused, limited) = tokio::join!(ask("/refused"), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ask("/").await
+    });
+    assert_eq!(limited.unwrap().status, 429);
+    assert_eq!(refused.unwrap_err().code, ErrorCode::RateLimited);
+    assert!(proxy.seen().is_empty());
+}
+
+#[tokio::test]
+async fn the_operators_key_is_counted_apart_but_not_after_a_redirect() {
+    let site = Server::start(|seen| match seen.target.as_str() {
+        "/away" => {
+            let host = seen.header("host").unwrap().replace("localhost", "b.test");
+            Reply::redirect(302, &format!("http://{host}/"))
+        }
+        "/ok" => Reply::html("ok"),
+        _ => Reply::new(429, ""),
+    })
+    .await;
+    let guard = TestGuard::with(&[("localhost", site.addr), ("b.test", site.addr)]);
+    let fetcher = WreqFetcher::new(guard, None).unwrap();
+    let ask = |host: &str, path: &str, trust| {
+        let mut req = FetchRequest::new(site.url_for(host, path));
+        req.trust = trust;
+        fetcher.fetch(req)
+    };
+    let (key, visitor) = (EgressTrust::Operator, EgressTrust::Untrusted);
+    assert_eq!(ask("localhost", "/", key).await.unwrap().status, 429);
+    assert_eq!(ask("localhost", "/ok", visitor).await.unwrap().body, "ok");
+    assert_eq!(ask("localhost", "/", visitor).await.unwrap().status, 429);
+    assert_eq!(ask("localhost", "/ok", key).await.unwrap().body, "ok");
+
+    assert_eq!(ask("b.test", "/", visitor).await.unwrap().status, 429);
+    let error = ask("localhost", "/away", key).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
 }
 
 #[tokio::test]

@@ -7,12 +7,11 @@ use crate::{
     signals,
     urls::{is_hash_route, is_web},
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
 use sonde_proto::{
     BrowserPool, Bytes, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
     ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
     ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
-    SondeError, SondeResult,
+    SondeError, SondeResult, retry_after,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
@@ -175,14 +174,13 @@ impl Pipeline {
             let escalate = options.render == RenderMode::Auto
                 && (got.challenge.needs_browser() || route)
                 && self.browser.is_some()
+                // Asks us to slow down, whatever its page looks like.
+                && got.status != 429
                 && !remaining.is_zero();
             if escalate {
                 // The fetcher tried the fallback proxy already, so a wall is still there. Where
                 // a browser often passes by itself, it need not pay for the proxy.
-                let rendered = if got.status == 429 {
-                    // Asks us to slow down, which another address would get around.
-                    self.render(&url, &options, remaining, false).await
-                } else if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
+                let rendered = if got.challenge.is_wall() && !got.challenge.is_for_scripts() {
                     self.render(&url, &options, remaining, true).await
                 } else {
                     self.render_past_walls(&url, &options, remaining).await
@@ -214,11 +212,7 @@ impl Pipeline {
             }
         };
 
-        let retry_after = got
-            .headers
-            .get("retry-after")
-            .and_then(|v| parse_retry_after(v, Utc::now()))
-            .map(|pause| pause.min(MAX_RETRY_AFTER));
+        let retry_after = retry_after(&got.headers).map(|pause| pause.min(MAX_RETRY_AFTER));
         // A rendered page is more than the document they stand for.
         let validators = if rendered {
             Validators::default()
@@ -283,8 +277,9 @@ impl Pipeline {
             return Ok(direct);
         }
         match self.render(url, options, left, true).await {
-            Ok(page) if !page.challenge.is_wall() => Ok(page),
-            _ => Ok(direct),
+            Ok(page) if page.status != 429 && page.challenge.is_wall() => Ok(direct),
+            Err(e) if e.code != ErrorCode::RateLimited => Ok(direct),
+            got => got,
         }
     }
 
@@ -395,25 +390,6 @@ impl Known {
             validators: self.validators,
         }
     }
-}
-
-/// Seconds or any of the three HTTP date formats (RFC 9110). The past gives zero.
-pub(crate) fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
-    let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        // Only overflow can fail here.
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
-    }
-    let at = DateTime::parse_from_rfc2822(value)
-        .map(|date| date.to_utc())
-        .ok()
-        .or_else(|| {
-            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
-                .iter()
-                .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-                .map(|date| date.and_utc())
-        })?;
-    Some((at - now).to_std().unwrap_or_default())
 }
 
 pub(crate) fn millis(d: Duration) -> u64 {

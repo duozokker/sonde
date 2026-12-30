@@ -316,6 +316,13 @@ pub trait Fetcher: Send + Sync {
 
     /// Pure classification, also used on browser-rendered HTML.
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict;
+
+    /// `RateLimited` while the site is left alone after a `429`. For a browser, which asks by
+    /// itself and reports a `429` to [`Self::rest`].
+    fn may_ask(&self, _: &Url) -> SondeResult<()> {
+        Ok(())
+    }
+    fn rest(&self, _: &Url, _: &HeaderList) {}
 }
 
 /// `NotConfigured` without a key, `CaptchaFailed` when the provider gives up.
@@ -331,7 +338,7 @@ impl ChallengeVerdict {
         use crate::ErrorCode::{ChallengeBlocked, LoginRequired, RateLimited};
         match self.kind {
             ChallengeKind::RateLimited => SondeError::new(RateLimited, "target is rate limiting")
-                .with_fix("Wait, or retry through a different proxy."),
+                .with_fix("Wait before retrying, or use another source."),
             ChallengeKind::LoginRequired => {
                 SondeError::new(LoginRequired, "the site shows this page only after a login")
                     .with_fix(

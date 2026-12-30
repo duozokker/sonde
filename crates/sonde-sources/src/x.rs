@@ -10,22 +10,16 @@ use crate::embedded::{date, find, first, headline, host, path, prose, unix, upst
 use crate::web::{api as json, between, fields, text as str_at, with_query as link};
 use serde_json::{Value, json};
 use sonde_proto::{
-    DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
-    SondeError, SondeResult, Source, Url, async_trait,
+    DateTime, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive, SondeError,
+    SondeResult, Source, Url, async_trait,
 };
-use std::{collections::HashMap, sync::PoisonError, time::Duration};
-use tokio::{
-    sync::Mutex,
-    time::{Instant, timeout},
-};
+use std::time::Duration;
+use tokio::{sync::Mutex, time::timeout};
 
 #[derive(Default)]
 pub(crate) struct X {
     /// Good for some hours. X counts requests per token, so one is kept as long as it lasts.
     guest: Mutex<Option<String>>,
-    /// Queries whose requests are used up, since when. X starts to count again after a quarter
-    /// of an hour.
-    spent: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 const API: &str = "https://api.x.com/";
@@ -39,8 +33,6 @@ const NEWEST: &str = "JPHh5YxR8-2_Y5zRE0FHrQ/UserOriginalsTimeline";
 const THREAD: &str = "BD36lCQN4CoTHK5ZsMy-Ug/TweetDetail";
 /// One post without replies, but with the one it shares.
 const SINGLE: &str = "Uj-M8JBEbY-foCjwgJZ62A/TweetResultByRestId";
-/// How long a query is left alone after X has said that its requests are used up.
-const PAUSE: Duration = Duration::from_secs(60);
 /// The post is read already and must not wait long for what it shares.
 const SHARED: Duration = Duration::from_secs(2);
 /// Views in lists, and the text of long posts.
@@ -120,12 +112,6 @@ impl X {
     }
 
     async fn ask(&self, http: &dyn Fetcher, query: &str, vars: Value) -> SondeResult<Value> {
-        let spent = || self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        if spent().get(query).is_some_and(|at| at.elapsed() < PAUSE) {
-            let error = SondeError::new(ErrorCode::RateLimited, "X answers no more for now");
-            return Err(error);
-        }
-        let name = query;
         let url = format!("{API}graphql/{query}");
         let query = [("variables", &*vars.to_string()), ("features", FEATURES)];
         let url = link(&url, &query)?;
@@ -142,9 +128,6 @@ impl X {
                 self.guest.lock().await.take_if(|known| *known == token);
                 renewed = true;
                 continue;
-            }
-            if got.status == 429 {
-                spent().insert(name.to_owned(), Instant::now());
             }
             return crate::web::parse(&crate::web::good(got)?.body);
         }
@@ -941,8 +924,7 @@ mod tests {
         let url = at("https://x.com/bob/status/6");
         for (spent, want) in [
             (false, &["token", "alone", "alone"][..]),
-            // Not asked again right after X has said no.
-            (true, &["token", "alone", "thread", "thread"]),
+            (true, &["token", "alone", "thread", "alone", "thread"]),
         ] {
             let http = Alone {
                 spent,
@@ -955,9 +937,6 @@ mod tests {
                 assert_eq!(got[0].fields["likes"], 7);
             }
             assert_eq!(*http.asked.lock().unwrap(), want);
-            tokio::time::advance(PAUSE).await;
-            x.read(&url, Some(0), &http).await.unwrap();
-            assert!(http.asked.lock().unwrap()[want.len()..].contains(&"alone"));
         }
     }
 

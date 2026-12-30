@@ -138,10 +138,10 @@ pub(crate) async fn graphql(
         req.headers.push(name, value);
     }
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
-    if let Ok(got) = web::json(http, req.clone()).await
-        && let Some(data) = told(got)
-    {
-        return Ok(data);
+    match web::json(http, req.clone()).await.map(told) {
+        Ok(Some(data)) => return Ok(data),
+        Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
+        _ => {}
     }
     // An address that asked too much is told to log in, with a status that others use as well.
     req.via_fallback = true;
@@ -176,7 +176,10 @@ async fn carried(
     // A profile sends some addresses to the login form, which is a page like any other.
     for via_fallback in [false, true] {
         req.via_fallback = via_fallback;
-        let html = send(http, req.clone()).await.unwrap_or_default();
+        let html = match send(http, req.clone()).await {
+            Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
+            html => html.unwrap_or_default(),
+        };
         let found = json_after(&html, &format!("\"{key}\":"));
         if let Some(found) = found.into_iter().find(&good) {
             return Ok(found);
@@ -1226,6 +1229,39 @@ mod tests {
         fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
             ChallengeVerdict::default()
         }
+    }
+
+    /// Says how often it was asked.
+    #[derive(Default)]
+    struct Enough(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Fetcher for Enough {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut got = Post(String::new()).fetch(req).await?;
+            got.status = 429;
+            got.headers.push("Retry-After", "0");
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_429_is_not_asked_again_through_the_proxy() {
+        let site = Enough::default();
+        for error in [
+            ask(&site, POST, json!({})).await.unwrap_err(),
+            carried(&site, "example", "user", |_| true)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            assert_eq!(error.retry_after_ms, Some(0));
+        }
+        assert_eq!(site.0.into_inner(), 2);
     }
 
     async fn read(site: &Site, path: &str) -> Vec<Record> {
