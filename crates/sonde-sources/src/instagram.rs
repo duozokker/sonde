@@ -275,8 +275,11 @@ fn post(item: &Value) -> Option<Record> {
     let with = with.filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(handle));
     let with: Vec<_> = with.map(home).collect();
     let media = media(item);
-    let shows = item["carousel_media"].as_array().map_or(0, Vec::len);
-    let unread = media.len() < shows;
+    // Without its list only the cover is there.
+    let unread = match item["carousel_media"].as_array() {
+        Some(shows) => media.len() < shows.len(),
+        None => str_at(item, "/product_type") == "carousel_container",
+    };
     let mut record = Record {
         topic: SearchTopic::Post,
         title: format!("{handle}: {}", headline(text)),
@@ -1111,6 +1114,8 @@ mod tests {
         let got = post(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
         assert_eq!(got.fields["missing"], json!(["media"]));
+        item["carousel_media"].take();
+        assert_eq!(post(&item).unwrap().fields["missing"], json!(["media"]));
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);

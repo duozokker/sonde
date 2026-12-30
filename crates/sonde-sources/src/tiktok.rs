@@ -98,8 +98,9 @@ fn video(item: &Value) -> Option<Record> {
         .filter(|url| !url.is_empty())
         .map(|url| json!({ "type": "image", "url": url }))
         .collect();
-    // One without its address would be gone without a word.
-    let unread = images.len() < shown.map_or(0, Vec::len);
+    // One without its address would be gone without a word, and photos are never none.
+    let unread = images.len() < shown.map_or(0, Vec::len)
+        || images.is_empty() && item["imagePost"].is_object();
     let missing = unread.then(|| json!(["media"]));
     let (kind, part) = match item["imagePost"].is_object() {
         true => ("post", "photo"),
@@ -323,7 +324,10 @@ async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Re
                 record.text += &format!("\n\n## Transcript\n\n{}", spoken(&vtt));
                 record.fields.insert("transcript".into(), language.into());
             }
-            Err(e) => tracing::debug!(code = %e.code, "no transcript"),
+            Err(e) => {
+                tracing::debug!(code = %e.code, "no transcript");
+                web::lacks(&mut record, &["transcript"]);
+            }
         }
     }
     Ok(record)
@@ -628,6 +632,8 @@ mod tests {
         let got = video(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
         assert_eq!(got.fields["missing"], json!(["media"]));
+        item["imagePost"] = json!({});
+        assert_eq!(video(&item).unwrap().fields["missing"], json!(["media"]));
     }
 
     #[test]
@@ -726,6 +732,12 @@ mod tests {
                     };
                     json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
                 }
+                false if path == "/captions" => return Err(upstream("gone")),
+                false if path == "/@museum/video/75" => {
+                    json!({"itemStruct":{"id":"75","author":{"uniqueId":"museum"},
+                        "video":{"claInfo":{"captionInfos":[{"languageCode":"en",
+                            "captionFormat":"webvtt","url":"https://a.example/captions"}]}}}})
+                }
                 false if path == "/@museum/video/73" && self.1 => {
                     return Err(upstream("no video route"));
                 }
@@ -781,6 +793,13 @@ mod tests {
         }
         let short = read("https://vm.tiktok.com/abc", None, false).await;
         assert_eq!(short[0].text, "One");
+    }
+
+    #[tokio::test]
+    async fn captions_that_do_not_load_are_missing() {
+        let got = read("https://www.tiktok.com/@museum/video/75", None, false).await;
+        assert_eq!(got[0].fields["missing"], json!(["transcript"]));
+        assert!(!got[0].fields.contains_key("transcript"));
     }
 
     #[tokio::test]

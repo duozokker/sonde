@@ -641,7 +641,7 @@ fn link(id: u64) -> String {
 fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
     let list = list.unwrap_or_else(|e| {
         tracing::debug!(code = %e.code, "no reviews");
-        place.fields.insert("missing".into(), json!(["reviews"]));
+        web::lacks(&mut place, &["reviews"]);
         Reviews::default()
     });
     if let Some(read) = list.read {
@@ -651,9 +651,7 @@ fn with_reviews(mut place: Record, list: SondeResult<Reviews>) -> Vec<Record> {
         place.fields.insert("reviews_since".into(), since.into());
     }
     if list.unread {
-        place
-            .fields
-            .insert("missing".into(), json!(["some reviews"]));
+        web::lacks(&mut place, &["some reviews"]);
     }
     place.cut |= list.more;
     [place].into_iter().chain(list.found).collect()
@@ -907,6 +905,9 @@ fn review_list(answer: &Value, place: u64) -> SondeResult<Page> {
     // A place without reviews has the list too, with nothing in it.
     let list = answer.pointer("/1/10").filter(|l| l.is_array());
     let list = list.ok_or_else(|| upstream("the answer holds no list of reviews"))?;
+    if !(list[2].is_null() || list[2].is_array()) {
+        return Err(upstream("the reviews are in a form we do not know"));
+    }
     let found: Vec<_> = list[2].as_array().into_iter().flatten().collect();
     let read: Vec<_> = found.iter().filter_map(|r| review(r, place)).collect();
     // Empty after the last one.
@@ -921,16 +922,19 @@ fn review_list(answer: &Value, place: u64) -> SondeResult<Page> {
 fn review(r: &Value, place: u64) -> Option<Review> {
     let stars = r[1].as_u64()?;
     let millis: i64 = web::text(r, "/2/2").parse().ok()?;
-    // Without words there is none. Words in another form would be lost without a word.
-    if !(r[27].is_null() || r[27].is_string()) {
+    // Null where nobody wrote anything. Words in another form would be lost without a word.
+    let known = |words: &Value| words.is_null() || words.is_string();
+    if !known(&r[27]) || !known(&r[4][2]) {
         return None;
     }
     let text = prose(web::text(r, "/27"));
-    let images = r[14].as_array().into_iter().flatten();
-    let images: Vec<_> = images
+    let shown = r[14].as_array().into_iter().flatten();
+    let images: Vec<_> = shown
+        .clone()
         .filter_map(|i| Some(json!({"type": "image", "url": i[0].as_str()?})))
         .collect();
-    let record = Record {
+    let unread = images.len() < shown.count();
+    let mut record = Record {
         topic: SearchTopic::Post,
         title: match headline(&text) {
             line if line.is_empty() => format!("{stars} of 5 stars"),
@@ -952,6 +956,9 @@ fn review(r: &Value, place: u64) -> Option<Review> {
         ]),
         ..Record::default()
     };
+    if unread {
+        web::lacks(&mut record, &["media"]);
+    }
     Some(Review {
         id: web::text(r, "/5").to_owned(),
         stars,
@@ -1151,7 +1158,13 @@ mod tests {
         (bare[1], bare[27]) = (json!(1), json!(""));
         let mut strange = full.clone();
         strange[27] = json!(["words", "in another form"]);
-        assert!(review(&json!(strange), 255).is_none());
+        let mut unseen = full.clone();
+        unseen[14] = json!([["https://images.example/1"], [null]]);
+        let unseen = review(&json!(unseen), 255).unwrap().record;
+        assert_eq!(unseen.fields["missing"], json!(["media"]));
+        let mut answered = full.clone();
+        answered[4] = json!([null, null, ["an", "answer"]]);
+        assert!(review(&json!(answered), 255).is_none());
         let list = json!([
             null,
             [
@@ -1165,7 +1178,7 @@ mod tests {
                 7,
                 8,
                 9,
-                [null, null, [full, bare, [null]], 0, 0, 0, "next"]
+                [null, null, [full, bare, strange], 0, 0, 0, "next"]
             ]
         ]);
         let got = review_list(&list, 255).unwrap();
@@ -1196,6 +1209,7 @@ mod tests {
         let none = holds(json!([null, null, null, null, null, null, ""])).unwrap();
         assert!(none.list.is_empty() && none.next.is_none() && !none.unread);
         assert!(holds(Value::Null).is_err());
+        assert!(holds(json!([null, null, { "a": 1 }])).is_err());
         assert!(review_list(&json!([null, []]), 1).is_err());
         assert!(review_list(&json!({"error": {"code": 500}}), 1).is_err());
     }
