@@ -427,12 +427,15 @@ struct Transcript {
     text: String,
 }
 
+/// Without `words_too` only the languages, which `YouTube` tells without limiting them.
 async fn captions(
     id: &str,
     preferred: Option<&str>,
+    words_too: bool,
     http: &dyn Fetcher,
 ) -> SondeResult<Option<Transcript>> {
     let answer = ask(http, "player", CAPTIONS, json!({ "videoId": id })).await?;
+    let tracks = &answer["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"];
     let Some((track, spoken)) = pick(&answer, preferred) else {
         return match str_at(&answer, "/playabilityStatus/status") {
             "LOGIN_REQUIRED" => Err(upstream(
@@ -443,16 +446,21 @@ async fn captions(
                     reason => reason,
                 },
             )),
-            "OK" if answer["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"]
-                == json!([]) =>
-            {
-                Ok(None)
-            }
+            // For a video without any, YouTube mostly leaves the whole list out.
+            "OK" if answer["captions"].is_null() || tracks == &json!([]) => Ok(None),
             _ => Err(upstream("YouTube did not return a usable caption list")),
         };
     };
     if code(track).is_empty() {
         return Err(upstream("the caption track names no language"));
+    }
+    if !words_too {
+        return Ok(Some(Transcript {
+            language: code(track).to_owned(),
+            spoken: spoken.map(str::to_owned),
+            automatic: track["kind"] == "asr",
+            text: String::new(),
+        }));
     }
     let mut req = FetchRequest::new(web::url(str_at(track, "/baseUrl"))?);
     let video = req
@@ -657,6 +665,7 @@ async fn read_video(
     id: &str,
     limit: usize,
     preferred: Option<&str>,
+    words_too: bool,
     http: &dyn Fetcher,
 ) -> SondeResult<Vec<Record>> {
     let about = json!({ "videoId": id });
@@ -664,7 +673,7 @@ async fn read_video(
         ask(http, "next", WATCH, about.clone()),
         ask(http, "player", DETAILS, about),
         comments(id, limit, http),
-        captions(id, preferred, http)
+        captions(id, preferred, words_too, http)
     );
     let page = page?;
     let mut record = video(id, &page)?;
@@ -673,6 +682,10 @@ async fn read_video(
     translated(&mut record, &player);
     record.text += &chapters(&page);
     match captions {
+        Ok(Some(said)) if !words_too => {
+            record.fields.extend(fields([("lang", said.spoken.into())]))
+        }
+        _ if !words_too => {}
         Ok(Some(said)) => {
             record.text += &format!("\n\n## Transcript\n\n{}", said.text);
             record.fields.extend(fields([
@@ -689,6 +702,7 @@ async fn read_video(
         // The reader should not take a refusal for a silent video.
         Err(e) => {
             record.text += &format!("\n\n## Transcript\n\nNot loaded: {}.", e.message);
+            lacks(&mut record, "transcript");
         }
     }
     let (count, comments, end) = comments.unwrap_or_default();
@@ -1528,11 +1542,10 @@ impl Source for YouTube {
         match target(url) {
             Some(Target::Channel(tab)) => read_channel(url, tab, limit, http).await,
             Some(Target::Video(id)) => {
-                let lang = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "cc_lang_pref")
-                    .map(|(_, v)| v);
-                read_video(&id, limit.unwrap_or(0), lang.as_deref(), http).await
+                let asked = |key| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v);
+                let lang = asked("cc_lang_pref");
+                let words_too = asked("cc_load_policy").is_none_or(|v| v != "0");
+                read_video(&id, limit.unwrap_or(0), lang.as_deref(), words_too, http).await
             }
             Some(Target::Playlist(id)) => {
                 let list = json!({ "browseId": format!("VL{id}") });

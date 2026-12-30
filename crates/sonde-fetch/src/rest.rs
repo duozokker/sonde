@@ -11,6 +11,11 @@ use std::{
 /// new is asked.
 const MOST: usize = 65_536;
 
+/// `YouTube`'s captions, and how long they rest at least. On 30 December 2026 they were still
+/// refused after four minutes, and came again after 23.
+const CAPTIONS: &str = "/api/timedtext";
+const CAPTIONS_REST: Duration = Duration::from_secs(600);
+
 /// Who is left alone, and until when. A pause ends by itself: an answer that arrives meanwhile
 /// was asked for before.
 #[derive(Default)]
@@ -37,7 +42,11 @@ impl Resting {
 
     /// After a `429`.
     pub(crate) fn add(&self, url: &Url, headers: &HeaderList) {
-        self.hold(url, pause_after_429(headers));
+        let mut pause = pause_after_429(headers);
+        if key(url).ends_with(CAPTIONS) {
+            pause = pause.max(CAPTIONS_REST);
+        }
+        self.hold(url, pause);
     }
 
     /// Never shortens a pause.
@@ -68,11 +77,14 @@ impl Shown {
     }
 }
 
-/// X counts every query on its own, all others the requests to a host.
+/// X counts every query on its own, `YouTube` the captions, all others the requests to a host.
 fn key(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-    let query = if host == "api.x.com" { url.path() } else { "" };
-    format!("{host}{query}")
+    let alone = match (host, url.path()) {
+        ("api.x.com", path) | ("www.youtube.com", path @ CAPTIONS) => path,
+        _ => "",
+    };
+    format!("{host}{alone}")
 }
 
 #[cfg(test)]
@@ -90,15 +102,20 @@ mod tests {
     fn nobody_else_rests() {
         let resting = Resting::default();
         let rests = |at: &str| resting.check(&url(at)).is_err();
-        // Only X counts by query, whatever others put into their headers.
+        // Only X counts by query and YouTube its captions, whatever others put into their headers.
         let limited = HeaderList::from_iter([("x-rate-limit-reset", "99999999999")]);
-        for at in ["https://a.test/x", "https://api.x.com/one?a=1"] {
+        for at in [
+            "https://a.test/x",
+            "https://api.x.com/one?a=1",
+            "https://www.youtube.com/api/timedtext?v=1",
+        ] {
             resting.add(&url(at), &limited);
         }
         for same in [
             "https://a.test/y",
             "https://a.test./x",
             "https://api.x.com/one?a=2",
+            "https://www.youtube.com/api/timedtext?v=2",
         ] {
             assert!(rests(same), "{same}");
         }
@@ -107,6 +124,7 @@ mod tests {
             "https://test/x",
             "https://api.x.com/two",
             "https://publish.x.com/one",
+            "https://www.youtube.com/youtubei/v1/next",
         ] {
             assert!(!rests(other), "{other}");
         }
@@ -140,6 +158,20 @@ mod tests {
             let left = resting.check(&site).unwrap_err().retry_after_ms.unwrap();
             assert!((80_000..=90_000).contains(&left), "{secs}: {left}");
         }
+    }
+
+    #[test]
+    fn captions_rest_longer() {
+        let (resting, site) = (
+            Resting::default(),
+            url("https://www.youtube.com/api/timedtext"),
+        );
+        resting.add(&site, &after("7"));
+        let left = resting.check(&site).unwrap_err().retry_after_ms.unwrap();
+        assert!((590_000..=600_000).contains(&left), "{left}");
+        let other = url("https://a.test/api/timedtext");
+        resting.add(&other, &after("7"));
+        assert!(resting.check(&other).unwrap_err().retry_after_ms.unwrap() <= 7_000);
     }
 
     #[test]

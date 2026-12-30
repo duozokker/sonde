@@ -525,7 +525,8 @@ async fn no_count_is_not_zero_without_the_message_on_the_video() {
     let unknown = read("https://youtu.be/aaaaaaaa999", Some(10), true).await;
     assert!(!unknown[0].fields.contains_key("comments_end"));
     assert_eq!(unknown[0].fields["missing"], json!(["comments"]));
-    assert!(!unknown[0].fields.contains_key("captions_available"));
+    // As YouTube answers for a video that has none.
+    assert_eq!(unknown[0].fields["captions_available"], false);
     let toolbar = json!({"likeCountNotliked":"Hidden"});
     let hidden = comment("id", &json!({"toolbar":toolbar}));
     assert!(!hidden.fields.contains_key("likes"));
@@ -546,10 +547,31 @@ fn an_explicit_caption_preference_keeps_the_spoken_language() {
 }
 
 #[tokio::test]
+async fn a_video_can_be_read_without_its_captions() {
+    for (id, lang) in [
+        ("aaaaaaaa111", true),
+        ("aaaaaaaa555", false),
+        ("aaaaaaaa000", false),
+    ] {
+        let got = read(
+            &format!("https://youtu.be/{id}?cc_load_policy=0"),
+            None,
+            true,
+        )
+        .await;
+        assert!(!got[0].text.contains("## Transcript"), "{id}");
+        assert!(!got[0].fields.contains_key("transcript"));
+        assert!(!marked(&got[0], "missing", "transcript"));
+        assert_eq!(got[0].fields.contains_key("lang"), lang, "{id}");
+    }
+}
+
+#[tokio::test]
 async fn incomplete_captions_are_neither_a_transcript_nor_a_silent_video() {
     let got = read("https://youtu.be/aaaaaaaa555", None, true).await;
     assert!(!got[0].fields.contains_key("transcript"));
     assert!(!got[0].fields.contains_key("captions_available"));
+    assert!(marked(&got[0], "missing", "transcript"));
 }
 
 #[tokio::test]

@@ -19,4 +19,6 @@ Sonde runs without any of these. All are environment variables.
 | `SONDE_ALLOW_PRIVATE_EGRESS` | `1` allows private addresses |
 | `SONDE_LOG` | Log filter, default `warn` |
 
+The pause is for the whole host, with two exceptions that count for themselves: every query of X, and the text of YouTube's captions, which it limits before its pages. That one rests for ten minutes.
+
 What the pause after a `429` does not cover yet: a `429` on the page behind a solved captcha, redirects inside the browser, and browser sessions that somebody steers. Sonde keeps 65,536 pauses and asks no new site while that many last; requests sent at the same instant can go a little past that number.

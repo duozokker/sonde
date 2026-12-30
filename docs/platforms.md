@@ -106,7 +106,12 @@ line that Google has more, are all there are.
 
 A review that Google lists in a form Sonde cannot read is left out, and `missing` in the place names
 `some reviews`. A review or a gallery on Instagram or TikTok that lacks one of its pictures names
-`media`, and a TikTok video whose captions did not load names `transcript`.
+`media`, and a video on TikTok or YouTube whose captions did not load names `transcript`.
+
+TikTok gives many counts twice, once exact and once rounded like 1.2 million. Only exact ones are
+handed on: where the exact one is absent and the other could be rounded, `missing` names the count.
+A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
+Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
 
 TikTok gives many counts twice, once exact and once rounded like 1.2 million. Only exact ones are
 handed on: where the exact one is absent and the other could be rounded, `missing` names the count.
@@ -234,6 +239,9 @@ where a video has captions only in others. YouTube dubs many videos by machine a
 for every dub; these come last. Where people wrote all captions, YouTube does not say what is
 spoken. Then the owner's description decides, `lang` is missing, and a song described in another
 language may come with a translation. Sonde never asks YouTube to translate captions.
+
+Add `&cc_load_policy=0` to a watch URL when the transcript is not needed: `lang` still comes, and
+YouTube limits the text of captions sooner than anything else.
 
 Add `&cc_lang_pref=en` to a watch URL to prefer an existing English track, including a
 regional variant. Human captions come first, then automatic ones, including those of a dub.
