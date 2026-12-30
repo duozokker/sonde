@@ -433,6 +433,7 @@ async fn captions(
     http: &dyn Fetcher,
 ) -> SondeResult<Option<Transcript>> {
     let answer = ask(http, "player", CAPTIONS, json!({ "videoId": id })).await?;
+    let tracks = &answer["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"];
     let Some((track, spoken)) = pick(&answer, preferred) else {
         return match str_at(&answer, "/playabilityStatus/status") {
             "LOGIN_REQUIRED" => Err(upstream(
@@ -443,11 +444,8 @@ async fn captions(
                     reason => reason,
                 },
             )),
-            "OK" if answer["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"]
-                == json!([]) =>
-            {
-                Ok(None)
-            }
+            // For a video without any, YouTube mostly leaves the whole list out.
+            "OK" if answer["captions"].is_null() || tracks == &json!([]) => Ok(None),
             _ => Err(upstream("YouTube did not return a usable caption list")),
         };
     };
