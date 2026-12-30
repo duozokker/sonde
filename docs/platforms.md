@@ -153,7 +153,9 @@ The list of an account is what Instagram counts. On 30 December 2026 it refused 
 address after roughly 2,000 of them within 13 minutes, while posts and profiles still answered. A
 hashtag needs up to 36 lists, an account with 10 posts two. Posts that come from the embed page
 instead are always named in `missing`, as `older posts` when there are fewer than asked for, else
-as `some posts`.
+as `some posts`. A list that ends before the number of posts that the profile tells is named too,
+comments that only the post itself brought are `more comments`, and a hashtag whose accounts or reels
+broke off has `posts of some accounts`, or is an error when nothing was found.
 
 ## Terms and personal data
 

@@ -82,8 +82,8 @@ pub trait Source: Send + Sync {
         _req: &SearchRequest,
         found: Vec<Record>,
         _http: &dyn Fetcher,
-    ) -> Vec<Record> {
-        found
+    ) -> SondeResult<Vec<Record>> {
+        Ok(found)
     }
 
     /// Whether `read` understands this URL. Decided without the network.
