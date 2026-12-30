@@ -133,11 +133,12 @@ async fn hint(kind: &str, name: &str, http: &dyn Fetcher) -> SondeResult<Option<
     Ok(exact.or(first))
 }
 
+/// The jobs, and whether LinkedIn refused a later page of them.
 async fn pages(
     query: &[(String, String)],
     limit: usize,
     http: &dyn Fetcher,
-) -> SondeResult<Vec<Record>> {
+) -> SondeResult<(Vec<Record>, bool)> {
     let mut found: Vec<Record> = Vec::new();
     while found.len() < limit {
         let start = found.len().to_string();
@@ -145,7 +146,7 @@ async fn pages(
         page.push(("start", &start));
         let page = match board(http, &page).await {
             Err(e) if found.is_empty() => return Err(e),
-            Err(_) => break,
+            Err(_) => return Ok((found, true)),
             Ok(page) => page,
         };
         let full = page.len() >= PER_PAGE;
@@ -154,7 +155,7 @@ async fn pages(
             break;
         }
     }
-    Ok(found)
+    Ok((found, false))
 }
 
 async fn details(job: Record, http: &dyn Fetcher) -> Record {
@@ -199,7 +200,7 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
     }
     let place = value("location").map(|(_, place)| place.clone());
     query.extend(value("location").cloned());
-    let mut start = pages(&query, limit, http).await?;
+    let (mut found, mut short) = pages(&query, limit, http).await?;
     if let Some(place) = place.filter(|_| value("geoId").is_none()) {
         // LinkedIn guesses what a place is: it finds nothing in Amsterdam, and for München
         // jobs in Nuremberg. Its search field knows both, the second under another name.
@@ -210,13 +211,17 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
             .unwrap_or_default()
             .trim()
             .to_lowercase();
-        let hit = hit.filter(|(_, name)| start.is_empty() || !name.to_lowercase().contains(&town));
+        let hit = hit.filter(|(_, name)| found.is_empty() || !name.to_lowercase().contains(&town));
         if let Some((id, _)) = hit {
             query.push(("geoId".into(), id));
-            start = pages(&query, limit, http).await?;
+            match pages(&query, limit, http).await {
+                Ok(there) => (found, short) = there,
+                Err(e) if found.is_empty() => return Err(e),
+                // Better the first answer than none, but it may be of another town.
+                Err(_) => short = true,
+            }
         }
     }
-    let mut found = start;
     found.truncate(limit);
     let jobs = stream::iter(found).map(|job| details(job, http));
     let jobs: Vec<_> = jobs.buffered(AT_ONCE).collect().await;
@@ -224,10 +229,11 @@ async fn search(url: &Url, limit: usize, http: &dyn Fetcher) -> SondeResult<Vec<
         .into_iter()
         .filter_map(|key| Some(value(key)?.1.as_str()))
         .collect();
+    let missing: &[&str] = if short { &["jobs"] } else { &[] };
     let head = Record {
         title: format!("LinkedIn jobs: {}", words.join(", ")),
         url: url.to_string(),
-        fields: web::fields([("kind", "jobs".into())]),
+        fields: web::fields([("kind", "jobs".into()), ("missing", missing.into())]),
         ..Record::default()
     };
     Ok(std::iter::once(head).chain(jobs).collect())
@@ -354,6 +360,9 @@ mod tests {
                 u if u.contains("4000000002") => (500, String::new()),
                 u if u.contains("jobPosting/") => (200, include_str!("../fixtures/linkedin_job.html").to_owned()),
                 u if u.contains("Nowhere") => (200, String::new()),
+                u if u.contains("keywords=busy") && u.contains("geoId=9") => (500, String::new()),
+                u if u.contains("keywords=many") && u.contains("start=0") => (200, two.repeat(5)),
+                u if u.contains("keywords=many") => (500, String::new()),
                 _ => (200, two),
             };
             Ok(FetchResponse {
@@ -373,10 +382,14 @@ mod tests {
     }
 
     async fn asked(query: &str) -> (Vec<Record>, Vec<String>) {
+        asked_for(query, 5).await
+    }
+
+    async fn asked_for(query: &str, limit: usize) -> (Vec<Record>, Vec<String>) {
         let board = Board(std::sync::Mutex::default());
         let url = Url::parse(&format!("https://www.linkedin.com/jobs/search?{query}")).unwrap();
         assert!(LinkedInJobs.reads(&url));
-        let got = LinkedInJobs.read(&url, Some(5), &board).await.unwrap();
+        let got = LinkedInJobs.read(&url, Some(limit), &board).await.unwrap();
         (got, board.0.into_inner().unwrap())
     }
 
@@ -403,6 +416,18 @@ mod tests {
         assert!(!numbered(&urls));
         let (got, _) = asked("keywords=clerk&location=Nowhere").await;
         assert_eq!(got.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_the_way_keeps_what_was_found_and_is_said() {
+        let short = serde_json::json!(["jobs"]);
+        let (got, _) = asked("keywords=busy&location=M%C3%BCnchen").await;
+        assert_eq!((got.len(), &got[0].fields["missing"]), (3, &short));
+        let (got, _) = asked_for("keywords=many", 20).await;
+        assert_eq!((got.len(), &got[0].fields["missing"]), (11, &short));
+        let (got, _) = asked("keywords=many").await;
+        assert_eq!(got.len(), 6);
+        assert!(!got[0].fields.contains_key("missing"));
     }
 
     #[tokio::test]

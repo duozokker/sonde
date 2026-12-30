@@ -13,11 +13,16 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout_at},
+};
 
 /// New visitors asked for at once, and how many rounds of them. 24 miss the app in 2 of 100 cases.
 const AT_ONCE: usize = 4;
 const ROUNDS: usize = 6;
+/// A slow search must not cost the page that is there already.
+const SEARCH: Duration = Duration::from_secs(8);
 /// After that LinkedIn is left alone.
 const REST: Duration = Duration::from_secs(600);
 
@@ -106,7 +111,8 @@ impl Visitors {
         };
         let tries = stream::iter(0..at_once * ROUNDS).map(|_| ask(url, None, http));
         let mut tries = tries.buffer_unordered(at_once);
-        while let Some(got) = tries.next().await {
+        let end = Instant::now() + SEARCH;
+        while let Ok(Some(got)) = timeout_at(end, tries.next()).await {
             let Page(html, shown, cookie) = match got {
                 Ok(got) => got,
                 // That is about this page, not about the visitors.

@@ -2,6 +2,7 @@ use super::*;
 use proptest::prelude::*;
 use sonde_proto::{ChallengeVerdict, FetchResponse, HeaderList};
 use std::sync::Mutex;
+use std::time::Duration;
 
 const COMPANY: &str = include_str!("../fixtures/linkedin_company.html");
 const POST: &str = include_str!("../fixtures/linkedin_post.html");
@@ -265,6 +266,8 @@ struct Post {
     classic_only: bool,
     /// The classic page comes without data.
     bare: bool,
+    /// Only the first new visitor gets an answer in time.
+    slow: bool,
 }
 
 #[async_trait]
@@ -272,9 +275,14 @@ impl Fetcher for Post {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
         let cookie = req.headers.get("cookie").filter(|c| c.contains("bcookie"));
         let cookie = cookie.map(str::to_owned);
-        let mut asked = self.asked.lock().unwrap();
-        asked.push(cookie.clone());
-        let fresh = asked.iter().filter(|c| c.is_none()).count();
+        let fresh = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(cookie.clone());
+            asked.iter().filter(|c| c.is_none()).count()
+        };
+        if self.slow && cookie.is_none() && fresh > 1 {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
         let app = match &cookie {
             Some(cookie) => cookie.contains("bcookie=app"),
             None => fresh % 5 == 0 && !self.classic_only,
@@ -399,4 +407,19 @@ proptest! {
             counts(&cut);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_search_for_the_app_does_not_cost_the_post() {
+    let site = Post {
+        slow: true,
+        ..Post::default()
+    };
+    let start = tokio::time::Instant::now();
+    let got = LinkedIn::default()
+        .read(&post_url(), None, &site)
+        .await
+        .unwrap();
+    assert_eq!(got[0].fields["missing"], json!(["shares"]));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
