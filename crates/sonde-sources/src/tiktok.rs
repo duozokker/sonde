@@ -65,20 +65,23 @@ fn count(item: &Value, key: &str) -> Value {
 /// The flat description loses line breaks. Only replace it when every word survives.
 fn caption(item: &Value) -> String {
     let flat = str_at(item, "/desc");
-    let lines = item["contents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|line| str_at(line, "/desc"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !lines.trim().is_empty()
-        && (flat.is_empty() || lines.split_whitespace().eq(flat.split_whitespace()))
-    {
-        lines
-    } else {
-        flat.to_owned()
+    if flat.trim().is_empty() || flat.contains(['\n', '\r']) {
+        return flat.to_owned();
     }
+    let Some(parts) = item["contents"].as_array() else {
+        return flat.to_owned();
+    };
+    let lines = parts
+        .iter()
+        .map(|line| line["desc"].as_str())
+        .collect::<Option<Vec<_>>>();
+    if let Some(lines) = lines {
+        let caption = lines.join("\n");
+        if caption.split_whitespace().eq(flat.split_whitespace()) {
+            return caption;
+        }
+    }
+    flat.to_owned()
 }
 
 fn video(item: &Value) -> Option<Record> {
@@ -242,24 +245,52 @@ fn embedded_profile(data: &Value) -> Option<Vec<Record>> {
 }
 
 /// The page also holds videos that play next, so only the one with this id counts.
-fn item<'a>(data: &'a Value, id: Option<&str>) -> Option<&'a Value> {
-    let mut items = find(data, "itemStruct").into_iter();
-    items.find(|i| id.is_none_or(|id| i["id"] == id))
+fn item<'a>(data: &'a Value, id: &str) -> Option<&'a Value> {
+    find(data, "itemStruct").into_iter().find(|i| i["id"] == id)
 }
 
-async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
-    // The photo route serves the app shell. Its video route has the full slideshow.
-    let mut url = url;
-    if let [name, "photo", id] = path(&url)[..] {
-        url.set_path(&format!("/{name}/video/{id}"));
-    }
-    let data = data(&page(http, url).await?);
+fn from_page(html: &str, id: &str) -> SondeResult<Value> {
+    let data = data(html);
     if let Some(found) = item(&data, id) {
         return Ok(found.clone());
     }
-    match first(&data, "webapp.video-detail")["statusMsg"].as_str() {
-        Some(why) if !why.is_empty() => Err(SondeError::not_found("public video", why)),
-        _ => Err(upstream("the page holds no video")),
+    if first(&data, "webapp.video-detail")["statusCode"] == 10204 {
+        return Err(SondeError::not_found("public video", id));
+    }
+    Err(upstream("the page holds no video"))
+}
+
+async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Value> {
+    // A short link may lead to either route. Only the final URL identifies its own
+    // post among the recommendations on the page.
+    let (url, redirected) = if id.is_none() {
+        let mut req = FetchRequest::new(url);
+        req.profile = BrowserProfile::Firefox151;
+        req.timeout_ms = 8_000;
+        let response = http.fetch(req).await?;
+        (response.final_url.clone(), Some(response))
+    } else {
+        (url, None)
+    };
+    let Some(Target::Video(actual)) = target(&url) else {
+        return Err(upstream("the link did not lead to a TikTok post"));
+    };
+    if id.is_some_and(|id| id != actual) {
+        return Err(upstream("unexpected TikTok post"));
+    }
+    // The photo route often serves only the app shell. Try its video route first.
+    if let [name, "photo", _] = path(&url)[..] {
+        let mut video = url.clone();
+        video.set_path(&format!("/{name}/video/{actual}"));
+        if let Ok(html) = page(http, video).await
+            && let Ok(found) = from_page(&html, actual)
+        {
+            return Ok(found);
+        }
+    }
+    match redirected {
+        Some(response) => from_page(&String::from_utf8_lossy(&web::good(response)?.body), actual),
+        None => from_page(&page(http, url.clone()).await?, actual),
     }
 }
 
@@ -492,7 +523,7 @@ impl Source for TikTok {
             return Vec::new();
         };
         let data = data(html);
-        item(&data, Some(id)).and_then(video).into_iter().collect()
+        item(&data, id).and_then(video).into_iter().collect()
     }
 }
 
@@ -540,8 +571,21 @@ mod tests {
         let got = video(&item).unwrap();
         assert_eq!(got.text, "New exhibit.\n\nOpens today.");
         assert_eq!(got.title, "museum: New exhibit.");
-        item["contents"] = json!([{"desc":"New exhibit."}]);
-        assert_eq!(video(&item).unwrap().text, "New exhibit. Opens today.");
+        for parts in [
+            json!([{"desc":"New exhibit."}]),
+            json!([{"desc":"New exhibit."}, {}, {"desc":"Opens today."}]),
+        ] {
+            item["contents"] = parts;
+            assert_eq!(caption(&item), "New exhibit. Opens today.");
+        }
+        let mut missing = json!({"contents":[{"desc":"Slide one"},{"desc":"Slide one"}]});
+        assert_eq!(caption(&missing), "");
+        for value in [json!(null), json!(""), json!(1)] {
+            missing["desc"] = value;
+            assert_eq!(caption(&missing), "");
+        }
+        missing["desc"] = json!("Slide one\n\nSlide one");
+        assert_eq!(caption(&missing), "Slide one\n\nSlide one");
     }
 
     #[test]
@@ -605,9 +649,9 @@ mod tests {
     #[async_trait]
     impl Fetcher for Site {
         async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-            if req.url.path().starts_with("/@museum/") {
-                assert_eq!(req.url.path(), "/@museum/video/71");
-            }
+            let path = req.url.path().to_owned();
+            let photo = json!({"itemStruct":{"id":"73","desc":"Gallery","author":{"uniqueId":"museum"},
+                "imagePost":{"images":[{"imageURL":{"urlList":["https://a.example/slide.jpg"]}}]}}});
             let query = req.url.query().unwrap_or_default().to_owned();
             let said = |id: &str| {
                 json!({ "cid": id, "text": "Nice\none", "create_time": 1_564_234_400,
@@ -627,10 +671,24 @@ mod tests {
                     };
                     json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
                 }
-                false => json!({ "itemStruct": { "id": "71", "desc": "One",
-                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } }),
+                false if path == "/@museum/video/73" && self.1 => {
+                    return Err(upstream("no video route"));
+                }
+                false if path == "/@museum/video/73" || (path == "/@museum/photo/73" && self.1) => {
+                    photo
+                }
+                false if path == "/p" || path == "/@museum/photo/73" => json!({}),
+                false => {
+                    json!({ "a": {"itemStruct":{"id":"99"}}, "itemStruct": { "id": "71", "desc": "One",
+                    "author": { "uniqueId": "ada" }, "stats": { "commentCount": 4 } } })
+                }
             };
             let mut got = self.0.fetcher().fetch(req).await?;
+            if path == "/p" {
+                got.final_url = web::url("https://www.tiktok.com/@museum/photo/73")?;
+            } else if path == "/abc" {
+                got.final_url = web::url("https://www.tiktok.com/@museum/video/71")?;
+            }
             got.body = match query.is_empty() {
                 true => {
                     format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\">{body}</script>")
@@ -653,8 +711,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_photo_link_loads_the_video_route() {
-        let photo = read("https://www.tiktok.com/@museum/photo/71", None, false).await;
-        assert_eq!(photo[0].text, "One");
+        let link = "https://www.tiktok.com/@museum/photo/73";
+        for (url, refused) in [
+            (link, false),
+            (link, true),
+            ("https://vm.tiktok.com/p", false),
+        ] {
+            let photo = read(url, None, refused).await;
+            assert_eq!(photo[0].url, link);
+            assert_eq!(
+                photo[0].fields["media"][0]["url"],
+                "https://a.example/slide.jpg"
+            );
+        }
+        let short = read("https://vm.tiktok.com/abc", None, false).await;
+        assert_eq!(short[0].text, "One");
     }
 
     #[tokio::test]
