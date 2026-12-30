@@ -571,7 +571,7 @@ async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
     assert!(!got[0].fields.contains_key("comments_disabled"));
     assert!(!got[0].fields.contains_key("comments_end"));
     let mut list = vec![page_record("aaaaaaaa111"), page_record("aaaaaaaa000")];
-    complete(&mut list, true, &HashSet::new(), &Site { proxy: true }).await;
+    complete(&mut list, true, &HashMap::new(), &Site { proxy: true }).await;
     assert_eq!(list[0].fields["comments"], 1);
     assert_eq!(list[1].fields["comments_disabled"], true);
     assert_eq!(list[1].fields["comments"], 0);
@@ -630,7 +630,7 @@ async fn only_missing_totals_are_retried_within_the_original_deadline() {
     let site = SlowList::default();
     let mut videos = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"].map(page_record);
     let started = Instant::now();
-    complete(&mut videos, true, &HashSet::new(), &site).await;
+    complete(&mut videos, true, &HashMap::new(), &site).await;
     assert!(started.elapsed() < Duration::from_millis(1210));
     assert_eq!(site.attempts.map(|n| n.into_inner()), [1, 2, 2, 2]);
     assert_eq!(videos[0].fields["comments"], 9886);
@@ -840,7 +840,7 @@ async fn a_stalled_player_leaves_time_for_the_page_with_the_counts() {
     let mut video = page_record("aaaaaaaaaa1");
     video.published_date = Some("2026-12-23T20:00:01Z".into());
     video.fields.insert("likes".into(), 12.into());
-    let stale = HashSet::from([video.url.clone()]);
+    let stale = HashMap::from([(video.url.clone(), 41)]);
     let mut list = [video];
     complete(&mut list, false, &stale, &Stalled(Site { proxy: true })).await;
     assert_eq!(list[0].fields["likes"], 576_445);
@@ -848,4 +848,47 @@ async fn a_stalled_player_leaves_time_for_the_page_with_the_counts() {
         list[0].published_date.as_deref(),
         Some("2026-12-23T20:00:01Z")
     );
+}
+
+#[tokio::test]
+async fn an_answer_older_than_the_feed_does_not_set_the_counts() {
+    for proxy in [true, false] {
+        let mut video = page_record("aaaaaaaaaa1");
+        video.published_date = Some("2026-12-23T20:00:01Z".into());
+        video.fields.insert("likes".into(), 700_000.into());
+        video.fields.insert("views".into(), 27_000.into());
+        let stale = HashMap::from([(video.url.clone(), 26_000)]);
+        let mut list = [video];
+        complete(&mut list, false, &stale, &Site { proxy }).await;
+        assert_eq!(list[0].fields["likes"], 700_000);
+        assert_eq!(list[0].fields["views"], 27_000);
+    }
+}
+
+/// Its player answers, but late.
+struct Slow(Site);
+
+#[async_trait]
+impl Fetcher for Slow {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        if req.via_fallback {
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+        }
+        self.0.fetch(req).await
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_video_only_the_feed_named_waits_for_its_length() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.remove("duration_s");
+    let mut list = [video];
+    let slow = Slow(Site { proxy: true });
+    complete(&mut list, false, &HashMap::new(), &slow).await;
+    assert!(list[0].fields.contains_key("duration_s"));
 }

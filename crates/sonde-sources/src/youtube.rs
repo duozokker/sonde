@@ -15,7 +15,10 @@ use sonde_proto::{
     BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchDepth,
     SearchRequest, SearchTopic, Sensitive, SondeError, SondeResult, Source, Url, Utc, async_trait,
 };
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout_at};
 
 const SITE: &str = "https://www.youtube.com";
@@ -802,11 +805,11 @@ async fn list_count(id: &str, deadline: Instant, http: &dyn Fetcher) -> Option<u
 }
 
 /// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
-/// `stale` are addresses of dated videos whose counts are old.
+/// `stale` are dated videos whose counts are old: their address, and the views they had then.
 async fn complete(
     records: &mut [Record],
     counted: bool,
-    stale: &HashSet<String>,
+    stale: &HashMap<String, u64>,
     http: &dyn Fetcher,
 ) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
@@ -815,7 +818,8 @@ async fn complete(
         let id = record.url[watch("").len()..].to_owned();
         let dated = record.published_date.is_some();
         // What only the feed named still lacks its length.
-        let timed = dated && record.fields.contains_key("kind") && !stale.contains(&record.url);
+        let late = stale.contains_key(&record.url);
+        let timed = dated && record.fields.contains_key("kind") && !late;
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -824,7 +828,7 @@ async fn complete(
                 }
                 let player = ask(http, "player", DETAILS, about.clone());
                 // The page can stand in for the counts, if it is asked in time.
-                let by = if dated { until - PLAYERS / 2 } else { until };
+                let by = if late { until - PLAYERS / 2 } else { until };
                 timeout_at(by, player)
                     .await
                     .ok()
@@ -864,7 +868,17 @@ async fn complete(
     let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
     for (record, ((player, page), count, off)) in records.iter_mut().zip(got) {
         let dated = record.published_date.is_some();
+        // An answer with fewer views than the feed is older still.
+        let least = stale.get(&record.url).copied().unwrap_or(0);
+        let current = |fields: &mut serde_json::Map<String, Value>| {
+            let views = fields.get("views").and_then(Value::as_u64);
+            if views.is_some_and(|n| n < least) {
+                fields.remove("views");
+                fields.remove("likes");
+            }
+        };
         if let Some(mut page) = page {
+            current(&mut page.fields);
             // The list knows more about these.
             for known in ["kind", "followers"] {
                 page.fields.remove(known);
@@ -886,6 +900,7 @@ async fn complete(
             // The rest is known from the feed.
             let mut now = Record::default();
             detail(&mut now, &player);
+            current(&mut now.fields);
             now.fields.retain(|key, _| match key.as_str() {
                 "likes" | "views" | "duration_s" => true,
                 "kind" => !record.fields.contains_key("kind"),
@@ -1077,15 +1092,15 @@ async fn read_channel(
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
-    let mut stale = HashSet::new();
+    let mut stale = HashMap::new();
     for video in &mut videos {
         if let Some(mut known) = fresh.iter().find(|f| f.url == video.url).cloned() {
             let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64).unwrap_or(0);
             // The feed lags by hours, which is most of the life of a new video. The page's count
             // is rounded, but never up. The player knows both, and the likes.
             if views(video) * 100 > views(&known) * 103 {
+                stale.insert(video.url.clone(), views(&known));
                 known.fields.remove("views");
-                stale.insert(video.url.clone());
             }
             video.fields.remove("age");
             video.fields.extend(known.fields);
@@ -1177,7 +1192,7 @@ async fn read_list(
     };
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, &HashSet::new(), http).await;
+        complete(&mut videos, true, &HashMap::new(), http).await;
     }
     let head = Record {
         title: title.to_owned(),
@@ -1236,7 +1251,7 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
             if batch.is_empty() {
                 break;
             }
-            complete(&mut batch, counted, &HashSet::new(), http).await;
+            complete(&mut batch, counted, &HashMap::new(), http).await;
             for row in batch {
                 if let Some(after) = lower {
                     let date = row.published_date.as_deref().unwrap_or_default();
