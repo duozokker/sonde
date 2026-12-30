@@ -879,10 +879,12 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
 /// both have. One without views stays out, it may yet premiere. These have no `kind` yet.
 fn fill(videos: &mut Vec<Record>, feed: &[Record]) {
     let place = |videos: &[Record], f: &Record| videos.iter().position(|v| v.url == f.url);
-    let Some(first) = feed.iter().find_map(|f| place(videos, f)) else {
+    let shared: Vec<_> = feed.iter().filter_map(|f| place(videos, f)).collect();
+    // In another order the feed cannot tell a place.
+    if shared.is_empty() || !shared.is_sorted() {
         return;
-    };
-    let mut at = first;
+    }
+    let mut at = shared[0];
     for video in feed {
         if let Some(there) = place(videos, video) {
             at = there + 1;
@@ -1023,8 +1025,9 @@ async fn read_channel(
     let (about, own, videos) =
         futures_util::join!(about, own, all("browse", grid, limit.unwrap_or(0), http));
     let (mut videos, cut) = videos?;
-    // Another tab than asked for has another feed.
-    if tabs(&data).0 == Some(listed) {
+    // Another tab than asked for has another feed. The page puts live and coming streams first,
+    // the feed does not.
+    if listed != "streams" && tabs(&data).0 == Some(listed) {
         fill(&mut videos, &fresh);
     }
     let own = own.ok().and_then(Result::ok).unwrap_or_default();

@@ -708,7 +708,7 @@ const WITH_HIDDEN: &[(&str, &str, &str)] = &[
     ("premiere001", "12-24", "0"),
     ("hidden00000", "12-20", "7"),
     ("aaaaaaaaaa1", "12-21", "2401"),
-    // YouTube lists streams by another date than it gives them.
+    // The order counts, not the dates.
     ("hidden00001", "12-23", "7"),
     ("aaaaaaaaaa2", "12-22", "2401"),
 ];
@@ -747,10 +747,20 @@ async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
     // The feed of another list, and one that shares nothing with the page.
     let (_, ids) = listed_with(site("UUSH1"), 2).await;
     assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
-    let mut strange = site("UULF1");
-    strange.feed = &[("hidden00000", "12-20", "7")];
-    let (_, ids) = listed_with(strange, 2).await;
-    assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    // Nor one that has them in another order.
+    for feed in [
+        &[("hidden00000", "12-20", "7")][..],
+        &[
+            ("aaaaaaaaaa2", "12-22", "7"),
+            ("hidden00000", "12-20", "7"),
+            ("aaaaaaaaaa1", "12-21", "7"),
+        ][..],
+    ] {
+        let mut strange = site("UULF1");
+        strange.feed = feed;
+        let (_, ids) = listed_with(strange, 2).await;
+        assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
