@@ -808,8 +808,9 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
         let dated = record.published_date.is_some();
-        // What only the feed named still lacks its length.
-        let timed = dated && record.fields.contains_key("kind");
+        // What only the feed named still lacks its length, and one with an age its counts.
+        let timed =
+            dated && record.fields.contains_key("kind") && !record.fields.contains_key("age");
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -831,8 +832,8 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 list_count(&id, deadline, http).await
             };
             let (player, mut count) = futures_util::join!(details, count);
-            // The player can refuse the exact time. The page still gives the day.
-            let fallback = !dated && !player["microformat"].is_object();
+            // The player can refuse the exact time and counts. The page still gives the day and these.
+            let fallback = !timed && !player["microformat"].is_object();
             let mut page = None;
             let mut off = false;
             if fallback || (counted && count.is_none()) {
@@ -863,8 +864,11 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
             if page.published_date.is_some() {
                 record.fields.remove("age");
             }
-            record.published_date = page.published_date;
-            record.text = page.text;
+            // The feed's time is exact, its text not translated.
+            if record.published_date.is_none() {
+                record.published_date = page.published_date;
+                record.text = page.text;
+            }
             record.fields.append(&mut page.fields);
         }
         detail(record, &player);
@@ -1051,8 +1055,15 @@ async fn read_channel(
         out[0].fields.insert("joined".into(), time.into());
     }
     for video in &mut videos {
-        if let Some(known) = fresh.iter().find(|f| f.url == video.url).cloned() {
-            video.fields.remove("age");
+        if let Some(mut known) = fresh.iter().find(|f| f.url == video.url).cloned() {
+            let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64).unwrap_or(0);
+            // The feed lags by hours, which is most of the life of a new video. The page's count
+            // is rounded, but never up. The player knows both, and the likes.
+            if views(video) * 100 > views(&known) * 103 {
+                known.fields.clear();
+            } else {
+                video.fields.remove("age");
+            }
             video.fields.extend(known.fields);
             // As its owner wrote it, not translated.
             (video.title, video.text) = (known.title, known.text);

@@ -661,6 +661,7 @@ async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
 
 /// The feed of the channel's videos, in its order, and whose list it says it is.
 struct Hidden {
+    proxy: bool,
     list: &'static str,
     feed: &'static [(&'static str, &'static str, &'static str)],
     own: Value,
@@ -672,7 +673,7 @@ impl Fetcher for Hidden {
         let own = req.headers.get("X-Goog-FieldMask") == Some(OWN_WORDS);
         let feed = req.url.query().unwrap_or_default() == "playlist_id=UULF1";
         let body = req.body.as_ref().map_or("", |b| b.expose()).to_owned();
-        let mut response = Site { proxy: true }.fetch(req).await?;
+        let mut response = Site { proxy: self.proxy }.fetch(req).await?;
         if own {
             assert!(body.contains(r#""hl":"zu""#));
             if self.own.is_null() {
@@ -726,6 +727,7 @@ async fn listed_with(site: Hidden, limit: usize) -> (Vec<Record>, Vec<String>) {
 #[tokio::test]
 async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
     let site = |list| Hidden {
+        proxy: true,
         list,
         feed: WITH_HIDDEN,
         own: json!({ "externalId": "UC1", "title": "Exemple", "description": "Tout sur les exemples." }),
@@ -772,6 +774,7 @@ async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
         json!("text"),
     ] {
         let site = Hidden {
+            proxy: true,
             list: "UULF1",
             feed: WITH_HIDDEN,
             own,
@@ -782,4 +785,41 @@ async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
         assert_eq!(got[0].title, "Example Channel");
         assert_eq!(got[0].fields["description"], "All about examples.");
     }
+}
+
+#[tokio::test]
+async fn a_feed_behind_the_page_does_not_set_the_counts() {
+    let site = |views, proxy| Hidden {
+        proxy,
+        list: "UULF1",
+        feed: match views {
+            "41" => &[("aaaaaaaaaa1", "12-23", "41")],
+            _ => &[("aaaaaaaaaa1", "12-23", "2350")],
+        },
+        own: json!({}),
+    };
+    // The page says 2.4K.
+    let (got, _) = listed_with(site("41", true), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_923), &json!(576_446))
+    );
+    assert!(!new.contains_key("age"));
+    // Without the player the video's page has them. The feed's time stays.
+    let (got, _) = listed_with(site("41", false), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_922), &json!(576_445))
+    );
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].text, "Two\nlines");
+    assert!(!new.contains_key("age"));
+    let (got, _) = listed_with(site("2350", true), 1).await;
+    let old = &got[1].fields;
+    assert_eq!((&old["views"], &old["likes"]), (&json!(2350), &json!(12)));
 }
