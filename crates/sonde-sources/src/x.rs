@@ -294,24 +294,31 @@ fn since(text: &str) -> Option<String> {
     unix(&time.timestamp().into())
 }
 
-/// Text with the real addresses in place of the short ones, without the link that X adds for
-/// its own pictures and quotes.
-fn full(text: &str, links: &[&Value]) -> String {
+/// Text with the real addresses in place of the short ones. X ends a post with one more link for
+/// its pictures and one for the post it quotes: so many are left out, any other one stays.
+fn full(text: &str, links: &[&Value], own: usize) -> String {
     let mut text = text.to_owned();
     for link in links.iter().filter_map(|l| l.as_array()).flatten() {
         if let (Some(short), Some(long)) = (link["url"].as_str(), link["expanded_url"].as_str()) {
             text = text.replace(short, long);
         }
     }
-    while let Some(at) = text.rfind("https://t.co/").max(text.rfind("http://t.co/")) {
-        if text[at..].contains(char::is_whitespace) {
+    for _ in 0..own {
+        let last = text.rfind("https://t.co/").max(text.rfind("http://t.co/"));
+        let Some(at) = last.filter(|at| !text[*at..].contains(char::is_whitespace)) else {
             break;
-        }
+        };
         text.truncate(text[..at].trim_end().len());
     }
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+/// X's codes for a post without words, one in no known language and one that is only links,
+/// hashtags or pictures (`qme`, `qht` and so on) name no language.
+fn speaks(lang: &str) -> bool {
+    !matches!(lang, "und" | "zxx") && !lang.starts_with('q') || lang == "qu"
 }
 
 fn media(tweet: &Value) -> (Vec<Value>, Option<u64>) {
@@ -429,13 +436,16 @@ fn tweet(value: &Value) -> Option<Record> {
         &t["url_entities"],
         &t["legacy"]["entities"]["urls"],
     ];
-    let mut text = full(text, &links);
-    let title = format!("{name}: {}", headline(&text));
+    let (media, seconds) = media(t);
     let quoted = [
         "/quoted_tweet_results/result",
         "/quoted_status_result/result",
     ];
-    if let Some(quoted) = tweet(either(t, &quoted)) {
+    let quoted = tweet(either(t, &quoted));
+    let own = usize::from(!media.is_empty()) + usize::from(quoted.is_some());
+    let mut text = full(text, &links, own);
+    let title = format!("{name}: {}", headline(&text));
+    if let Some(quoted) = quoted {
         let lines = quoted.text.replace('\n', "\n> ");
         text += &format!("\n\n> {lines}\n> {}", quoted.url);
     }
@@ -450,7 +460,6 @@ fn tweet(value: &Value) -> Option<Record> {
     ];
     // `i` stands for any account: X finds the post by its number.
     let answered = either(t, &answered).as_str().unwrap_or("i");
-    let (media, seconds) = media(t);
     let counted = |name: &str| {
         let places = [&*format!("/counts/{name}"), &*format!("/legacy/{name}")];
         Value::from(count(either(t, &places)))
@@ -465,8 +474,7 @@ fn tweet(value: &Value) -> Option<Record> {
         ("comments", counted("reply_count")),
         ("shares", counted("retweet_count")),
         ("views", count(&t["views"]["count"]).into()),
-        // Codes such as `zxx` stand for no language.
-        ("lang", if lang.len() == 2 { lang } else { "" }.into()),
+        ("lang", if speaks(lang) { lang } else { "" }.into()),
         ("media", media.into()),
         ("duration_s", seconds.into()),
         (
@@ -526,7 +534,7 @@ fn profile(user: &Value) -> SondeResult<Record> {
     Ok(Record {
         title: str_at(known, "/name").to_owned(),
         url: format!("https://x.com/{handle}"),
-        text: full(str_at(known, "/description"), &links),
+        text: full(str_at(known, "/description"), &links, 0),
         fields: fields([
             ("kind", "account".into()),
             ("handle", handle.into()),
@@ -757,6 +765,37 @@ mod tests {
         assert_eq!(got.fields["handle"], "bob");
         assert_eq!(got.fields["original_author"], "ada");
         assert_eq!(got.published_date.as_deref(), Some("2026-12-03T10:00:00Z"));
+    }
+
+    #[test]
+    fn only_the_link_x_adds_itself_is_left_out() {
+        let says = |post: &Value| tweet(post).unwrap().text;
+        let mut post = old("5", "Read https://t.co/x https://t.co/y", 2);
+        assert_eq!(says(&post), "Read https://t.co/x https://t.co/y");
+        let picture = json!([{ "media_url_https": "https://m.example/p.jpg" }]);
+        post["legacy"]["extended_entities"] = json!({ "media": picture });
+        assert_eq!(says(&post), "Read https://t.co/x");
+        post["quoted_status_result"] = json!({ "result": old("4", "One", 1) });
+        assert!(says(&post).starts_with("Read\n\n> One"));
+        let bio = |text: &str| {
+            let about = json!({ "screen_name": "ada", "name": "Ada", "description": text });
+            profile(&json!({ "legacy": about })).unwrap().text
+        };
+        assert_eq!(bio("https://t.co/x"), "https://t.co/x");
+    }
+
+    #[test]
+    fn a_language_is_named_whatever_the_length_of_its_code() {
+        for lang in ["en", "ckb", "qu"] {
+            let mut post = old("5", "One", 2);
+            post["legacy"]["lang"] = lang.into();
+            assert_eq!(tweet(&post).unwrap().fields["lang"], lang);
+        }
+        for none in ["und", "zxx", "qme", "qht", ""] {
+            let mut post = old("5", "One", 2);
+            post["legacy"]["lang"] = none.into();
+            assert!(!tweet(&post).unwrap().fields.contains_key("lang"), "{none}");
+        }
     }
 
     #[test]
@@ -1134,7 +1173,7 @@ mod tests {
     proptest! {
         #[test]
         fn any_text_is_survived(text in "(https://t.co/|[a&;ü \n]){0,12}") {
-            full(&text, &[&json!([{ "url": "https://t.co/a", "expanded_url": "ü" }])]);
+            full(&text, &[&json!([{ "url": "https://t.co/a", "expanded_url": "ü" }])], 2);
             since(&text);
         }
     }
