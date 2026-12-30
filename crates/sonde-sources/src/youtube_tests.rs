@@ -571,7 +571,7 @@ async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
     assert!(!got[0].fields.contains_key("comments_disabled"));
     assert!(!got[0].fields.contains_key("comments_end"));
     let mut list = vec![page_record("aaaaaaaa111"), page_record("aaaaaaaa000")];
-    complete(&mut list, true, &Site { proxy: true }).await;
+    complete(&mut list, true, &HashSet::new(), &Site { proxy: true }).await;
     assert_eq!(list[0].fields["comments"], 1);
     assert_eq!(list[1].fields["comments_disabled"], true);
     assert_eq!(list[1].fields["comments"], 0);
@@ -630,7 +630,7 @@ async fn only_missing_totals_are_retried_within_the_original_deadline() {
     let site = SlowList::default();
     let mut videos = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"].map(page_record);
     let started = Instant::now();
-    complete(&mut videos, true, &site).await;
+    complete(&mut videos, true, &HashSet::new(), &site).await;
     assert!(started.elapsed() < Duration::from_millis(1210));
     assert_eq!(site.attempts.map(|n| n.into_inner()), [1, 2, 2, 2]);
     assert_eq!(videos[0].fields["comments"], 9886);
@@ -661,6 +661,7 @@ async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
 
 /// The feed of the channel's videos, in its order, and whose list it says it is.
 struct Hidden {
+    proxy: bool,
     list: &'static str,
     feed: &'static [(&'static str, &'static str, &'static str)],
     own: Value,
@@ -672,7 +673,7 @@ impl Fetcher for Hidden {
         let own = req.headers.get("X-Goog-FieldMask") == Some(OWN_WORDS);
         let feed = req.url.query().unwrap_or_default() == "playlist_id=UULF1";
         let body = req.body.as_ref().map_or("", |b| b.expose()).to_owned();
-        let mut response = Site { proxy: true }.fetch(req).await?;
+        let mut response = Site { proxy: self.proxy }.fetch(req).await?;
         if own {
             assert!(body.contains(r#""hl":"zu""#));
             if self.own.is_null() {
@@ -726,6 +727,7 @@ async fn listed_with(site: Hidden, limit: usize) -> (Vec<Record>, Vec<String>) {
 #[tokio::test]
 async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
     let site = |list| Hidden {
+        proxy: true,
         list,
         feed: WITH_HIDDEN,
         own: json!({ "externalId": "UC1", "title": "Exemple", "description": "Tout sur les exemples." }),
@@ -736,6 +738,7 @@ async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
         ["hidden00000", "aaaaaaaaaa1", "hidden00001", "aaaaaaaaaa2"]
     );
     assert_eq!(got[0].fields["description"], "Tout sur les exemples.");
+    assert!(!got[0].fields.contains_key("missing"));
     let hidden = &got[3];
     assert_eq!(hidden.topic, SearchTopic::Post);
     assert_eq!(hidden.fields["kind"], "video");
@@ -772,6 +775,7 @@ async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
         json!("text"),
     ] {
         let site = Hidden {
+            proxy: true,
             list: "UULF1",
             feed: WITH_HIDDEN,
             own,
@@ -781,5 +785,193 @@ async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(got[0].title, "Example Channel");
         assert_eq!(got[0].fields["description"], "All about examples.");
+        assert_eq!(got[0].fields["missing"], json!(["original text"]));
     }
+}
+
+#[tokio::test]
+async fn words_only_the_page_gives_are_named_as_translated() {
+    for proxy in [true, false] {
+        let mut video = page_record("aaaaaaaaaa1");
+        video.published_date = None;
+        let mut list = [video];
+        complete(&mut list, false, &HashSet::new(), &Site { proxy }).await;
+        assert_eq!(list[0].fields.contains_key("missing"), !proxy);
+        let url = Url::parse("https://www.youtube.com/watch?v=aircAruvnKk").unwrap();
+        let got = YouTube.read(&url, Some(0), &Site { proxy }).await.unwrap();
+        let missing = got[0].fields.get("missing");
+        let named = missing.is_some_and(|m| m.to_string().contains("original text"));
+        assert_eq!(named, !proxy);
+    }
+    // The player's title without its description.
+    for about in [
+        json!({ "title": "Own" }),
+        json!({ "title": "Own", "shortDescription": "" }),
+    ] {
+        let mut video = page_record("aaaaaaaaaa1");
+        translated(&mut video, &json!({ "videoDetails": about }));
+        assert_eq!(video.fields["missing"], json!(["original text"]));
+    }
+    // Without a limit nobody asks the player. The feed dated the first one.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube
+        .read(&url, None, &Site { proxy: true })
+        .await
+        .unwrap();
+    for video in &got[1..] {
+        let named = video.fields.contains_key("missing");
+        assert_eq!(named, video.published_date.is_none());
+    }
+    assert!(got[1..].iter().any(|v| v.published_date.is_none()));
+}
+
+#[tokio::test]
+async fn a_channel_without_its_own_description_says_so() {
+    let site = Hidden {
+        proxy: true,
+        list: "UULF1",
+        feed: WITH_HIDDEN,
+        own: json!({ "externalId": "UC1", "title": "Exemple" }),
+    };
+    let (got, _) = listed_with(site, 1).await;
+    assert_eq!(got[0].title, "Exemple");
+    assert_eq!(got[0].fields["missing"], json!(["original text"]));
+}
+
+#[test]
+fn each_count_keeps_the_highest_one_seen() {
+    let mut video = Record {
+        fields: fields([("views", 10.into()), ("likes", 5.into())]),
+        ..Record::default()
+    };
+    let newer = [
+        ("views", 9.into()),
+        ("likes", 6.into()),
+        ("kind", "video".into()),
+    ];
+    update(&mut video, fields(newer));
+    let now = [
+        ("views", 10.into()),
+        ("likes", 6.into()),
+        ("kind", "video".into()),
+    ];
+    assert_eq!(video.fields, fields(now));
+}
+
+#[tokio::test]
+async fn a_feed_behind_the_page_does_not_set_the_counts() {
+    let site = |views, proxy| Hidden {
+        proxy,
+        list: "UULF1",
+        feed: match views {
+            "41" => &[("aaaaaaaaaa1", "12-23", "41")],
+            _ => &[("aaaaaaaaaa1", "12-23", "2350")],
+        },
+        own: json!({}),
+    };
+    // The page says 2.4K.
+    let (got, _) = listed_with(site("41", true), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_923), &json!(576_446))
+    );
+    assert!(!new.contains_key("age"));
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].title, "As & written");
+    // A mere profile asks nobody: the page's views, the feed's likes.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, None, &site("41", true)).await.unwrap();
+    let new = &got[1].fields;
+    assert_eq!((&new["views"], &new["likes"]), (&json!(2400), &json!(12)));
+    assert!(!new.contains_key("age"));
+    // Without the player the video's page has them. The feed's time stays.
+    let (got, _) = listed_with(site("41", false), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_922), &json!(576_445))
+    );
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].text, "Two\nlines");
+    assert!(!new.contains_key("age"));
+    let (got, _) = listed_with(site("2350", true), 1).await;
+    let old = &got[1].fields;
+    // The page rounds down: there are at least as many.
+    assert_eq!((&old["views"], &old["likes"]), (&json!(2400), &json!(12)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_player_leaves_time_for_the_page_with_the_counts() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.insert("likes".into(), 12.into());
+    let stale = HashSet::from([video.url.clone()]);
+    let mut list = [video];
+    complete(&mut list, false, &stale, &Stalled(Site { proxy: true })).await;
+    assert_eq!(list[0].fields["likes"], 576_445);
+    assert_eq!(
+        list[0].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+}
+
+#[tokio::test]
+async fn an_older_answer_does_not_lower_the_counts() {
+    for proxy in [true, false] {
+        let mut video = page_record("aaaaaaaaaa1");
+        video.published_date = Some("2026-12-23T20:00:01Z".into());
+        video.fields.insert("likes".into(), 700_000.into());
+        video.fields.insert("views".into(), 27_000.into());
+        let stale = HashSet::from([video.url.clone()]);
+        let mut list = [video];
+        complete(&mut list, false, &stale, &Site { proxy }).await;
+        assert_eq!(list[0].fields["likes"], 700_000);
+        assert_eq!(list[0].fields["views"], 27_000);
+    }
+}
+
+/// Its player answers, but late.
+struct Slow(Site);
+
+#[async_trait]
+impl Fetcher for Slow {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        if req.via_fallback {
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+        }
+        self.0.fetch(req).await
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_video_only_the_feed_named_waits_for_its_length() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.remove("duration_s");
+    let mut list = [video];
+    let slow = Slow(Site { proxy: true });
+    complete(&mut list, false, &HashSet::new(), &slow).await;
+    assert!(list[0].fields.contains_key("duration_s"));
+}
+
+#[tokio::test]
+async fn a_refusing_player_leaves_the_counts_of_the_feed() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.insert("views".into(), 26_000.into());
+    let mut list = [video];
+    complete(&mut list, false, &HashSet::new(), &Site { proxy: false }).await;
+    assert_eq!(list[0].fields["views"], 26_000);
 }
