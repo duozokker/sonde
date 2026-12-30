@@ -26,6 +26,8 @@ pub struct SondeConfig {
     /// Only for pages that turned a direct request away. Suits proxies billed by traffic. A site
     /// that turns one away as well is asked through the next. Unused while `default_proxy` is set.
     pub fallback_proxies: Vec<ProxyConfig>,
+    /// Megabytes a day (UTC) after which the HTTP client does without them. 0 is unlimited.
+    pub fallback_proxy_max_mb: u64,
     pub searxng_url: Option<Url>,
     pub brave_api_key: Option<Secret>,
     pub serper_api_key: Option<Secret>,
@@ -57,6 +59,7 @@ impl Default for SondeConfig {
             warm_pool_size: 1,
             default_proxy: None,
             fallback_proxies: Vec::new(),
+            fallback_proxy_max_mb: 0,
             searxng_url: None,
             brave_api_key: None,
             serper_api_key: None,
