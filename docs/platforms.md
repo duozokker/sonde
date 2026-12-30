@@ -70,10 +70,38 @@ without a word. How often a post was reposted stays unknown: LinkedIn shows it t
 `sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that
 Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
 `sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
-`https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
+`https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 60 every
 4 s, and none comes twice. A line below the text says when Google has more than came. Trustpilot
 shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it needs Chromium,
 because a script challenge guards everything else.
+
+`stars=3` lists only the reviews with three stars, by date. Google sorts by stars but does not
+filter, so Sonde reads the newest 60 and enters the list by rating where the three stars begin. When
+the newest hold too few it reads about 180 more, which takes 8 s in all. Reviews below those were
+ranked high by Google, and newer ones with three stars may be missing between them: `reviews_since`
+in the place gives the time from which on the list has no gap, and is not there when it has none at
+all. With `sort=lowest` or `highest` only the list by rating is read. `reviews_read` in the place
+says how many Sonde looked through. Fewer than asked for, without the line that Google has more, are
+all there are.
+
+## Places
+
+`sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and
+then searches there. Without a town Google looks around the server. What it finds nothing for, it
+likes to answer with something else: it drops the words that no place has, or corrects an invented
+town into a real one. Sonde then returns an empty list. It cannot tell when Google drops a word
+without saying so, as in "Qxzvrblk Cafe" in Berlin, which lists cafés in Berlin.
+
+A place has `place_id`, and `closed` when it is shut, `permanently` or `temporarily`. Name and
+address are in English spelling, and where people write with other letters `local_name` and
+`local_address` have what the sign says. `hours` are those of the next seven days, holidays
+included, from Monday on. `special_hours` names those holidays with date, hours, and whether the
+place has `confirmed` them.
+
+A link with only a name, like `/maps/place/Starbucks/@47.61,-122.34,17z`, gives the branch of that
+name nearest to the middle of its map. An address after the name must be that of the place. When no
+branch fits, or several do and the link has no map, Sonde lets the page itself answer instead of
+choosing one.
 
 ## Posts of an X account
 
@@ -130,8 +158,10 @@ to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cuto
 Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
 and may omit recent uploads.
 Basic search skips the extra request for each comment count. Advanced search, video pages and
-channel lists with a limit report zero when the page says comments are off. The `missing`
-list names unknown totals and absent channel IDs. When comments were requested,
+channel lists with a limit report zero and `comments_disabled: true` when the page says
+comments are off. Lists retry a missing total once within the same time budget. Sonde also
+checks the comment panel for an exact count, ignoring rounded labels such as 46K.
+The `missing` list names unknown totals and absent channel IDs. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
 Channel profiles include `channel_id`, the original `description` and the creation date
@@ -160,9 +190,9 @@ signed in, or hand a session to a person who signs in. `refused` means that the 
 away the address of the server.
 
 Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
-private profiles everywhere, some public Threads profiles, the latest posts of an Instagram
-hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only
-after a captcha.
+private profiles everywhere (an account of TikTok, Instagram or X has the field `private`),
+some public Threads profiles, the latest posts of an Instagram hashtag, Facebook groups and
+older posts. TikTok lists the latest videos of a hashtag only after a captcha.
 
 ## When Instagram refuses
 

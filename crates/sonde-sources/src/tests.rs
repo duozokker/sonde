@@ -80,6 +80,25 @@ fn a_place_is_known_by_its_phone_and_a_colleague_is_not() {
 }
 
 #[test]
+fn branches_that_share_a_hotline_are_all_listed() {
+    let place = |url: &str, phone: &str| Record {
+        topic: SearchTopic::Place,
+        ..record(url, ("phone", phone))
+    };
+    let chain = ["a/1", "a/2", "a/3"].map(|url| place(url, "+49 6192 9399999"));
+    let mut maps = chain.to_vec();
+    maps.push(place("a/4", "0761 0001234"));
+    let other = vec![
+        place("b/1", "06192 9399999"),
+        place("b/2", "+49 761 0001234"),
+    ];
+    let got = merged(vec![("a", maps), ("b", other)]);
+    let urls: Vec<_> = got.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(urls, ["a/1", "b/1", "a/2", "b/2", "a/3"]);
+    assert_eq!(got[3].fields["also_at"], json!(["a/4"]));
+}
+
+#[test]
 fn one_firm_under_two_addresses_is_one_hit() {
     let firm = |url: &str, title: &str, code: &str| Record {
         topic: SearchTopic::Company,

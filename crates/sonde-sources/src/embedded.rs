@@ -152,7 +152,18 @@ pub(crate) fn headline(text: &str) -> String {
 pub(crate) fn prose(html: &str) -> String {
     let text = unlinked(&markdown(html), |label| label.starts_with(['#', '@']));
     let lines: Vec<_> = text.lines().map(str::trim_end).collect();
-    lines.join("\n")
+    unescaped(&lines.join("\n"))
+}
+
+/// Without the backslashes that Markdown needs before `*`, `$` or `1.`: what somebody wrote.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = chars.next_if(|next| c == '\\' && next.is_ascii_punctuation());
+        out.push(escaped.unwrap_or(c));
+    }
+    out
 }
 
 /// Markdown links whose label is `chosen` become that label.
@@ -223,6 +234,24 @@ mod tests {
         let html = r#"One<br>two <a href="/t/a">#a</a> <a href="https://b.example/">b</a>"#;
         assert_eq!(prose(html), "One\ntwo #a [b](https://b.example/)");
         assert_eq!(headline("[x](y) and [z](w"), "x and [z](w");
+    }
+
+    #[test]
+    fn posts_stay_as_they_were_written() {
+        for text in [
+            "$50 entry ~~ really",
+            "* one\n* two",
+            "1. first\n2. second",
+            "# no title",
+            "¿Qué? ~50 % «bien» [sic]",
+            "最高です〜！_本当_に。（また行く）",
+            "رائع؟ * نعم، 5/5",
+            "a_b_c [no link] `x` > y",
+            r"C:\*.txt \\ \",
+        ] {
+            let html = text.replace('>', "&gt;").replace('\n', "<br>");
+            assert_eq!(prose(&html), text);
+        }
     }
 
     proptest! {

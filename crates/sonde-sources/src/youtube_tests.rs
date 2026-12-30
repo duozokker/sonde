@@ -168,6 +168,14 @@ impl Fetcher for Site {
                 page["messageRenderer"] = json!({"text":{"runs":[{"text":"Comments are turned off. "},{"text":"Learn more"}]}});
                 page.to_string()
             }
+            "next" if token.is_empty() && id.ends_with("111") => {
+                let mut page = page_of(id);
+                page["engagementPanelSectionListRenderer"] = panel("1");
+                page.to_string()
+            }
+            "next" if token == first_comments("aaaaaaaa111") => {
+                json!({"countText":{"simpleText":"1 Comment"}}).to_string()
+            }
             "next" if token == first_comments("aaaaaaaa000") || token == first_comments("aaaaaaaa999") => "{}".into(),
             "next" if token.is_empty() => page_of(id).to_string(),
             "next" if req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT) => {
@@ -504,6 +512,7 @@ async fn cutoff_is_inclusive_and_precedes_the_limit() {
 async fn no_count_is_not_zero_without_the_message_on_the_video() {
     let off = read("https://youtu.be/aaaaaaaa000", Some(3), true).await;
     assert_eq!(off[0].fields["comments"], 0);
+    assert_eq!(off[0].fields["comments_disabled"], true);
     assert_eq!(off[0].fields["comments_end"], true);
     assert_eq!(off[0].fields["captions_available"], false);
     let unknown = read("https://youtu.be/aaaaaaaa999", Some(10), true).await;
@@ -544,4 +553,108 @@ async fn failed_resolution_is_not_a_missing_channel() {
         let err = YouTube.read(&url, None, &site).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::UpstreamFailed);
     }
+}
+
+fn panel(total: &str) -> Value {
+    json!({
+        "targetId":"engagement-panel-comments-section",
+        "header":{"engagementPanelTitleHeaderRenderer":{"contextualInfo":{"runs":[{"text":total}]}}}
+    })
+}
+
+#[tokio::test]
+async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
+    let got = read("https://youtu.be/aaaaaaaa111", Some(10), true).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].fields["comments"], 1);
+    assert!(got[0].cut);
+    assert!(!got[0].fields.contains_key("comments_disabled"));
+    assert!(!got[0].fields.contains_key("comments_end"));
+    let mut list = vec![page_record("aaaaaaaa111"), page_record("aaaaaaaa000")];
+    complete(&mut list, true, &Site { proxy: true }).await;
+    assert_eq!(list[0].fields["comments"], 1);
+    assert_eq!(list[1].fields["comments_disabled"], true);
+    assert_eq!(list[1].fields["comments"], 0);
+    let rounded = json!({"engagementPanelSectionListRenderer":panel("46K")});
+    assert_eq!(panel_count(&rounded), None);
+}
+
+fn page_record(id: &str) -> Record {
+    video(id, &page_of(id)).unwrap()
+}
+
+#[derive(Default)]
+struct SlowList {
+    attempts: [std::sync::atomic::AtomicUsize; 4],
+}
+
+#[async_trait]
+impl Fetcher for SlowList {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT) {
+            let body: Value = serde_json::from_str(req.body.as_ref().unwrap().expose()).unwrap();
+            let token = str_at(&body, "/continuation");
+            let index = (0..4)
+                .find(|i| token == first_comments(&format!("aaaaaaaaaa{}", i + 1)))
+                .unwrap();
+            let attempt = self.attempts[index].fetch_add(1, Relaxed);
+            if index == 3 && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            } else if attempt < index {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        }
+        let query = req.url.query().unwrap_or_default();
+        if query.starts_with("playlist_id=") {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
+        let channel = query.starts_with("channel_id=");
+        let mut response = Site { proxy: false }.fetch(req).await?;
+        if channel {
+            response.body = FEED
+                .replace("<feed>", "<feed><yt:channelId>1</yt:channelId>")
+                .into_bytes()
+                .into();
+        }
+        Ok(response)
+    }
+
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_missing_totals_are_retried_within_the_original_deadline() {
+    let site = SlowList::default();
+    let mut videos = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"].map(page_record);
+    let started = Instant::now();
+    complete(&mut videos, true, &site).await;
+    assert!(started.elapsed() < Duration::from_millis(1210));
+    assert_eq!(site.attempts.map(|n| n.into_inner()), [1, 2, 2, 2]);
+    assert_eq!(videos[0].fields["comments"], 9886);
+    assert_eq!(videos[1].fields["comments"], 9886);
+    assert_eq!(videos[3].fields["comments"], 9886);
+    assert!(!videos[2].fields.contains_key("comments"));
+    assert!(
+        videos[2].fields["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("comments"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
+    let site = SlowList::default();
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let started = Instant::now();
+    let got = YouTube.read(&url, Some(1), &site).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].fields["comments"], 9886);
 }
