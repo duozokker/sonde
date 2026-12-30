@@ -35,8 +35,9 @@ const WATCH: &str = "currentVideoEndpoint.watchEndpoint.videoId,contents.twoColu
     accessibilityText),videoSecondaryInfoRenderer(owner.videoOwnerRenderer(title,\
     navigationEndpoint.browseEndpoint,subscriberCountText),attributedDescription.content),\
     itemSectionRenderer.contents.messageRenderer.text.runs.text),\
-    engagementPanels.engagementPanelSectionListRenderer.content.macroMarkersListRenderer.contents.\
-    macroMarkersListItemRenderer(title,timeDescription)";
+    engagementPanels.engagementPanelSectionListRenderer(targetId,header.\
+    engagementPanelTitleHeaderRenderer.contextualInfo,content.macroMarkersListRenderer.contents.\
+    macroMarkersListItemRenderer(title,timeDescription))";
 const COMMENTS: &str = "onResponseReceivedEndpoints(reloadContinuationItemsCommand.\
     continuationItems(commentsHeaderRenderer.countText,continuationItemRenderer.\
     continuationEndpoint.continuationCommand.token),appendContinuationItemsAction.\
@@ -298,7 +299,24 @@ fn comments_off(page: &Value) -> bool {
         .any(|message| label(&message["text"]).starts_with("Comments are turned off."))
 }
 
-fn engagement(record: &mut Record, count: Option<u64>) {
+/// A video can have a count but no visible comments. The watch response confirms its ID.
+/// Ignore rounded panel labels such as "46K".
+fn panel_count(page: &Value) -> Option<u64> {
+    let panels = find(page, "engagementPanelSectionListRenderer");
+    let panel = panels
+        .iter()
+        .find(|p| p["targetId"] == "engagement-panel-comments-section")?;
+    let header = &panel["header"]["engagementPanelTitleHeaderRenderer"];
+    label(&header["contextualInfo"]).trim().parse().ok()
+}
+
+fn engagement(record: &mut Record, count: Option<u64>, off: bool) {
+    if off {
+        record
+            .fields
+            .insert("comments_disabled".into(), true.into());
+    }
+    let count = if off { Some(0) } else { count };
     record.fields.extend(fields([("comments", count.into())]));
     let missing: Vec<_> = ["comments", "likes", "channel_id"]
         .into_iter()
@@ -569,7 +587,7 @@ async fn read_video(
     }
     let (count, comments, end) = comments.unwrap_or_default();
     let off = count.is_none() && comments.is_empty() && comments_off(&page);
-    engagement(&mut record, count.or_else(|| off.then_some(0)));
+    engagement(&mut record, count.or_else(|| panel_count(&page)), off);
     if limit > 0 {
         // The displayed total includes replies and cannot tell us when to stop.
         record.cut = !(end || off);
@@ -744,18 +762,38 @@ fn feed(xml: &str) -> HashMap<String, Record> {
     entries.collect()
 }
 
+/// Both feeds are optional. A slow feed must leave time for the player.
+async fn feed_xml(key: &str, id: &str, http: &dyn Fetcher) -> Option<String> {
+    let url = link(&format!("{SITE}/feeds/videos.xml"), &[(key, id)]).ok()?;
+    tokio::time::timeout(Duration::from_millis(1500), page(http, url))
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
-    let url = link(
-        &format!("{SITE}/feeds/videos.xml"),
-        &[("playlist_id", list)],
-    );
-    match url {
-        Ok(url) => page(http, url)
-            .await
-            .map(|xml| feed(&xml))
-            .unwrap_or_default(),
-        Err(_) => HashMap::new(),
+    feed_xml("playlist_id", list, http)
+        .await
+        .as_deref()
+        .map(feed)
+        .unwrap_or_default()
+}
+
+/// Keep the first request alive if it is merely slow. A retry shares its deadline.
+async fn list_count(id: &str, deadline: Instant, http: &dyn Fetcher) -> Option<u64> {
+    let mut attempts = stream::FuturesUnordered::new();
+    attempts.push(comments(id, 0, http));
+    let halfway = deadline - Duration::from_millis(600);
+    if let Ok(Some(Ok((Some(n), _, _)))) = timeout_at(halfway, attempts.next()).await {
+        return Some(n);
     }
+    attempts.push(comments(id, 0, http));
+    while let Ok(Some(result)) = timeout_at(deadline, attempts.next()).await {
+        if let Ok((Some(n), _, _)) = result {
+            return Some(n);
+        }
+    }
+    None
 }
 
 /// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
@@ -783,13 +821,13 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 if !counted {
                     return None;
                 }
-                let page = timeout_at(deadline, comments(&id, 0, http)).await.ok()?;
-                page.ok()?.0
+                list_count(&id, deadline, http).await
             };
             let (player, mut count) = futures_util::join!(details, count);
             // The player can refuse the exact time. The page still gives the day.
             let fallback = !timed && !player["microformat"].is_object();
             let mut page = None;
+            let mut off = false;
             if fallback || (counted && count.is_none()) {
                 let watch = ask(http, "next", WATCH, about);
                 let by = if fallback { until } else { deadline };
@@ -798,17 +836,18 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_default();
-                count = count.or_else(|| comments_off(&data).then_some(0));
+                off = count.is_none() && comments_off(&data);
+                count = count.or_else(|| panel_count(&data));
                 if fallback {
                     page = video(&id, &data).ok();
                 }
             }
-            ((player, page), count)
+            ((player, page), count, off)
         }
     };
     let loads: Vec<_> = records.iter().map(load).collect();
     let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
-    for (record, ((player, page), count)) in records.iter_mut().zip(got) {
+    for (record, ((player, page), count, off)) in records.iter_mut().zip(got) {
         if let Some(mut page) = page {
             // The list knows more about these.
             for known in ["kind", "followers"] {
@@ -823,22 +862,27 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
         }
         detail(record, &player);
         if counted {
-            engagement(record, count);
+            engagement(record, count, off);
         }
     }
 }
 
 /// The channel feed dates the channel itself. Its uploads playlist dates the playlist.
-async fn joined(id: &str, http: &dyn Fetcher) -> Option<String> {
-    let url = link(&format!("{SITE}/feeds/videos.xml"), &[("channel_id", id)]).ok()?;
-    let xml = page(http, url).await.ok()?;
+async fn channel_feed(
+    id: &str,
+    http: &dyn Fetcher,
+) -> Option<(Option<String>, HashMap<String, Record>)> {
+    let xml = feed_xml("channel_id", id, http).await?;
     let header = xml.split("<entry>").next()?;
     // Only the feed header drops the UC prefix. The entries keep it.
     let channel = between(header, "<yt:channelId>", "<")?;
     if channel != id && Some(channel) != id.strip_prefix("UC") {
         return None;
     }
-    utc(between(header, "<published>", "<")?)
+    Some((
+        between(header, "<published>", "<").and_then(utc),
+        feed(&xml),
+    ))
 }
 
 /// The tab that an answer shows, and the ones there are, by the end of their address.
@@ -909,10 +953,10 @@ async fn read_channel(
         )
     };
     let feed = list(tab);
-    let (data, mut fresh, created) = futures_util::join!(
+    let (data, mut fresh, channel_data) = futures_util::join!(
         show(str_at(found, "/params")),
         newest(&feed, http),
-        joined(id, http)
+        channel_feed(id, http)
     );
     let mut data = data?;
     // A channel without long videos may have shorts or streams.
@@ -951,11 +995,15 @@ async fn read_channel(
     let mut out = vec![channel(&data, &about)?];
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());
+    let (created, mut recent) = channel_data.unwrap_or_default();
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
     for video in &mut videos {
-        if let Some(known) = fresh.remove(&video.url) {
+        if let Some(known) = fresh
+            .remove(&video.url)
+            .or_else(|| recent.remove(&video.url))
+        {
             video.fields.remove("age");
             video.fields.extend(known.fields);
             // As its owner wrote it, not translated.
