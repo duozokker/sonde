@@ -804,9 +804,14 @@ async fn words_only_the_page_gives_are_named_as_translated() {
         assert_eq!(named, !proxy);
     }
     // The player's title without its description.
-    let mut video = page_record("aaaaaaaaaa1");
-    translated(&mut video, &json!({ "videoDetails": { "title": "Own" } }));
-    assert_eq!(video.fields["missing"], json!(["original text"]));
+    for about in [
+        json!({ "title": "Own" }),
+        json!({ "title": "Own", "shortDescription": "" }),
+    ] {
+        let mut video = page_record("aaaaaaaaaa1");
+        translated(&mut video, &json!({ "videoDetails": about }));
+        assert_eq!(video.fields["missing"], json!(["original text"]));
+    }
     // Without a limit nobody asks the player. The feed dated the first one.
     let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
     let got = YouTube

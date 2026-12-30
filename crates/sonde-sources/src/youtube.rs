@@ -213,7 +213,7 @@ fn lacks(record: &mut Record, what: &str) {
 
 /// The page translates titles and descriptions. Only the player has the owner's words.
 fn translated(record: &mut Record, player: &Value) {
-    let own = |key: &str| player["videoDetails"][key].is_string();
+    let own = |key: &str| !str_at(&player["videoDetails"], &format!("/{key}")).is_empty();
     if !own("title") || !(own("shortDescription") || record.text.is_empty()) {
         lacks(record, "original text");
     }
