@@ -217,9 +217,17 @@ fn card(card: &str, owner: Option<(&str, &str)>) -> Option<Record> {
             ("likes", tally(card, "reactions")),
             ("comments", tally(card, "comments")),
             ("media", media(card)),
+            ("images", images(card).into()),
         ]),
         ..Record::default()
     })
+}
+
+/// How many pictures a post has when the page shows only the first of them, with `+3` on the last.
+fn images(card: &str) -> Option<u64> {
+    let more = inside(card, "feed-images-content__overlay\"", "</");
+    let more: u64 = more.trim().strip_prefix('+')?.parse().ok()?;
+    Some(more + PICTURE.captures_iter(card).count() as u64)
 }
 
 fn cards(html: &str, owner: Option<(&str, &str)>) -> Vec<Record> {

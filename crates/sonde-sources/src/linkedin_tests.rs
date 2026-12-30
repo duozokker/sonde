@@ -86,6 +86,14 @@ fn a_person_with_the_name_of_the_company_is_someone_else() {
 }
 
 #[test]
+fn pictures_behind_the_last_one_count() {
+    let picture = "<li class=\"feed-images-content__list-item\"><img data-delayed-url=\"https://a.example/1\">";
+    let more = "<div data-test-id=\"feed-images-content__overlay\"> +3 </div></li>";
+    assert_eq!(images(&format!("{picture}</li>{picture}{more}")), Some(5));
+    assert_eq!(images(picture), None);
+}
+
+#[test]
 fn marks_outside_of_a_card_cost_no_time() {
     let marks = "data-id=\"main-feed-card\" ".repeat(200_000);
     let started = std::time::Instant::now();
