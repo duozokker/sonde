@@ -481,7 +481,7 @@ fn tweet(value: &Value) -> Option<Record> {
     let names = |origin: &&str| {
         let links = text
             .split_whitespace()
-            .filter_map(|w| w.get(w.find("http")?..));
+            .flat_map(|w| w.match_indices("http").map(|(at, _)| &w[at..]));
         let mut links = links.map(|l| l.trim_end_matches(|c: char| !c.is_alphanumeric()));
         links.any(|link| number_in(link) == number_in(origin))
     };
@@ -909,7 +909,11 @@ mod tests {
             ),
         ] {
             named["url_entities"] = json!([{ "url": "https://t.co/x", "expanded_url": link }]);
-            for (before, after) in [("See ", ""), ("See (", ").")] {
+            for (before, after) in [
+                ("See ", ""),
+                ("See (", ")."),
+                ("See [it](https://a.example),", ""),
+            ] {
                 named["legacy"]["full_text"] =
                     format!("{before}https://t.co/x{after} https://t.co/y").into();
                 assert_eq!(says(&named), format!("{before}{link}{after}{more}"));
