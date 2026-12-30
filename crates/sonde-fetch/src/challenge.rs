@@ -273,7 +273,7 @@ impl Page<'_> {
             return None;
         }
         let mut evidence = vec!["status:429"];
-        if crate::retry_after(self.headers).is_some() {
+        if sonde_proto::retry_after(self.headers).is_some() {
             evidence.push("header:retry-after");
         }
         Some(verdict(ChallengeKind::RateLimited, 1.0, &evidence))

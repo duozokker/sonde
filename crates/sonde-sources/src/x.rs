@@ -84,6 +84,14 @@ fn target(url: &Url) -> Option<Page<'_>> {
     }
 }
 
+/// The number of the post at this address.
+pub(crate) fn number(url: &Url) -> Option<&str> {
+    match target(url)? {
+        Page::Post { id, .. } => Some(id),
+        Page::Profile(_) => None,
+    }
+}
+
 impl X {
     async fn token(&self, http: &dyn Fetcher) -> SondeResult<String> {
         let mut guest = self.guest.lock().await;
@@ -131,16 +139,30 @@ impl X {
         let mut found = thread(&self.ask(http, THREAD, switched(vars)).await?, id)?;
         // A thread shows a repost as `RT @name: …` with counts of 0, as if somebody typed that.
         if found[0].text.starts_with("RT @") {
-            let vars = switched(json!({ "restId": id, "withFocalTweet": true }));
-            let single = timeout(SHARED, self.ask(http, SINGLE, vars)).await;
+            let single = timeout(SHARED, self.single(id, http)).await;
             let single = single.ok().and_then(Result::ok).unwrap_or_default();
-            shared(
-                &mut found[0],
-                &single["data"]["tweet_result_by_rest_id"]["result"],
-                id,
-            );
+            shared(&mut found[0], &single, id);
         }
         Ok(found)
+    }
+
+    /// What X says about the post alone. It allows this more often than the thread.
+    async fn single(&self, id: &str, http: &dyn Fetcher) -> SondeResult<Value> {
+        let vars = switched(json!({ "restId": id, "withFocalTweet": true }));
+        let mut answer = self.ask(http, SINGLE, vars).await?;
+        Ok(answer["data"]["tweet_result_by_rest_id"]["result"].take())
+    }
+
+    async fn alone(&self, id: &str, http: &dyn Fetcher) -> SondeResult<Record> {
+        let single = self.single(id, http).await?;
+        let known = unwrapped(&single)["rest_id"] == id;
+        let post = tweet(&single).filter(|_| known);
+        let mut post = post.ok_or_else(|| SondeError::not_found("post", id))?;
+        post.cut = post.fields.get("comments").and_then(Value::as_u64) != Some(0);
+        if post.text.starts_with("RT @") {
+            shared(&mut post, &single, id);
+        }
+        Ok(post)
     }
 
     async fn profile(
@@ -422,6 +444,12 @@ fn tweet(value: &Value) -> Option<Record> {
         "/legacy/in_reply_to_status_id_str",
     ];
     let parent = either(t, &parent).as_str();
+    let answered = [
+        "/reply_to_user_results/result/core/screen_name",
+        "/legacy/in_reply_to_screen_name",
+    ];
+    // `i` stands for any account: X finds the post by its number.
+    let answered = either(t, &answered).as_str().unwrap_or("i");
     let (media, seconds) = media(t);
     let counted = |name: &str| {
         let places = [&*format!("/counts/{name}"), &*format!("/legacy/{name}")];
@@ -444,7 +472,7 @@ fn tweet(value: &Value) -> Option<Record> {
         (
             "parent_url",
             parent
-                .map(|id| format!("https://x.com/i/status/{id}"))
+                .map(|id| format!("https://x.com/{answered}/status/{id}"))
                 .into(),
         ),
     ]);
@@ -516,17 +544,35 @@ fn profile(user: &Value) -> SondeResult<Record> {
             ),
             ("verified", badge.is_some().into()),
             ("verified_type", badge.into()),
+            ("private", known["protected"].clone()),
             ("joined", since(str_at(known, "/created_at")).into()),
         ]),
         ..Record::default()
     })
 }
 
+/// The embed ends a long text with `…`, and puts the links to pictures and quotes behind it.
+fn is_cut(html: &str) -> bool {
+    let mut said = html.trim_end();
+    while let Some((before, _)) = said
+        .strip_suffix("</a>")
+        .and_then(|said| said.rsplit_once("<a "))
+    {
+        said = before.trim_end();
+    }
+    said.ends_with('…') || said.ends_with("&hellip;")
+}
+
 /// `<blockquote><p>text</p>&mdash; Name (@name) <a href="…">October 28, 2022</a></blockquote>`
 fn embedded(answer: &Value) -> SondeResult<Record> {
     let html = str_at(answer, "/html");
     let body = between(html, "<p", "</p>").and_then(|p| p.split_once('>'));
-    let body = body.map(|(_, body)| prose(body)).unwrap_or_default();
+    let body = body.map(|(_, body)| body).unwrap_or_default();
+    let mut missing = vec!["likes", "comments", "shares", "views"];
+    if is_cut(body) {
+        missing.push("text");
+    }
+    let body = prose(body);
     let author = str_at(answer, "/author_name");
     if author.is_empty() {
         return Err(upstream("the embed names no author"));
@@ -543,6 +589,7 @@ fn embedded(answer: &Value) -> SondeResult<Record> {
         fields: fields([
             ("author", author.into()),
             ("author_url", answer["author_url"].clone()),
+            ("missing", json!(missing)),
         ]),
         ..Record::default()
     })
@@ -566,6 +613,11 @@ impl Source for X {
             Page::Profile(name) => return self.profile(name, limit, http).await,
             Page::Post { who, id } => (who, id),
         };
+        if limit == Some(0)
+            && let Ok(post) = self.alone(id, http).await
+        {
+            return Ok(vec![post]);
+        }
         if let Ok(found) = self.thread(id, http).await {
             return Ok(found);
         }
@@ -673,6 +725,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_names_the_post_with_its_account_if_known() {
+        let parent = |answer: Value| tweet(&answer).unwrap().fields["parent_url"].clone();
+        let mut reply = old("5", "Yes", 2);
+        reply["legacy"]["in_reply_to_status_id_str"] = "4".into();
+        assert_eq!(parent(reply.clone()), "https://x.com/i/status/4");
+        reply["legacy"]["in_reply_to_screen_name"] = "ada".into();
+        assert_eq!(parent(reply.clone()), "https://x.com/ada/status/4");
+        // As the newer queries have it.
+        reply["reply_to_user_results"] = json!({ "result": { "core": { "screen_name": "bob" } } });
+        assert_eq!(parent(reply), "https://x.com/bob/status/4");
+    }
+
+    #[test]
     fn quotes_and_reposts_name_the_other_post() {
         let mut quote = old("5", "Look https://t.co/q", 2);
         quote["quoted_status_result"] = json!({ "result": old("4", "One\ntwo", 1) });
@@ -705,6 +770,24 @@ mod tests {
         assert_eq!(got.title, "Ada: Hello & bye");
         assert_eq!(got.text, "Hello & bye\nnow");
         assert_eq!(got.published_date.as_deref(), Some("2022-10-28"));
+        let counts = json!(["likes", "comments", "shares", "views"]);
+        assert_eq!(got.fields["missing"], counts, "it shows none");
+        let link = "<a href=\"https://t.co/a\">pic.twitter.com/a</a>";
+        for (html, cut) in [
+            (format!("A long story and… {link}"), true),
+            (format!("A long story …{link} {link}"), true),
+            ("A long story and…".to_owned(), true),
+            (format!("Wait… what? {link}"), false),
+            (link.to_owned(), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(is_cut(&html), cut, "{html}");
+            let mut answer = answer.clone();
+            answer["html"] = format!("<p lang=\"en\">{html}</p>").into();
+            let missing = embedded(&answer).unwrap().fields["missing"].clone();
+            let missing = missing.as_array().unwrap().contains(&json!("text"));
+            assert_eq!(missing, cut, "{html}");
+        }
         assert!(embedded(&json!({ "html": "" })).is_err());
     }
 
@@ -796,6 +879,64 @@ mod tests {
                 assert!(!got.fields.contains_key(unknown), "{unknown}");
             }
             assert!(got.cut);
+        }
+    }
+
+    /// Counts what is asked for, and refuses the post alone when `spent`.
+    struct Alone {
+        spent: bool,
+        asked: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Alone {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let url = req.url.to_string();
+            let mut post = new("6", "bob", None, 1_798_212_600_000);
+            let (kind, status, body) = if url.contains("activate") {
+                ("token", 200, json!({ "guest_token": "1" }))
+            } else if url.contains("TweetDetail") {
+                ("thread", 200, post)
+            } else {
+                let result = post["tweet_results"]["result"].take();
+                let body = json!({ "data": { "tweet_result_by_rest_id": { "result": result } } });
+                ("alone", if self.spent { 429 } else { 200 }, body)
+            };
+            self.asked.lock().unwrap().push(kind);
+            Ok(FetchResponse {
+                final_url: req.url,
+                status,
+                headers: HeaderList::default(),
+                body: Bytes::from(body.to_string()),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_post_without_replies_is_asked_for_alone_while_x_allows_it() {
+        let url = at("https://x.com/bob/status/6");
+        for (spent, want) in [
+            (false, &["token", "alone", "alone"][..]),
+            (true, &["token", "alone", "thread", "alone", "thread"]),
+        ] {
+            let http = Alone {
+                spent,
+                asked: Default::default(),
+            };
+            let x = X::default();
+            for _ in 0..2 {
+                let got = x.read(&url, Some(0), &http).await.unwrap();
+                assert_eq!((got.len(), &*got[0].url), (1, url.as_str()));
+                assert_eq!(got[0].fields["likes"], 7);
+            }
+            assert_eq!(*http.asked.lock().unwrap(), want);
         }
     }
 

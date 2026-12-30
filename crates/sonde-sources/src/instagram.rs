@@ -42,6 +42,9 @@ const SPARE: usize = 12;
 const EXTRAS_PATIENCE: Duration = Duration::from_secs(3);
 /// Requests at the same time for one answer.
 const AT_ONCE: usize = 12;
+/// The same for the posts of an account. With room for more than the twelve of one page, the
+/// next page is asked for while they load, and not only after the first of them.
+const TWO_PAGES: usize = 24;
 /// Accounts asked for the newest posts with a hashtag, and how long they may take together.
 const ACCOUNTS: usize = 36;
 const REELS: usize = 48;
@@ -135,10 +138,10 @@ pub(crate) async fn graphql(
         req.headers.push(name, value);
     }
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
-    if let Ok(got) = web::json(http, req.clone()).await
-        && let Some(data) = told(got)
-    {
-        return Ok(data);
+    match web::json(http, req.clone()).await.map(told) {
+        Ok(Some(data)) => return Ok(data),
+        Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
+        _ => {}
     }
     // An address that asked too much is told to log in, with a status that others use as well.
     req.via_fallback = true;
@@ -173,7 +176,10 @@ async fn carried(
     // A profile sends some addresses to the login form, which is a page like any other.
     for via_fallback in [false, true] {
         req.via_fallback = via_fallback;
-        let html = send(http, req.clone()).await.unwrap_or_default();
+        let html = match send(http, req.clone()).await {
+            Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
+            html => html.unwrap_or_default(),
+        };
         let found = json_after(&html, &format!("\"{key}\":"));
         if let Some(found) = found.into_iter().find(&good) {
             return Ok(found);
@@ -271,6 +277,11 @@ fn post(item: &Value) -> Option<Record> {
         _ => "post",
     };
     let name = Some(str_at(item, "/user/full_name")).filter(|n| !n.is_empty());
+    // It stands in the lists of these too, under the name of the first.
+    let with = item["coauthor_producers"].as_array().into_iter().flatten();
+    let with = with.map(|other| str_at(other, "/username"));
+    let with = with.filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(handle));
+    let with: Vec<_> = with.map(home).collect();
     Some(Record {
         topic: SearchTopic::Post,
         title: format!("{handle}: {}", headline(text)),
@@ -281,6 +292,7 @@ fn post(item: &Value) -> Option<Record> {
             ("author", name.unwrap_or(handle).into()),
             ("handle", handle.into()),
             ("author_url", home(handle).into()),
+            ("with", with.into()),
             ("kind", kind.into()),
             ("likes", shown("like_count")),
             ("comments", count(&item["comment_count"])),
@@ -536,7 +548,7 @@ async fn timeline(http: &dyn Fetcher, name: &str, wanted: usize) -> SondeResult<
             let read = async { Ok(whole(http, str_at(&post?, "/pk"), None).await?.0) };
             (at, read.await)
         })
-        .buffer_unordered(AT_ONCE)
+        .buffer_unordered(TWO_PAGES)
         .boxed();
     let patience = PATIENCE.saturating_sub(started.elapsed());
     let (mut posts, whole) = in_time(asked, patience).await;
@@ -563,17 +575,13 @@ fn account(user: &Value, posts: Value) -> Option<Record> {
     if name.is_empty() {
         return None;
     }
-    let mut text = str_at(user, "/biography").to_owned();
-    if user["is_private"] == true {
-        text += "\n\nThis account is private: only followers it accepted see its posts.";
-    }
     Some(Record {
         title: match str_at(user, "/full_name") {
             "" => name.to_owned(),
             full => full.to_owned(),
         },
         url: home(name),
-        text: text.trim().to_owned(),
+        text: str_at(user, "/biography").trim().to_owned(),
         fields: fields([
             ("kind", "account".into()),
             ("handle", name.into()),
@@ -581,6 +589,7 @@ fn account(user: &Value, posts: Value) -> Option<Record> {
             ("following", user["following_count"].clone()),
             ("posts", count(&posts)),
             ("verified", user["is_verified"].clone()),
+            ("private", user["is_private"].clone()),
             ("website", str_at(user, "/bio_links/0/url").into()),
             // 1 is a person, 2 a business, 3 a creator.
             (
@@ -1108,7 +1117,8 @@ mod tests {
     fn a_private_account_says_so() {
         let user = json!({ "username": "example", "biography": "Hi", "is_private": true });
         let got = account(&user, 3.into()).unwrap();
-        assert!(got.text.starts_with("Hi\n\nThis account is private"));
+        assert_eq!(got.text, "Hi");
+        assert_eq!(got.fields["private"], true);
         assert_eq!(got.fields["posts"], 3);
     }
 
@@ -1219,6 +1229,39 @@ mod tests {
         fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
             ChallengeVerdict::default()
         }
+    }
+
+    /// Says how often it was asked.
+    #[derive(Default)]
+    struct Enough(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Fetcher for Enough {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut got = Post(String::new()).fetch(req).await?;
+            got.status = 429;
+            got.headers.push("Retry-After", "0");
+            Ok(got)
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_429_is_not_asked_again_through_the_proxy() {
+        let site = Enough::default();
+        for error in [
+            ask(&site, POST, json!({})).await.unwrap_err(),
+            carried(&site, "example", "user", |_| true)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            assert_eq!(error.retry_after_ms, Some(0));
+        }
+        assert_eq!(site.0.into_inner(), 2);
     }
 
     async fn read(site: &Site, path: &str) -> Vec<Record> {
@@ -1705,6 +1748,44 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_second_page_does_not_wait_for_the_posts_of_the_first() {
+        // Two pages of twelve posts, the usual case for ten wanted.
+        let page = |first: u8, next: bool| {
+            let edges = (first..first + 12).map(|n| {
+                let code = format!("Dh{}", char::from(b'A' + n));
+                json!({ "node": { "code": code, "pk": number_in(&code) } })
+            });
+            let edges: Vec<_> = edges.rev().collect();
+            json!({ "data": { "xig_user_by_username": { "polaris_ordered_timeline_connection": {
+                "edges": edges,
+                "page_info": { "has_next_page": next, "end_cursor": "two" } } } } })
+        };
+        let site = Says(|query: &str, variables: &Value| {
+            Some(match query {
+                TIMELINE if variables["after"].is_null() => page(12, true),
+                TIMELINE => page(0, true),
+                _ => {
+                    let id: u64 = variables["media_id"].as_str().unwrap().parse().unwrap();
+                    let code = format!("Dh{}", char::from(b'A' + (id % 64) as u8));
+                    json!({ "data": { "xig_polaris_media": { "if_not_gated_logged_out": {
+                        "code": code, "user": { "username": "example" },
+                        "taken_at": 1_798_000_000 + id % 64 } } } })
+                }
+            })
+        });
+        let started = Instant::now();
+        let site = Slow(site, Duration::from_secs(1));
+        let got = timeline(&site, "example", 10).await.unwrap();
+        assert_eq!(got.len(), 10);
+        assert!(!got[0].cut);
+        assert_eq!(
+            started.elapsed().as_secs(),
+            3,
+            "two pages, then all posts at once"
+        );
+    }
+
     #[tokio::test]
     async fn posts_that_come_twice_count_once() {
         // Three posts on both pages, of six that the profile tells, once as a text.
@@ -1748,9 +1829,50 @@ mod tests {
                 r#"{"contextJSON":"{\"context\":{\"username\":\"example\",\"posts_count\":6}}"}"#;
             let site = Embeds(says, page.to_owned());
             let got = ask_for(&site, "example/", Some(6)).await.unwrap();
-            assert!(got[0].text.contains("This account is private"));
+            assert_eq!(got[0].fields["private"], true);
             assert_eq!(got[0].fields["missing"], json!(["category"]));
         }
+    }
+
+    #[tokio::test]
+    async fn a_joint_post_names_the_others_and_nothing_is_guessed() {
+        let site = Says(|query: &str, variables: &Value| {
+            Some(match query {
+                PROFILE => json!({ "data": { "xig_user_by_username": {
+                    "pk": "1", "username": "example" } } }),
+                TIMELINE => list_of(&CODES, ""),
+                POST => {
+                    let code = asked_for(variables);
+                    let mut answer = whole_post(code, "");
+                    let shown = &mut answer["data"]["xig_polaris_media"]["if_not_gated_logged_out"];
+                    let (owner, others) = match code {
+                        // Made together, under the name of the other account.
+                        "DhC" => (
+                            "other",
+                            json!([
+                            { "username": "example", "pk": "1" }, { "username": "Other" }]),
+                        ),
+                        "DhB" => ("example", json!([])),
+                        _ => ("other", Value::Null),
+                    };
+                    shown["user"]["username"] = owner.into();
+                    shown["coauthor_producers"] = others;
+                    answer
+                }
+                _ => refusal(),
+            })
+        });
+        let got = ask_for(&site, "example/", Some(3)).await.unwrap();
+        assert_eq!(codes(&got), CODES);
+        assert_eq!(got[1].fields["handle"], "other");
+        let page = json!(["https://www.instagram.com/example/"]);
+        assert_eq!(got[1].fields["with"], page);
+        assert!(!got[2].fields.contains_key("with"), "its own");
+        assert_eq!(got[3].fields["handle"], "other");
+        assert!(
+            !got[3].fields.contains_key("with"),
+            "in the list, but without proof"
+        );
     }
 
     #[tokio::test]

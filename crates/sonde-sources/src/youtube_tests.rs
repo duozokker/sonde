@@ -82,7 +82,7 @@ const LONG: &str = "In full: The channel explains here at length what the video 
     chapters, the sources, the licence and a word of thanks to everybody who watched until \
     the very end.\n\nSecond paragraph.";
 
-const FEED: &str = r#"<feed><entry><yt:videoId>aaaaaaaaaa1</yt:videoId><title>As &amp; written</title>
+const FEED: &str = r#"<feed><yt:playlistId>UULF1</yt:playlistId><entry><yt:videoId>aaaaaaaaaa1</yt:videoId><title>As &amp; written</title>
     <published>2026-12-23T20:00:01+00:00</published><media:description>Two
 lines</media:description><media:starRating count="12" average="5.00"/>
     <media:statistics views="2401"/></entry></feed>"#;
@@ -167,6 +167,14 @@ impl Fetcher for Site {
                 let mut page = page_of(id);
                 page["messageRenderer"] = json!({"text":{"runs":[{"text":"Comments are turned off. "},{"text":"Learn more"}]}});
                 page.to_string()
+            }
+            "next" if token.is_empty() && id.ends_with("111") => {
+                let mut page = page_of(id);
+                page["engagementPanelSectionListRenderer"] = panel("1");
+                page.to_string()
+            }
+            "next" if token == first_comments("aaaaaaaa111") => {
+                json!({"countText":{"simpleText":"1 Comment"}}).to_string()
             }
             "next" if token == first_comments("aaaaaaaa000") || token == first_comments("aaaaaaaa999") => "{}".into(),
             "next" if token.is_empty() => page_of(id).to_string(),
@@ -504,6 +512,7 @@ async fn cutoff_is_inclusive_and_precedes_the_limit() {
 async fn no_count_is_not_zero_without_the_message_on_the_video() {
     let off = read("https://youtu.be/aaaaaaaa000", Some(3), true).await;
     assert_eq!(off[0].fields["comments"], 0);
+    assert_eq!(off[0].fields["comments_disabled"], true);
     assert_eq!(off[0].fields["comments_end"], true);
     assert_eq!(off[0].fields["captions_available"], false);
     let unknown = read("https://youtu.be/aaaaaaaa999", Some(10), true).await;
@@ -544,4 +553,425 @@ async fn failed_resolution_is_not_a_missing_channel() {
         let err = YouTube.read(&url, None, &site).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::UpstreamFailed);
     }
+}
+
+fn panel(total: &str) -> Value {
+    json!({
+        "targetId":"engagement-panel-comments-section",
+        "header":{"engagementPanelTitleHeaderRenderer":{"contextualInfo":{"runs":[{"text":total}]}}}
+    })
+}
+
+#[tokio::test]
+async fn a_panel_total_does_not_prove_that_the_comment_list_is_complete() {
+    let got = read("https://youtu.be/aaaaaaaa111", Some(10), true).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].fields["comments"], 1);
+    assert!(got[0].cut);
+    assert!(!got[0].fields.contains_key("comments_disabled"));
+    assert!(!got[0].fields.contains_key("comments_end"));
+    let mut list = vec![page_record("aaaaaaaa111"), page_record("aaaaaaaa000")];
+    complete(&mut list, true, &HashSet::new(), &Site { proxy: true }).await;
+    assert_eq!(list[0].fields["comments"], 1);
+    assert_eq!(list[1].fields["comments_disabled"], true);
+    assert_eq!(list[1].fields["comments"], 0);
+    let rounded = json!({"engagementPanelSectionListRenderer":panel("46K")});
+    assert_eq!(panel_count(&rounded), None);
+}
+
+fn page_record(id: &str) -> Record {
+    video(id, &page_of(id)).unwrap()
+}
+
+#[derive(Default)]
+struct SlowList {
+    attempts: [std::sync::atomic::AtomicUsize; 4],
+}
+
+#[async_trait]
+impl Fetcher for SlowList {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT) {
+            let body: Value = serde_json::from_str(req.body.as_ref().unwrap().expose()).unwrap();
+            let token = str_at(&body, "/continuation");
+            let index = (0..4)
+                .find(|i| token == first_comments(&format!("aaaaaaaaaa{}", i + 1)))
+                .unwrap();
+            let attempt = self.attempts[index].fetch_add(1, Relaxed);
+            if index == 3 && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            } else if attempt < index {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        }
+        let query = req.url.query().unwrap_or_default();
+        if query.starts_with("playlist_id=") {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
+        let channel = query.starts_with("channel_id=");
+        let mut response = Site { proxy: false }.fetch(req).await?;
+        if channel {
+            response.body = FEED
+                .replace("<feed>", "<feed><yt:channelId>1</yt:channelId>")
+                .into_bytes()
+                .into();
+        }
+        Ok(response)
+    }
+
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_missing_totals_are_retried_within_the_original_deadline() {
+    let site = SlowList::default();
+    let mut videos = ["aaaaaaaaaa1", "aaaaaaaaaa2", "aaaaaaaaaa3", "aaaaaaaaaa4"].map(page_record);
+    let started = Instant::now();
+    complete(&mut videos, true, &HashSet::new(), &site).await;
+    assert!(started.elapsed() < Duration::from_millis(1210));
+    assert_eq!(site.attempts.map(|n| n.into_inner()), [1, 2, 2, 2]);
+    assert_eq!(videos[0].fields["comments"], 9886);
+    assert_eq!(videos[1].fields["comments"], 9886);
+    assert_eq!(videos[3].fields["comments"], 9886);
+    assert!(!videos[2].fields.contains_key("comments"));
+    assert!(
+        videos[2].fields["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("comments"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_playlist_can_use_the_matching_channel_feed_entry() {
+    let site = SlowList::default();
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let started = Instant::now();
+    let got = YouTube.read(&url, Some(1), &site).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].fields["comments"], 9886);
+}
+
+/// The feed of the channel's videos, in its order, and whose list it says it is.
+struct Hidden {
+    proxy: bool,
+    list: &'static str,
+    feed: &'static [(&'static str, &'static str, &'static str)],
+    own: Value,
+}
+
+#[async_trait]
+impl Fetcher for Hidden {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let own = req.headers.get("X-Goog-FieldMask") == Some(OWN_WORDS);
+        let feed = req.url.query().unwrap_or_default() == "playlist_id=UULF1";
+        let body = req.body.as_ref().map_or("", |b| b.expose()).to_owned();
+        let mut response = Site { proxy: self.proxy }.fetch(req).await?;
+        if own {
+            assert!(body.contains(r#""hl":"zu""#));
+            if self.own.is_null() {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            let own = json!({ "metadata": { "channelMetadataRenderer": self.own } });
+            response.body = own.to_string().into_bytes().into();
+        }
+        if feed {
+            let entry = |(id, day, views): &(&str, &str, &str)| {
+                let one = FEED.split_once("</yt:playlistId>").unwrap().1;
+                one.replace("</feed>", "")
+                    .replace("aaaaaaaaaa1", id)
+                    .replace("12-23", day)
+                    .replace("2401", views)
+            };
+            let all: String = self.feed.iter().map(entry).collect();
+            let feed = format!(
+                "<feed><yt:playlistId>{}</yt:playlistId>{all}</feed>",
+                self.list
+            );
+            response.body = feed.into_bytes().into();
+        }
+        Ok(response)
+    }
+
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+const WITH_HIDDEN: &[(&str, &str, &str)] = &[
+    ("premiere001", "12-24", "0"),
+    ("hidden00000", "12-20", "7"),
+    ("aaaaaaaaaa1", "12-21", "2401"),
+    // The order counts, not the dates.
+    ("hidden00001", "12-23", "7"),
+    ("aaaaaaaaaa2", "12-22", "2401"),
+];
+
+async fn listed_with(site: Hidden, limit: usize) -> (Vec<Record>, Vec<String>) {
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, Some(limit), &site).await.unwrap();
+    let ids = got[1..]
+        .iter()
+        .map(|r| r.url[r.url.len() - 11..].to_owned());
+    let ids = ids.collect();
+    (got, ids)
+}
+
+#[tokio::test]
+async fn a_video_the_page_leaves_out_comes_from_the_feed_in_its_place() {
+    let site = |list| Hidden {
+        proxy: true,
+        list,
+        feed: WITH_HIDDEN,
+        own: json!({ "externalId": "UC1", "title": "Exemple", "description": "Tout sur les exemples." }),
+    };
+    let (got, ids) = listed_with(site("UULF1"), 4).await;
+    assert_eq!(
+        ids,
+        ["hidden00000", "aaaaaaaaaa1", "hidden00001", "aaaaaaaaaa2"]
+    );
+    assert_eq!(got[0].fields["description"], "Tout sur les exemples.");
+    assert!(!got[0].fields.contains_key("missing"));
+    let hidden = &got[3];
+    assert_eq!(hidden.topic, SearchTopic::Post);
+    assert_eq!(hidden.fields["kind"], "video");
+    assert_eq!(hidden.fields["author"], "Exemple");
+    assert_eq!(hidden.fields["comments"], 9886);
+    assert!(hidden.fields.contains_key("duration_s"));
+    let (_, ids) = listed_with(site("UULF1"), 2).await;
+    assert_eq!(ids, ["hidden00000", "aaaaaaaaaa1"]);
+    // The feed of another list, and one that shares nothing with the page.
+    let (_, ids) = listed_with(site("UUSH1"), 2).await;
+    assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    // Nor one that has them in another order.
+    for feed in [
+        &[("hidden00000", "12-20", "7")][..],
+        &[
+            ("aaaaaaaaaa2", "12-22", "7"),
+            ("hidden00000", "12-20", "7"),
+            ("aaaaaaaaaa1", "12-21", "7"),
+        ][..],
+    ] {
+        let mut strange = site("UULF1");
+        strange.feed = feed;
+        let (_, ids) = listed_with(strange, 2).await;
+        assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_keeps_its_words_when_the_untranslated_ones_do_not_come() {
+    for own in [
+        Value::Null,
+        json!({ "externalId": "UC1", "description": " " }),
+        json!({ "externalId": "UC2", "title": "Other", "description": "Other" }),
+        json!("text"),
+    ] {
+        let site = Hidden {
+            proxy: true,
+            list: "UULF1",
+            feed: WITH_HIDDEN,
+            own,
+        };
+        let started = Instant::now();
+        let (got, _) = listed_with(site, 1).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(got[0].title, "Example Channel");
+        assert_eq!(got[0].fields["description"], "All about examples.");
+        assert_eq!(got[0].fields["missing"], json!(["original text"]));
+    }
+}
+
+#[tokio::test]
+async fn words_only_the_page_gives_are_named_as_translated() {
+    for proxy in [true, false] {
+        let mut video = page_record("aaaaaaaaaa1");
+        video.published_date = None;
+        let mut list = [video];
+        complete(&mut list, false, &HashSet::new(), &Site { proxy }).await;
+        assert_eq!(list[0].fields.contains_key("missing"), !proxy);
+        let url = Url::parse("https://www.youtube.com/watch?v=aircAruvnKk").unwrap();
+        let got = YouTube.read(&url, Some(0), &Site { proxy }).await.unwrap();
+        let missing = got[0].fields.get("missing");
+        let named = missing.is_some_and(|m| m.to_string().contains("original text"));
+        assert_eq!(named, !proxy);
+    }
+    // The player's title without its description.
+    for about in [
+        json!({ "title": "Own" }),
+        json!({ "title": "Own", "shortDescription": "" }),
+    ] {
+        let mut video = page_record("aaaaaaaaaa1");
+        translated(&mut video, &json!({ "videoDetails": about }));
+        assert_eq!(video.fields["missing"], json!(["original text"]));
+    }
+    // Without a limit nobody asks the player. The feed dated the first one.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube
+        .read(&url, None, &Site { proxy: true })
+        .await
+        .unwrap();
+    for video in &got[1..] {
+        let named = video.fields.contains_key("missing");
+        assert_eq!(named, video.published_date.is_none());
+    }
+    assert!(got[1..].iter().any(|v| v.published_date.is_none()));
+}
+
+#[tokio::test]
+async fn a_channel_without_its_own_description_says_so() {
+    let site = Hidden {
+        proxy: true,
+        list: "UULF1",
+        feed: WITH_HIDDEN,
+        own: json!({ "externalId": "UC1", "title": "Exemple" }),
+    };
+    let (got, _) = listed_with(site, 1).await;
+    assert_eq!(got[0].title, "Exemple");
+    assert_eq!(got[0].fields["missing"], json!(["original text"]));
+}
+
+#[test]
+fn each_count_keeps_the_highest_one_seen() {
+    let mut video = Record {
+        fields: fields([("views", 10.into()), ("likes", 5.into())]),
+        ..Record::default()
+    };
+    let newer = [
+        ("views", 9.into()),
+        ("likes", 6.into()),
+        ("kind", "video".into()),
+    ];
+    update(&mut video, fields(newer));
+    let now = [
+        ("views", 10.into()),
+        ("likes", 6.into()),
+        ("kind", "video".into()),
+    ];
+    assert_eq!(video.fields, fields(now));
+}
+
+#[tokio::test]
+async fn a_feed_behind_the_page_does_not_set_the_counts() {
+    let site = |views, proxy| Hidden {
+        proxy,
+        list: "UULF1",
+        feed: match views {
+            "41" => &[("aaaaaaaaaa1", "12-23", "41")],
+            _ => &[("aaaaaaaaaa1", "12-23", "2350")],
+        },
+        own: json!({}),
+    };
+    // The page says 2.4K.
+    let (got, _) = listed_with(site("41", true), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_923), &json!(576_446))
+    );
+    assert!(!new.contains_key("age"));
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].title, "As & written");
+    // A mere profile asks nobody: the page's views, the feed's likes.
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let got = YouTube.read(&url, None, &site("41", true)).await.unwrap();
+    let new = &got[1].fields;
+    assert_eq!((&new["views"], &new["likes"]), (&json!(2400), &json!(12)));
+    assert!(!new.contains_key("age"));
+    // Without the player the video's page has them. The feed's time stays.
+    let (got, _) = listed_with(site("41", false), 1).await;
+    let new = &got[1].fields;
+    assert_eq!(
+        (&new["views"], &new["likes"]),
+        (&json!(25_922), &json!(576_445))
+    );
+    assert_eq!(
+        got[1].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+    assert_eq!(got[1].text, "Two\nlines");
+    assert!(!new.contains_key("age"));
+    let (got, _) = listed_with(site("2350", true), 1).await;
+    let old = &got[1].fields;
+    // The page rounds down: there are at least as many.
+    assert_eq!((&old["views"], &old["likes"]), (&json!(2400), &json!(12)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_player_leaves_time_for_the_page_with_the_counts() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.insert("likes".into(), 12.into());
+    let stale = HashSet::from([video.url.clone()]);
+    let mut list = [video];
+    complete(&mut list, false, &stale, &Stalled(Site { proxy: true })).await;
+    assert_eq!(list[0].fields["likes"], 576_445);
+    assert_eq!(
+        list[0].published_date.as_deref(),
+        Some("2026-12-23T20:00:01Z")
+    );
+}
+
+#[tokio::test]
+async fn an_older_answer_does_not_lower_the_counts() {
+    for proxy in [true, false] {
+        let mut video = page_record("aaaaaaaaaa1");
+        video.published_date = Some("2026-12-23T20:00:01Z".into());
+        video.fields.insert("likes".into(), 700_000.into());
+        video.fields.insert("views".into(), 27_000.into());
+        let stale = HashSet::from([video.url.clone()]);
+        let mut list = [video];
+        complete(&mut list, false, &stale, &Site { proxy }).await;
+        assert_eq!(list[0].fields["likes"], 700_000);
+        assert_eq!(list[0].fields["views"], 27_000);
+    }
+}
+
+/// Its player answers, but late.
+struct Slow(Site);
+
+#[async_trait]
+impl Fetcher for Slow {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        if req.via_fallback {
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+        }
+        self.0.fetch(req).await
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_video_only_the_feed_named_waits_for_its_length() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.remove("duration_s");
+    let mut list = [video];
+    let slow = Slow(Site { proxy: true });
+    complete(&mut list, false, &HashSet::new(), &slow).await;
+    assert!(list[0].fields.contains_key("duration_s"));
+}
+
+#[tokio::test]
+async fn a_refusing_player_leaves_the_counts_of_the_feed() {
+    let mut video = page_record("aaaaaaaaaa1");
+    video.published_date = Some("2026-12-23T20:00:01Z".into());
+    video.fields.remove("kind");
+    video.fields.insert("views".into(), 26_000.into());
+    let mut list = [video];
+    complete(&mut list, false, &HashSet::new(), &Site { proxy: false }).await;
+    assert_eq!(list[0].fields["views"], 26_000);
 }

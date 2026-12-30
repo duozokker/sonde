@@ -1,15 +1,42 @@
-//! `Retry-After` (RFC 9110 section 10.2.3).
+//! `Retry-After` (RFC 9110 section 10.2.3), and how long to leave a site alone after a `429`.
 
+use crate::{ErrorCode, HeaderList, SondeError};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use sonde_proto::HeaderList;
 use std::time::Duration;
 
 /// Longer waits are clamped, so a hostile header cannot park a crawl forever.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Wait requested by the response's `Retry-After` header, if it has a valid one.
+/// How long after a `429`, if the site does not say, and at most.
+const REST: Duration = Duration::from_secs(60);
+const LONGEST: Duration = Duration::from_secs(60 * 60);
+
+/// Wait requested by the response, the longest if it has several valid `Retry-After`.
 pub fn retry_after(headers: &HeaderList) -> Option<Duration> {
-    parse_retry_after(headers.get("retry-after")?, Utc::now())
+    let now = Utc::now();
+    let all = headers.get_all("retry-after");
+    all.filter_map(|value| parse_retry_after(value, now)).max()
+}
+
+/// How long to leave a site alone that answered `429`. X says when its limit ends instead; a
+/// time that is over says nothing there.
+pub fn pause_after_429(headers: &HeaderList) -> Duration {
+    let reset = || {
+        let at: i64 = headers.get("x-rate-limit-reset")?.trim().parse().ok()?;
+        let left = u64::try_from(at.saturating_sub(Utc::now().timestamp())).ok()?;
+        (left > 0).then_some(Duration::from_secs(left))
+    };
+    let said = retry_after(headers).or_else(reset);
+    said.unwrap_or(REST).min(LONGEST)
+}
+
+impl SondeError {
+    /// For a site that wants to be left alone that long.
+    pub fn slow_down(left: Duration) -> Self {
+        Self::new(ErrorCode::RateLimited, "the site asked to slow down")
+            .with_fix("Wait before retrying, or use another source.")
+            .with_retry_after_ms(left.as_micros().div_ceil(1000) as u64)
+    }
 }
 
 /// Parse delay seconds or any of the three HTTP date formats. Dates in the past
@@ -81,6 +108,31 @@ mod tests {
         let headers = HeaderList::from_iter([("RETRY-AFTER", "7")]);
         assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
         assert_eq!(retry_after(&HeaderList::default()), None);
+        let several = ["soon", "7", "9", "0"].map(|v| ("Retry-After", v));
+        let several = HeaderList::from_iter(several);
+        assert_eq!(retry_after(&several), Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn a_429_says_how_long_to_rest() {
+        let secs = |all: &[(&str, &str)]| pause_after_429(&all.iter().copied().collect()).as_secs();
+        let now = Utc::now();
+        let date = |secs: i64| (now + chrono::Duration::seconds(secs)).to_rfc2822();
+        let at = |secs: i64| (now.timestamp() + secs).to_string();
+        assert_eq!(secs(&[]), 60);
+        for (said, want) in [("7", 7), ("0", 0), (&date(-90), 0), ("86400", 3600)] {
+            assert_eq!(secs(&[("Retry-After", said)]), want, "{said}");
+        }
+        assert!((85..=90).contains(&secs(&[("Retry-After", &date(90))])));
+        assert!((890..=900).contains(&secs(&[("x-rate-limit-reset", &at(900))])));
+        assert_eq!(secs(&[("x-rate-limit-reset", &at(-90))]), 60);
+        for bad in ["-5", "soon", "", "-9223372036854775808"] {
+            for name in ["Retry-After", "x-rate-limit-reset"] {
+                assert_eq!(secs(&[(name, bad)]), 60, "{name}: {bad:?}");
+            }
+        }
+        let both = [("x-rate-limit-reset", &*at(900)), ("Retry-After", "7")];
+        assert_eq!(secs(&both), 7);
     }
 
     proptest! {

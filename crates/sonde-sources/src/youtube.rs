@@ -15,10 +15,7 @@ use sonde_proto::{
     BrowserProfile, DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchDepth,
     SearchRequest, SearchTopic, Sensitive, SondeError, SondeResult, Source, Url, Utc, async_trait,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 const SITE: &str = "https://www.youtube.com";
@@ -35,8 +32,9 @@ const WATCH: &str = "currentVideoEndpoint.watchEndpoint.videoId,contents.twoColu
     accessibilityText),videoSecondaryInfoRenderer(owner.videoOwnerRenderer(title,\
     navigationEndpoint.browseEndpoint,subscriberCountText),attributedDescription.content),\
     itemSectionRenderer.contents.messageRenderer.text.runs.text),\
-    engagementPanels.engagementPanelSectionListRenderer.content.macroMarkersListRenderer.contents.\
-    macroMarkersListItemRenderer(title,timeDescription)";
+    engagementPanels.engagementPanelSectionListRenderer(targetId,header.\
+    engagementPanelTitleHeaderRenderer.contextualInfo,content.macroMarkersListRenderer.contents.\
+    macroMarkersListItemRenderer(title,timeDescription))";
 const COMMENTS: &str = "onResponseReceivedEndpoints(reloadContinuationItemsCommand.\
     continuationItems(commentsHeaderRenderer.countText,continuationItemRenderer.\
     continuationEndpoint.continuationCommand.token),appendContinuationItemsAction.\
@@ -52,6 +50,8 @@ const COMMENT_COUNT: &str = "onResponseReceivedEndpoints.reloadContinuationItems
 const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCount,viewCount,\
     isShortsEligible,ownerProfileUrl),videoDetails(videoId,title,author,channelId,shortDescription,lengthSeconds,\
     isLiveContent)";
+/// A channel in its owner's words. YouTube translates them where it can, but hardly into Zulu.
+const OWN_WORDS: &str = "metadata.channelMetadataRenderer(externalId,title,description)";
 const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(videoId,title,shortDescription),\
     captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
     audioTracks(audioTrackId,defaultCaptionTrackIndex))";
@@ -143,7 +143,8 @@ async fn ask(http: &dyn Fetcher, what: &str, parts: &str, mut body: Value) -> So
     let client = if app {
         json!({ "clientName": "ANDROID", "clientVersion": "20.10.38", "hl": "en" })
     } else {
-        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": "en", "gl": "US" })
+        let hl = if parts == OWN_WORDS { "zu" } else { "en" };
+        json!({ "clientName": "WEB", "clientVersion": "2.20261222.00.00", "hl": hl, "gl": "US" })
     };
     body["context"] = json!({ "client": client });
     let url = format!("{SITE}/youtubei/v1/{what}");
@@ -191,6 +192,40 @@ fn seconds(clock: &str) -> Option<u64> {
 }
 
 /// What the player says about a video, laid over what a list or the page said.
+/// The copies of a video differ in age. Of each count the highest one seen is the newest.
+fn update(record: &mut Record, mut newer: serde_json::Map<String, Value>) {
+    for key in ["views", "likes"] {
+        let count = |fields: &serde_json::Map<String, Value>| fields.get(key)?.as_u64();
+        if count(&record.fields) > count(&newer) {
+            newer.remove(key);
+        }
+    }
+    record.fields.extend(newer);
+}
+
+/// Names what the answer does without.
+fn lacks(record: &mut Record, what: &str) {
+    let missing = record.fields.entry("missing").or_insert_with(|| json!([]));
+    if let Some(list) = missing.as_array_mut() {
+        list.push(what.into());
+    }
+}
+
+/// The page translates titles and descriptions. Only the player has the owner's words.
+fn translated(record: &mut Record, player: &Value) {
+    let own = |key: &str| !str_at(&player["videoDetails"], &format!("/{key}")).is_empty();
+    if !own("title") || !(own("shortDescription") || record.text.is_empty()) {
+        lacks(record, "original text");
+    }
+}
+
+/// Without a limit nobody asks the player. What the feed has not dated has the page's words.
+fn only_listed(videos: &mut [Record]) {
+    for video in videos.iter_mut().filter(|v| v.published_date.is_none()) {
+        translated(video, &Value::Null);
+    }
+}
+
 fn detail(record: &mut Record, player: &Value) {
     let page = &player["microformat"]["playerMicroformatRenderer"];
     let about = &player["videoDetails"];
@@ -217,7 +252,7 @@ fn detail(record: &mut Record, player: &Value) {
     // The channel's own name, where the page gave it, is newer than the player's.
     let name = record.fields.remove("author");
     let name = name.unwrap_or_else(|| about["author"].clone());
-    record.fields.extend(fields([
+    let said = fields([
         ("kind", kind.into()),
         ("author", name),
         ("channel_id", about["channelId"].clone()),
@@ -232,7 +267,8 @@ fn detail(record: &mut Record, player: &Value) {
                 .filter(|s| *s > 0 && !live)
                 .into(),
         ),
-    ]));
+    ]);
+    update(record, said);
 }
 
 fn video(id: &str, data: &Value) -> SondeResult<Record> {
@@ -298,14 +334,29 @@ fn comments_off(page: &Value) -> bool {
         .any(|message| label(&message["text"]).starts_with("Comments are turned off."))
 }
 
-fn engagement(record: &mut Record, count: Option<u64>) {
+/// A video can have a count but no visible comments. The watch response confirms its ID.
+/// Ignore rounded panel labels such as "46K".
+fn panel_count(page: &Value) -> Option<u64> {
+    let panels = find(page, "engagementPanelSectionListRenderer");
+    let panel = panels
+        .iter()
+        .find(|p| p["targetId"] == "engagement-panel-comments-section")?;
+    let header = &panel["header"]["engagementPanelTitleHeaderRenderer"];
+    label(&header["contextualInfo"]).trim().parse().ok()
+}
+
+fn engagement(record: &mut Record, count: Option<u64>, off: bool) {
+    if off {
+        record
+            .fields
+            .insert("comments_disabled".into(), true.into());
+    }
+    let count = if off { Some(0) } else { count };
     record.fields.extend(fields([("comments", count.into())]));
-    let missing: Vec<_> = ["comments", "likes", "channel_id"]
-        .into_iter()
-        .filter(|key| !record.fields.contains_key(*key))
-        .collect();
-    if !missing.is_empty() {
-        record.fields.insert("missing".into(), json!(missing));
+    for key in ["comments", "likes", "channel_id"] {
+        if !record.fields.contains_key(key) {
+            lacks(record, key);
+        }
     }
 }
 
@@ -546,7 +597,9 @@ async fn read_video(
     );
     let page = page?;
     let mut record = video(id, &page)?;
-    detail(&mut record, &player.unwrap_or_default());
+    let player = player.unwrap_or_default();
+    detail(&mut record, &player);
+    translated(&mut record, &player);
     record.text += &chapters(&page);
     match captions {
         Ok(Some(said)) => {
@@ -569,7 +622,7 @@ async fn read_video(
     }
     let (count, comments, end) = comments.unwrap_or_default();
     let off = count.is_none() && comments.is_empty() && comments_off(&page);
-    engagement(&mut record, count.or_else(|| off.then_some(0)));
+    engagement(&mut record, count.or_else(|| panel_count(&page)), off);
     if limit > 0 {
         // The displayed total includes replies and cannot tell us when to stop.
         record.cut = !(end || off);
@@ -724,13 +777,14 @@ async fn all(
 }
 
 /// The newest 15 of a list with exact times, the full description, likes and views.
-fn feed(xml: &str) -> HashMap<String, Record> {
+fn feed(xml: &str) -> Vec<Record> {
     let entries = xml.split("<entry>").skip(1).filter_map(|e| {
         let id = between(e, "<yt:videoId>", "</yt:videoId>")?;
         let count = |tag: &str| between(e, tag, "\"").and_then(number);
         let record = Record {
             title: html::text(between(e, "<title>", "</title>")?),
             url: watch(id),
+            topic: SearchTopic::Post,
             text: html::text(between(e, "<media:description>", "</").unwrap_or_default()),
             published_date: utc(between(e, "<published>", "<")?),
             fields: fields([
@@ -739,32 +793,65 @@ fn feed(xml: &str) -> HashMap<String, Record> {
             ]),
             ..Record::default()
         };
-        Some((record.url.clone(), record))
+        Some(record)
     });
     entries.collect()
 }
 
-async fn newest(list: &str, http: &dyn Fetcher) -> HashMap<String, Record> {
-    let url = link(
-        &format!("{SITE}/feeds/videos.xml"),
-        &[("playlist_id", list)],
-    );
-    match url {
-        Ok(url) => page(http, url)
-            .await
-            .map(|xml| feed(&xml))
-            .unwrap_or_default(),
-        Err(_) => HashMap::new(),
+/// Both feeds are optional. A slow feed must leave time for the player.
+async fn feed_xml(key: &str, id: &str, http: &dyn Fetcher) -> Option<String> {
+    let url = link(&format!("{SITE}/feeds/videos.xml"), &[(key, id)]).ok()?;
+    tokio::time::timeout(Duration::from_millis(1500), page(http, url))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn newest(list: &str, http: &dyn Fetcher) -> Vec<Record> {
+    let xml = feed_xml("playlist_id", list, http)
+        .await
+        .unwrap_or_default();
+    // Another list's feed would bring its videos along.
+    let own = xml.split("<entry>").next();
+    match own.and_then(|head| between(head, "<yt:playlistId>", "<")) {
+        Some(id) if id == list => feed(&xml),
+        _ => Vec::new(),
     }
 }
 
+/// Keep the first request alive if it is merely slow. A retry shares its deadline.
+async fn list_count(id: &str, deadline: Instant, http: &dyn Fetcher) -> Option<u64> {
+    let mut attempts = stream::FuturesUnordered::new();
+    attempts.push(comments(id, 0, http));
+    let halfway = deadline - Duration::from_millis(600);
+    if let Ok(Some(Ok((Some(n), _, _)))) = timeout_at(halfway, attempts.next()).await {
+        return Some(n);
+    }
+    attempts.push(comments(id, 0, http));
+    while let Ok(Some(result)) = timeout_at(deadline, attempts.next()).await {
+        if let Ok((Some(n), _, _)) = result {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// Exact times, likes and lengths for videos of a list, and with `counted` their comments.
-async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
+/// `stale` are addresses of dated videos whose counts are old.
+async fn complete(
+    records: &mut [Record],
+    counted: bool,
+    stale: &HashSet<String>,
+    http: &dyn Fetcher,
+) {
     // A proxy that stalls costs the exact time of the rest, not the whole list.
     let until = Instant::now() + PLAYERS;
     let load = |record: &Record| {
         let id = record.url[watch("").len()..].to_owned();
-        let timed = record.published_date.is_some();
+        let dated = record.published_date.is_some();
+        // What only the feed named still lacks its length.
+        let late = stale.contains(&record.url);
+        let timed = dated && record.fields.contains_key("kind") && !late;
         async move {
             let about = json!({ "videoId": id });
             let details = async {
@@ -772,7 +859,9 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                     return Value::Null;
                 }
                 let player = ask(http, "player", DETAILS, about.clone());
-                timeout_at(until, player)
+                // The page can stand in for the counts, if it is asked in time.
+                let by = if late { until - PLAYERS / 2 } else { until };
+                timeout_at(by, player)
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -783,13 +872,13 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                 if !counted {
                     return None;
                 }
-                let page = timeout_at(deadline, comments(&id, 0, http)).await.ok()?;
-                page.ok()?.0
+                list_count(&id, deadline, http).await
             };
             let (player, mut count) = futures_util::join!(details, count);
-            // The player can refuse the exact time. The page still gives the day.
-            let fallback = !timed && !player["microformat"].is_object();
+            // The player can refuse the exact time and counts. The page still gives the day and these.
+            let fallback = (!dated || late) && !player["microformat"].is_object();
             let mut page = None;
+            let mut off = false;
             if fallback || (counted && count.is_none()) {
                 let watch = ask(http, "next", WATCH, about);
                 let by = if fallback { until } else { deadline };
@@ -798,17 +887,19 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_default();
-                count = count.or_else(|| comments_off(&data).then_some(0));
+                off = count.is_none() && comments_off(&data);
+                count = count.or_else(|| panel_count(&data));
                 if fallback {
                     page = video(&id, &data).ok();
                 }
             }
-            ((player, page), count)
+            ((player, page), count, off)
         }
     };
     let loads: Vec<_> = records.iter().map(load).collect();
     let got: Vec<_> = stream::iter(loads).buffered(AT_ONCE).collect().await;
-    for (record, ((player, page), count)) in records.iter_mut().zip(got) {
+    for (record, ((player, page), count, off)) in records.iter_mut().zip(got) {
+        let dated = record.published_date.is_some();
         if let Some(mut page) = page {
             // The list knows more about these.
             for known in ["kind", "followers"] {
@@ -817,28 +908,70 @@ async fn complete(records: &mut [Record], counted: bool, http: &dyn Fetcher) {
             if page.published_date.is_some() {
                 record.fields.remove("age");
             }
-            record.published_date = page.published_date;
-            record.text = page.text;
-            record.fields.append(&mut page.fields);
+            // The feed's time is exact, its text not translated.
+            if dated {
+                page.fields
+                    .retain(|key, _| matches!(key.as_str(), "likes" | "views"));
+            } else {
+                record.published_date = page.published_date;
+                record.text = page.text;
+            }
+            update(record, page.fields);
         }
-        detail(record, &player);
+        if dated {
+            // The rest is known from the feed.
+            let mut now = Record::default();
+            detail(&mut now, &player);
+            now.fields.retain(|key, _| match key.as_str() {
+                "likes" | "views" | "duration_s" => true,
+                "kind" => !record.fields.contains_key("kind"),
+                _ => false,
+            });
+            update(record, now.fields);
+        } else {
+            detail(record, &player);
+            translated(record, &player);
+        }
         if counted {
-            engagement(record, count);
+            engagement(record, count, off);
+        }
+    }
+}
+
+/// The page of a channel lacks videos depending on the exit, perhaps those its country may not
+/// see. The feed of the same list names them: put them where the feed has them, next to one that
+/// both have. One without views stays out, it may yet premiere. These have no `kind` yet.
+fn fill(videos: &mut Vec<Record>, feed: &[Record]) {
+    let place = |videos: &[Record], f: &Record| videos.iter().position(|v| v.url == f.url);
+    let shared: Vec<_> = feed.iter().filter_map(|f| place(videos, f)).collect();
+    // In another order the feed cannot tell a place.
+    if shared.is_empty() || !shared.is_sorted() {
+        return;
+    }
+    let mut at = shared[0];
+    for video in feed {
+        if let Some(there) = place(videos, video) {
+            at = there + 1;
+        } else if video.fields.get("views").is_some_and(|n| *n != 0) {
+            videos.insert(at, video.clone());
+            at += 1;
         }
     }
 }
 
 /// The channel feed dates the channel itself. Its uploads playlist dates the playlist.
-async fn joined(id: &str, http: &dyn Fetcher) -> Option<String> {
-    let url = link(&format!("{SITE}/feeds/videos.xml"), &[("channel_id", id)]).ok()?;
-    let xml = page(http, url).await.ok()?;
+async fn channel_feed(id: &str, http: &dyn Fetcher) -> Option<(Option<String>, Vec<Record>)> {
+    let xml = feed_xml("channel_id", id, http).await?;
     let header = xml.split("<entry>").next()?;
     // Only the feed header drops the UC prefix. The entries keep it.
     let channel = between(header, "<yt:channelId>", "<")?;
     if channel != id && Some(channel) != id.strip_prefix("UC") {
         return None;
     }
-    utc(between(header, "<published>", "<")?)
+    Some((
+        between(header, "<published>", "<").and_then(utc),
+        feed(&xml),
+    ))
 }
 
 /// The tab that an answer shows, and the ones there are, by the end of their address.
@@ -909,12 +1042,13 @@ async fn read_channel(
         )
     };
     let feed = list(tab);
-    let (data, mut fresh, created) = futures_util::join!(
+    let (data, mut fresh, channel_data) = futures_util::join!(
         show(str_at(found, "/params")),
         newest(&feed, http),
-        joined(id, http)
+        channel_feed(id, http)
     );
     let mut data = data?;
+    let mut listed = tab;
     // A channel without long videos may have shorts or streams.
     let (shown, others) = tabs(&data);
     if shown != Some(tab) {
@@ -927,6 +1061,7 @@ async fn read_channel(
         match other {
             Some((name, params)) => {
                 let feed = list(name);
+                listed = name;
                 let (tab, feed) = futures_util::join!(show(&params), newest(&feed, http));
                 (data, fresh) = (tab?, feed);
             }
@@ -945,22 +1080,63 @@ async fn read_channel(
             None => Value::Null,
         }
     };
+    // Without an answer in time the translated words stay.
+    let own = tokio::time::timeout(
+        Duration::from_millis(1500),
+        ask(http, "browse", OWN_WORDS, json!({ "browseId": id })),
+    );
     let grid = first(&data, "richGridRenderer");
-    let (about, videos) = futures_util::join!(about, all("browse", grid, limit.unwrap_or(0), http));
+    let (about, own, videos) =
+        futures_util::join!(about, own, all("browse", grid, limit.unwrap_or(0), http));
     let (mut videos, cut) = videos?;
+    // Another tab than asked for has another feed. The page puts live and coming streams first,
+    // the feed does not.
+    if listed != "streams" && tabs(&data).0 == Some(listed) {
+        fill(&mut videos, &fresh);
+    }
+    let own = own.ok().and_then(Result::ok).unwrap_or_default();
+    let own = &own["metadata"]["channelMetadataRenderer"];
+    let mut only_translated = false;
+    if let Some(said) = data.pointer_mut("/metadata/channelMetadataRenderer") {
+        for key in ["title", "description"] {
+            let words = str_at(own, &format!("/{key}")).trim();
+            if own["externalId"] == id && !words.is_empty() {
+                said[key] = own[key].clone();
+            } else {
+                only_translated |= said[key].as_str().is_some_and(|w| !w.trim().is_empty());
+            }
+        }
+    }
     let mut out = vec![channel(&data, &about)?];
+    if only_translated {
+        lacks(&mut out[0], "original text");
+    }
     out[0].cut = cut;
     out[0].fields.insert("channel_id".into(), id.into());
+    let (created, recent) = channel_data.unwrap_or_default();
+    fresh.extend(recent);
     if let Some(time) = created {
         out[0].fields.insert("joined".into(), time.into());
     }
+    let mut stale = HashSet::new();
     for video in &mut videos {
-        if let Some(known) = fresh.remove(&video.url) {
+        let views = |r: &Record| r.fields.get("views").and_then(Value::as_u64);
+        let shown = views(video).unwrap_or(0);
+        // Both feeds can have it, one newer than the other.
+        let mut fed = 0;
+        let url = video.url.clone();
+        for known in fresh.iter().filter(|f| f.url == url) {
+            fed = fed.max(views(known).unwrap_or(0));
             video.fields.remove("age");
-            video.fields.extend(known.fields);
+            update(video, known.fields.clone());
             // As its owner wrote it, not translated.
-            (video.title, video.text) = (known.title, known.text);
-            video.published_date = known.published_date;
+            (video.title, video.text) = (known.title.clone(), known.text.clone());
+            video.published_date.clone_from(&known.published_date);
+        }
+        // The feeds lag by hours, which is most of the life of a new video. The page's count is
+        // rounded, but never up. When it is far ahead, the player has to say.
+        if video.published_date.is_some() && shown * 100 > fed * 103 {
+            stale.insert(url);
         }
         video.fields.extend(fields([
             ("author", out[0].title.as_str().into()),
@@ -974,7 +1150,17 @@ async fn read_channel(
     }
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, true, &stale, http).await;
+    } else {
+        only_listed(&mut videos);
+    }
+    let kind = match listed {
+        "shorts" => "short",
+        "streams" => "live",
+        _ => "video",
+    };
+    for video in &mut videos {
+        video.fields.entry("kind").or_insert(kind.into());
     }
     out.extend(videos);
     Ok(out)
@@ -1038,7 +1224,9 @@ async fn read_list(
     };
     if let Some(limit) = limit {
         videos.truncate(limit);
-        complete(&mut videos, true, http).await;
+        complete(&mut videos, true, &HashSet::new(), http).await;
+    } else {
+        only_listed(&mut videos);
     }
     let head = Record {
         title: title.to_owned(),
@@ -1097,7 +1285,7 @@ async fn search(req: &SearchRequest, http: &dyn Fetcher) -> SondeResult<Vec<Reco
             if batch.is_empty() {
                 break;
             }
-            complete(&mut batch, counted, http).await;
+            complete(&mut batch, counted, &HashSet::new(), http).await;
             for row in batch {
                 if let Some(after) = lower {
                     let date = row.published_date.as_deref().unwrap_or_default();

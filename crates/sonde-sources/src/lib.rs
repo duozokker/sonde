@@ -6,6 +6,7 @@
 mod arbeitsagentur;
 mod ats;
 mod bluesky;
+mod by_web;
 mod company;
 pub mod contacts;
 mod email;
@@ -46,11 +47,12 @@ pub use email::email;
 use futures_util::{StreamExt as _, future::join_all, stream};
 use serde_json::{Value, json};
 use sonde_proto::{
-    Citation, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit, SearchRequest,
-    SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, async_trait,
+    Citation, DateTime, EngineFailure, ErrorCode, Fetcher, Record, SearchEngine, SearchHit,
+    SearchRequest, SearchResponse, SearchTopic, SondeError, SondeResult, Source, Url, Utc,
+    async_trait,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -60,8 +62,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The sites of the sources of posts, by source, and what the address of a single post there
-/// contains. Where a source cannot search its site itself, web search looks for these. With a
-/// path it looks below that only, instead of at jobs and profiles too.
+/// contains. Where a source cannot search its site itself, web search looks for these.
 const SITES: [(&str, &[&str], &[&str]); 12] = [
     ("bluesky", &["bsky.app"], &["/post/"]),
     (
@@ -71,17 +72,13 @@ const SITES: [(&str, &[&str], &[&str]); 12] = [
     ),
     ("hackernews", &["news.ycombinator.com"], &["/item"]),
     ("instagram", &["instagram.com"], &["/p/", "/reel/"]),
-    (
-        "linkedin",
-        &["linkedin.com/posts"],
-        &["/posts/", "/feed/update/"],
-    ),
+    ("linkedin", &["linkedin.com"], &["/posts/", "/feed/update/"]),
     ("mastodon", &["mastodon.social"], &["/@"]),
     ("reddit", &["reddit.com"], &["/comments/"]),
     ("telegram", &["t.me"], &["/"]),
     ("threads", &["threads.com", "threads.net"], &["/post/"]),
     ("tiktok", &["tiktok.com"], &["/video/"]),
-    ("x", &["x.com/*/status", "twitter.com"], &["/status/"]),
+    ("x", &["x.com", "twitter.com"], &["/status/"]),
     (
         "youtube",
         &["youtube.com", "youtu.be"],
@@ -188,19 +185,16 @@ impl Sources {
         let mut lists = Vec::new();
         for (name, answer) in join_all(asked).await {
             match answer {
-                Ok((records, true)) => {
-                    response.engines_failed.push(EngineFailure {
+                Ok((records, gaps)) if !gaps.is_empty() => {
+                    let failed = gaps.into_iter().map(|error| EngineFailure {
                         engine: name.to_owned(),
-                        error: SondeError::new(
-                            ErrorCode::LoginRequired,
-                            "found by web search, not by the site's own; there are more",
-                        )
-                        .with_fix("For the newest, scrape a profile, community or hashtag."),
+                        error,
                     });
+                    response.engines_failed.extend(failed);
                     response.engines_used.push(name.to_owned());
                     lists.push((name, records));
                 }
-                Ok((records, false)) => {
+                Ok((records, _)) => {
                     if records.len() < req.max_results && records.iter().any(|r| r.cut) {
                         response.engines_failed.push(EngineFailure {
                             engine: name.to_owned(),
@@ -239,13 +233,13 @@ impl Sources {
         Ok(response)
     }
 
-    /// What the source finds, and whether that came from web search because its site has no
-    /// search for visitors.
+    /// What the source finds, and what is missing if that came from web search because its site
+    /// has no search for visitors.
     async fn ask(
         &self,
         source: &dyn Source,
         req: &SearchRequest,
-    ) -> SondeResult<(Vec<Record>, bool)> {
+    ) -> SondeResult<(Vec<Record>, Vec<SondeError>)> {
         let own = if source.topics().contains(&req.topic) {
             Some(source.find(req, &*self.http).await)
         } else {
@@ -253,63 +247,116 @@ impl Sources {
         };
         match own {
             Some(Ok(records)) if !records.is_empty() || req.topic != SearchTopic::Post => {
-                Ok((records, false))
+                Ok((records, Vec::new()))
             }
             Some(Err(e)) if req.topic != SearchTopic::Post => Err(e),
             // Without a site to look at, the other sources answer.
-            Some(answer) if req.include_domains.is_empty() => answer.map(|r| (r, false)),
-            _ => Ok((self.posts_by_web(source, req).await?, true)),
+            Some(answer) if req.include_domains.is_empty() => answer.map(|r| (r, Vec::new())),
+            _ => self.posts_by_web(source, req).await,
         }
     }
 
     /// Posts that web search knows of, each read from its own page. One that cannot be read
-    /// keeps what the search engine said about it.
+    /// keeps what the search engine said about it. Never all there are, as the first error says;
+    /// another one means that a part of the search failed.
     async fn posts_by_web(
         &self,
         source: &dyn Source,
         req: &SearchRequest,
-    ) -> SondeResult<Vec<Record>> {
-        let (_, sites, marks) = site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
-        let mut ask = SearchRequest::new(&req.query);
-        ask.max_results = SearchTopic::General.max_results();
-        if sites[0].contains('/') {
-            ask.query += &format!(" site:{}", sites[0]);
-        } else {
+    ) -> SondeResult<(Vec<Record>, Vec<SondeError>)> {
+        let (name, sites, marks) =
+            site_of(source).ok_or_else(|| SondeError::internal("no site"))?;
+        let now = Utc::now().timestamp();
+        let known = by_web::questions(name, req, now);
+        let ranked = known.is_some();
+        let asks = known.unwrap_or_else(|| {
+            let mut ask = SearchRequest::new(&req.query);
+            ask.max_results = SearchTopic::General.max_results();
             ask.include_domains = sites.iter().map(|s| (*s).to_owned()).collect();
-        }
-        ask.exclude_domains.clone_from(&req.exclude_domains);
-        ask.time_range = req.time_range;
-        let found = self.web.search(&ask).await?;
-        // Nothing from one engine while others are blocked does not mean that there is nothing.
-        if let ([], Some(blocked)) = (&found.results[..], found.engines_failed.first()) {
-            return Err(blocked.error.clone());
-        }
-        let hits = found.results.into_iter();
-        let posts = hits.filter_map(|hit| {
-            let url = Url::parse(&hit.url).ok()?;
-            let post = marks.iter().any(|m| url.path().contains(m)) && source.reads(&url);
-            post.then_some((url, hit))
+            ask.exclude_domains.clone_from(&req.exclude_domains);
+            ask.time_range = req.time_range;
+            vec![ask]
         });
+        let mut lists = Vec::new();
+        let mut refused = None;
+        let mut answers = join_all(asks.iter().map(|ask| self.web.search(ask))).await;
+        let open = asks.iter().zip(&answers).enumerate();
+        let open = open.filter_map(|(i, (ask, answer))| Some((i, by_web::again(ask, answer)?)));
+        let open: Vec<_> = open.filter(|_| ranked).collect();
+        if open.len() <= by_web::AGAIN {
+            let more = join_all(open.iter().map(|(_, ask)| self.web.search(ask))).await;
+            for ((i, _), more) in open.into_iter().zip(more) {
+                if more.is_ok()
+                    && let Ok(first) = std::mem::replace(&mut answers[i], more)
+                {
+                    lists.push(first.results);
+                }
+            }
+        }
+        for (ask, answer) in asks.iter().zip(answers) {
+            match answer {
+                Ok(found) => {
+                    // Google knows the posts of these sites. With its answer it does not matter
+                    // who else was blocked. Of other sites, one engine's nothing is no proof.
+                    if !(ranked && by_web::from_google(&found)) {
+                        let failed = found.engines_failed.into_iter().next();
+                        refused = refused.or(failed.map(|f| f.error));
+                    }
+                    lists.push(found.results);
+                }
+                // An index of its own adds what it can. A missing part of the time does matter.
+                Err(_) if by_web::is_extra(ask) => {}
+                Err(error) => refused = refused.or(Some(error)),
+            }
+        }
+        for hits in &mut lists {
+            hits.retain(|hit| {
+                Url::parse(&hit.url).is_ok_and(|url| {
+                    marks.iter().any(|m| url.path().contains(m)) && source.reads(&url)
+                })
+            });
+        }
+        let mut posts = by_web::candidates(lists, req, now);
+        // The rest fits even less.
+        posts.truncate(req.max_results.saturating_mul(3));
         let read = |(url, hit): (Url, SearchHit)| async move {
-            let read = timeout(READING, source.read(&url, None, &*self.http)).await;
-            let snippet = Record {
-                topic: SearchTopic::Post,
-                title: hit.title,
-                url: hit.url,
-                text: hit.snippet,
-                published_date: hit.published_date,
-                ..Record::default()
-            };
+            // The post alone, not what others say about it.
+            let read = source.read(&url, ranked.then_some(0), &*self.http);
+            let read = timeout(READING, read).await;
             match read {
-                Ok(Ok(records)) => records.into_iter().next(),
+                Ok(Ok(records)) => {
+                    let post = records.into_iter().next()?;
+                    Some(by_web::whole(Some(post), hit, &url))
+                }
                 Ok(Err(e)) if e.code == ErrorCode::NotFound => None,
-                _ => Some(snippet),
+                _ => Some(by_web::whole(None, hit, &url)),
             }
         };
         let posts = stream::iter(posts).map(read).buffered(READERS);
-        let posts = posts.filter_map(|r| async { r.filter(|r| r.topic == SearchTopic::Post) });
-        let posts = posts.take(req.max_results).collect().await;
-        source.follow(req, posts, &*self.http).await
+        let fits = |found: &by_web::Found| {
+            found.0.topic == SearchTopic::Post
+                && is_new_enough(&found.0, req)
+                && (!ranked || by_web::fits(found, req))
+        };
+        let posts = posts.filter_map(|found| async { found.filter(fits) });
+        let posts = posts.map(|(post, _)| post).take(req.max_results);
+        let mut posts: Vec<_> = posts.collect().await;
+        let mut gaps = vec![
+            SondeError::new(
+                ErrorCode::LoginRequired,
+                "found by web search, not by the site's own; there are more",
+            )
+            .with_fix("For the newest, scrape a profile, community or hashtag."),
+        ];
+        match refused {
+            // What was not asked may have some.
+            Some(error) if posts.is_empty() => return Err(error),
+            refused => gaps.extend(refused.filter(|_| ranked)),
+        }
+        if ranked {
+            by_web::in_order(&mut posts, req);
+        }
+        Ok((source.follow(req, posts, &*self.http).await?, gaps))
     }
 }
 
@@ -394,15 +441,41 @@ fn wanted(source: &dyn Source, req: &SearchRequest) -> bool {
     named && here && !asked(&req.exclude_domains)
 }
 
-/// Whether a post is as new as was asked for. One without a date may be.
+/// The moment of a date. A day counts from its start, as nothing else is known.
+fn began(date: &str) -> Option<DateTime<Utc>> {
+    let start = match date.len() {
+        10 => format!("{date}T00:00:00Z"),
+        _ => date.to_owned(),
+    };
+    let start = DateTime::parse_from_rfc3339(&start).ok()?;
+    Some(start.to_utc())
+}
+
+/// Whether a post is as new as was asked for. After an exact time only one that proves it, in
+/// a range also one without a date.
 fn is_new_enough(record: &Record, req: &SearchRequest) -> bool {
+    let date = record.published_date.as_deref();
+    if let Some(after) = req.published_after
+        && date.and_then(began).is_none_or(|time| time < after)
+    {
+        return false;
+    }
     let oldest = req.time_range.and_then(web::since);
-    !matches!((&oldest, &record.published_date), (Some(oldest), Some(date)) if date < oldest)
+    date.zip(oldest)
+        .is_none_or(|(date, oldest)| *date >= *oldest)
 }
 
 /// What two sources call the same thing by: its URL, a firm also by its name and postal code,
 /// and a place by its phone number, whatever way the country code is written.
 fn keys(record: &Record) -> Vec<String> {
+    std::iter::once(record.url.clone())
+        .chain(phone(record))
+        .chain(firm(record))
+        .collect()
+}
+
+/// The last nine digits of a place's number.
+fn phone(record: &Record) -> Option<String> {
     let phone = record.fields.get("phone").and_then(|p| p.as_str());
     let phone = phone.filter(|_| record.topic == SearchTopic::Place);
     let digits: Vec<_> = phone
@@ -411,16 +484,22 @@ fn keys(record: &Record) -> Vec<String> {
         .rev()
         .filter(char::is_ascii_digit)
         .collect();
-    let phone = digits.get(..9).map(String::from_iter);
-    std::iter::once(record.url.clone())
-        .chain(phone)
-        .chain(firm(record))
-        .collect()
+    digits.get(..9).map(String::from_iter)
 }
 
 /// Takes the best of each source in turn. The same thing twice becomes one hit that keeps
 /// the first value of every field, and lists the other URLs in `also_at`.
 fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
+    // A number that one source gives for several places is the hotline of a chain.
+    let mut hotlines = HashSet::new();
+    for (_, records) in &lists {
+        let mut places = HashMap::new();
+        for (phone, record) in records.iter().filter_map(|r| Some((phone(r)?, r))) {
+            if *places.entry(phone.clone()).or_insert(&record.url) != &record.url {
+                hotlines.insert(phone);
+            }
+        }
+    }
     let mut ranked: Vec<_> = lists
         .into_iter()
         .flat_map(|(name, records)| (1u32..).zip(records).map(move |(rank, r)| (rank, name, r)))
@@ -433,7 +512,8 @@ fn merged(lists: Vec<(&'static str, Vec<Record>)>) -> Vec<SearchHit> {
             engine: name.to_owned(),
             rank,
         };
-        let keys = keys(&record);
+        let mut keys = keys(&record);
+        keys.retain(|k| !hotlines.contains(k));
         let same = keys.iter().find_map(|k| known.get(k)).copied();
         known.extend(keys.into_iter().map(|k| (k, same.unwrap_or(hits.len()))));
         if let Some(i) = same {

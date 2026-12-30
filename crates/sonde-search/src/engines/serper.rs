@@ -97,6 +97,7 @@ impl SearchEngine for SerperApiEngine {
         request.body = Some(payload(req)?.into());
         request.headers.push("Content-Type", "application/json");
         request.headers.push("X-API-KEY", self.key.expose());
+        request.by_key = true;
         self.client.run(req, request, parse).await.map_err(|e| {
             if matches!(e.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) {
                 e.with_fix("Check SONDE_SERPER_API_KEY and its remaining credits.")
@@ -111,6 +112,7 @@ impl SearchEngine for SerperApiEngine {
 mod tests {
     use super::*;
     use crate::testing::{MockFetcher, reply};
+    use sonde_proto::EgressTrust;
 
     const RESULTS: &str = include_str!("../../fixtures/serper.json");
 
@@ -129,6 +131,7 @@ mod tests {
         let sent = &mock.requests()[0];
         assert_eq!(sent.headers.get("x-api-key"), Some("sk-serper"));
         assert_eq!(sent.max_redirects, 0);
+        assert_eq!((sent.by_key, sent.trust), (true, EgressTrust::Untrusted));
         let body: serde_json::Value =
             serde_json::from_str(sent.body.as_ref().unwrap().expose()).unwrap();
         assert_eq!(body["q"], "tokio \"runtime\" -site:reddit.com");

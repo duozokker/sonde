@@ -108,6 +108,8 @@ pub async fn site(handler: Handler) -> SocketAddr {
                 let (extra, body) = handler(path, &request);
                 let status = if extra.contains("location:") {
                     "302 Found"
+                } else if extra.contains("retry-after:") {
+                    "429 Too Many Requests"
                 } else {
                     "200 OK"
                 };

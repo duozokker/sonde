@@ -11,6 +11,7 @@ mod serper;
 mod startpage;
 pub(crate) mod tonline;
 mod wikipedia;
+mod yahoo;
 
 pub use arxiv::ArxivEngine;
 pub use bing::BingHtmlEngine;
@@ -23,6 +24,7 @@ pub use serper::SerperApiEngine;
 pub use startpage::StartpageHtmlEngine;
 pub use tonline::TonlineEngine;
 pub use wikipedia::WikipediaEngine;
+pub use yahoo::YahooHtmlEngine;
 
 use crate::{
     canonical::{DomainFilter, canonicalize_url, clean_url},
@@ -34,7 +36,7 @@ use scraper::Selector;
 use serde::de::DeserializeOwned;
 use sonde_proto::{
     BrowserProfile, Bytes, ChallengeKind, Citation, ErrorCode, FetchRequest, FetchResponse,
-    Fetcher, SearchHit, SearchRequest, SearchResponse, SondeError, SondeResult, Url,
+    Fetcher, SearchHit, SearchRequest, SearchResponse, SondeError, SondeResult, TimeRange, Url,
 };
 use std::{
     collections::HashSet,
@@ -227,21 +229,27 @@ impl Client {
                 .get(name)
                 .and_then(|v| v.trim().parse::<i64>().ok())
         };
-        let quota_spent = number("x-ratelimit-remaining") == Some(0);
         let status = resp.status;
-        if status == 429 || (status == 403 && quota_spent) {
-            let wait_s = number("retry-after").or_else(|| {
-                let reset = number("x-ratelimit-reset").filter(|_| quota_spent)?;
-                Some(reset.saturating_sub(chrono::Utc::now().timestamp()))
+        let wait = if status == 429 {
+            Some(sonde_proto::pause_after_429(&resp.headers))
+        } else if status == 403 && number("x-ratelimit-remaining") == Some(0) {
+            // How GitHub says that the quota is used up.
+            let left = number("x-ratelimit-reset").map(|at| {
+                let left = at.saturating_sub(chrono::Utc::now().timestamp());
+                Duration::from_secs(left.try_into().unwrap_or(0))
             });
-            let error = SondeError::new(
-                ErrorCode::RateLimited,
-                format!("{} is rate limiting", self.engine),
-            );
-            return match wait_s.and_then(|s| u64::try_from(s).ok()) {
-                Some(s) => error.with_retry_after_ms(s.saturating_mul(1000)),
-                None => error,
-            };
+            Some(
+                sonde_proto::retry_after(&resp.headers)
+                    .or(left)
+                    .unwrap_or_else(|| sonde_proto::pause_after_429(&resp.headers)),
+            )
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
+            let mut error = SondeError::slow_down(wait);
+            error.message = format!("{} is rate limiting", self.engine);
+            return error;
         }
         if resp.challenge.is_blocked() && resp.challenge.kind != ChallengeKind::EmptySpaShell {
             return resp.challenge.to_error();
@@ -348,6 +356,43 @@ fn query_with_sites(req: &SearchRequest, max_chars: usize) -> SondeResult<String
     Ok(query)
 }
 
+/// The same for engines that pass a question on to Google and refuse an address that sends
+/// `site:` twice: a domain in quotes finds its pages too, since Google shows the address with
+/// every result. Others that come along are dropped later, as are excluded domains.
+fn query_with_quoted_sites(req: &SearchRequest, max_chars: usize) -> SondeResult<String> {
+    let filter = DomainFilter::new(&req.include_domains, &[])?;
+    let mut query: String = req.query.chars().take(max_chars).collect();
+    let mut sites = String::new();
+    for domain in filter.include() {
+        let or = if sites.is_empty() { "" } else { " OR " };
+        let part = format!("{or}\"{domain}\"");
+        // Three more for the space and the parentheses.
+        if query.chars().count() + sites.len() + part.len() + 3 > max_chars {
+            break;
+        }
+        sites.push_str(&part);
+    }
+    if sites.contains(" OR ") {
+        query.push_str(&format!(" ({sites})"));
+    } else if !sites.is_empty() {
+        query.push_str(&format!(" {sites}"));
+    }
+    Ok(query)
+}
+
+/// The first day that `published_after` or `time_range` allows, for engines that take a date.
+fn after(req: &SearchRequest) -> Option<chrono::NaiveDate> {
+    let days = req.time_range.map(|range| match range {
+        TimeRange::Day => 1,
+        TimeRange::Week => 7,
+        TimeRange::Month => 31,
+        TimeRange::Year => 366,
+    });
+    let range = days.map(|days| chrono::Utc::now() - chrono::Duration::days(days));
+    let first = range.max(req.published_after)?;
+    Some(first.date_naive())
+}
+
 fn static_url(url: &str) -> Url {
     Url::parse(url).expect("static URL")
 }
@@ -356,6 +401,26 @@ fn static_url(url: &str) -> Url {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_429_says_how_long_to_wait() {
+        let client = Client::new("some", crate::testing::MockFetcher::new().shared());
+        let wait = |headers: &[(&str, &str)]| {
+            let mut resp = crate::testing::reply(429, "");
+            resp.headers = headers.iter().copied().collect();
+            let error = client.status_error(&resp);
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            error.retry_after_ms.unwrap()
+        };
+        assert_eq!(wait(&[]), 60_000);
+        assert_eq!(
+            wait(&[("Retry-After", "soon"), ("Retry-After", "7")]),
+            7_000
+        );
+        assert_eq!(wait(&[("Retry-After", "86400")]), 3_600_000);
+        let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(90)).to_rfc2822();
+        assert!((80_000..=90_000).contains(&wait(&[("Retry-After", &date)])));
+    }
 
     #[tokio::test]
     async fn only_large_answers_leave_the_async_worker() {
@@ -385,8 +450,13 @@ mod tests {
             query_with_sites(&req, 400).unwrap(),
             "tokio (site:docs.rs OR site:tokio.rs) -site:old.docs.rs"
         );
+        assert_eq!(
+            query_with_quoted_sites(&req, 400).unwrap(),
+            r#"tokio ("docs.rs" OR "tokio.rs")"#
+        );
         req.include_domains = vec!["a.com OR site:evil.com".into()];
         assert!(query_with_sites(&req, 400).is_err());
+        assert!(query_with_quoted_sites(&req, 400).is_err());
     }
 
     proptest! {
@@ -398,6 +468,7 @@ mod tests {
             req.exclude_domains = sites.iter().map(|s| format!("x{s}")).collect();
             req.include_domains = sites;
             prop_assert!(query_with_sites(&req, max).unwrap().chars().count() <= max);
+            prop_assert!(query_with_quoted_sites(&req, max).unwrap().chars().count() <= max);
         }
     }
 }

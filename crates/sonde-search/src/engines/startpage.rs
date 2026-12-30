@@ -1,5 +1,5 @@
 use super::{
-    Client, RawHit, dated, page_request, query_with_sites, selector, static_url, unreadable,
+    Client, RawHit, dated, page_request, query_with_quoted_sites, selector, static_url, unreadable,
 };
 use crate::text::Language;
 use scraper::{Html, Selector};
@@ -69,7 +69,7 @@ impl SearchEngine for StartpageHtmlEngine {
         {
             let mut query = url.query_pairs_mut();
             query
-                .append_pair("query", &query_with_sites(req, MAX_QUERY_CHARS)?)
+                .append_pair("query", &query_with_quoted_sites(req, MAX_QUERY_CHARS)?)
                 .append_pair("cat", "web");
             if Language::detect(&req.query) == Language::German {
                 query.append_pair("language", "deutsch");

@@ -100,6 +100,7 @@ impl SearchEngine for BraveApiEngine {
         request
             .headers
             .push("X-Subscription-Token", self.key.expose());
+        request.by_key = true;
         self.client.run(req, request, parse).await.map_err(|e| {
             if matches!(e.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) {
                 e.with_fix("Check SONDE_BRAVE_API_KEY.")
@@ -114,6 +115,7 @@ impl SearchEngine for BraveApiEngine {
 mod tests {
     use super::*;
     use crate::testing::{MockFetcher, reply};
+    use sonde_proto::EgressTrust;
 
     const WEB: &str = include_str!("../../fixtures/brave.json");
     const NEWS: &str = r#"{"type":"news","results":[{"title":"Rust 2.0","url":"https://news.com/r",
@@ -138,6 +140,7 @@ mod tests {
         let sent = &mock.requests()[0];
         assert_eq!(sent.headers.get("x-subscription-token"), Some("sk-brave"));
         assert_eq!(sent.max_redirects, 0, "the key must not follow redirects");
+        assert_eq!((sent.by_key, sent.trust), (true, EgressTrust::Untrusted));
         assert!(sent.url.as_str().contains("freshness=py"));
         assert!(!format!("{engine:?} {sent:?}").contains("sk-brave"));
     }

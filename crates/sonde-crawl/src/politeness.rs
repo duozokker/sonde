@@ -51,19 +51,12 @@ impl HostLimiter {
             let slot = slots.take().await;
             let now = Instant::now();
             let mut next = self.next.entry(host.to_owned()).or_insert(now);
-            // Meanwhile another request may have gone first, or the host asked for a pause.
+            // Meanwhile another request may have gone first.
             if *next <= now {
                 *next = now + delay;
                 return slot;
             }
         }
-    }
-
-    /// Hold back all requests to `host`, e.g. after a 429.
-    pub fn penalize(&self, host: &str, pause: Duration) {
-        let until = Instant::now() + pause;
-        let mut slot = self.next.entry(host.to_owned()).or_insert(until);
-        *slot = (*slot).max(until);
     }
 }
 

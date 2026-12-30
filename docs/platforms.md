@@ -43,6 +43,8 @@ Germany. Of the four profiles, two are for adults only and ask visitors to log i
 one has no embed page to tell its number of posts. 37 posts were compared with
 another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
 Likes are missing where the account hides them.
+A post that several accounts published together stands in the list of each, under the name of one.
+`with` has the profile URLs of the others, as Instagram names them for that post.
 The time for 10 posts is from before 12 more were read to find the newest.
 
 Instagram, TikTok and Threads were read twice, half an hour apart, with the same result, and
@@ -81,10 +83,44 @@ A company address that does not exist answers with the error
 `sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that
 Google hands out works: the address bar, the share button, `cid=` and `place_id:`. Add
 `sort=lowest`, `sort=highest` or `sort=relevant` to the address for another order, for example
-`https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 50 every
+`https://www.google.com/maps?cid=10222232094831998944&sort=lowest`. Up to 200 are read, 60 every
 4 s, and none comes twice. A line below the text says when Google has more than came. Trustpilot
 shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it needs Chromium,
 because a script challenge guards everything else.
+
+Google's newest list has gaps: reviews 20 to 130 minutes old can be missing between those shown, and
+most are filled in later. On 30 December 2026 this was so in the first 10 reviews of 8 of 39 places,
+nothing in the answer shows it, and asking again at once mostly gives the same list. To miss
+nothing, read again later and compare the last 24 hours, not only up to the first known review. In
+14 lists by `highest` and `lowest` no gap was found.
+
+`stars=3` lists only the reviews with three stars, by date. Google sorts by stars but does not
+filter, so Sonde reads the newest 60 and enters the list by rating where the three stars begin. When
+the newest hold too few it reads about 180 more, which takes 8 s in all. Reviews below those were
+ranked high by Google, and newer ones with three stars may be missing between them: `reviews_since`
+in the place gives the time from which on the list has no gap but those of Google above, and is not
+there when it has no other at all. With `sort=lowest` or `highest` only the list by rating is read.
+`reviews_read` in the place says how many Sonde looked through. Fewer than asked for, without the
+line that Google has more, are all there are.
+
+## Places
+
+`sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and
+then searches there. Without a town Google looks around the server. What it finds nothing for, it
+likes to answer with something else: it drops the words that no place has, or corrects an invented
+town into a real one. Sonde then returns an empty list. It cannot tell when Google drops a word
+without saying so, as in "Qxzvrblk Cafe" in Berlin, which lists cafés in Berlin.
+
+A place has `place_id`, and `closed` when it is shut, `permanently` or `temporarily`. Name and
+address are in English spelling, and where people write with other letters `local_name` and
+`local_address` have what the sign says. `hours` are those of the next seven days, holidays
+included, from Monday on. `special_hours` names those holidays with date, hours, and whether the
+place has `confirmed` them.
+
+A link with only a name, like `/maps/place/Starbucks/@47.61,-122.34,17z`, gives the branch of that
+name nearest to the middle of its map. An address after the name must be that of the place. When no
+branch fits, or several do and the link has no map, Sonde lets the page itself answer instead of
+choosing one.
 
 ## Posts of an X account
 
@@ -129,9 +165,26 @@ queries, a third of them technical and a third German:
 Instagram and TikTok were tested later, with 6 queries. X, LinkedIn, Facebook and Reddit show
 visitors no search. When you name one of them, or one that finds nothing itself, Sonde asks web
 search for its posts and then reads each from the platform, so they come back with text and author
-like any other. Such a list is never complete, favours older and popular posts, and the answer says
-so. It depends on the search engines: a server they block finds little without a proxy or a search
-key.
+like any other.
+
+For X, LinkedIn and Reddit it cuts the time asked for into up to ten parts and asks for each,
+because every part brings results of its own. It leaves out posts that lack more than about a
+third of your words, or a phrase you put in quotes, so words of the subject find more than a whole
+sentence. X is also looked up on Yahoo, which knows posts that are only hours old, and LinkedIn on
+Parallel if you set `SONDE_PARALLEL_SEARCH`. `newest_first` and `published_after` work here too.
+
+Such a list is never complete, and the answer says so. It depends on the search engines, at about
+twelve requests a search: a server they block finds little without a proxy or a search key. When
+Google's results are blocked and no other engine finds a post, you get the error, not an empty list.
+When posts were found although a part of the search failed, `engines_failed` has that error too,
+next to the `login_required` that every such list carries.
+
+X lets a visitor read about 500 posts in 15 minutes, which is some 20 to 25 searches for 25 posts.
+After that posts come from its embed page: without counts, and long ones cut. `missing` names both.
+
+A post that could not be read keeps the excerpt of the result page, and `missing` names `text`.
+`published_after` leaves out what does not prove that it is newer: posts without a date, and those
+of the same day whose hour is unknown.
 
 ## YouTube dates and counts
 
@@ -141,8 +194,12 @@ to `/api/search`. The cutoff is inclusive. With `time_range` too, the later cuto
 Sonde sorts the last hour, day and requested range by time. YouTube ranks by popularity
 and may omit recent uploads.
 Basic search skips the extra request for each comment count. Advanced search, video pages and
-channel lists with a limit report zero when the page says comments are off. The `missing`
-list names unknown totals and absent channel IDs. When comments were requested,
+channel lists with a limit report zero and `comments_disabled: true` when the page says
+comments are off. Lists retry a missing total once within the same time budget. Sonde also
+checks the comment panel for an exact count, ignoring rounded labels such as 46K.
+The `missing` list names unknown totals and absent channel IDs, and `original text` where YouTube
+gave a title or description only in its own translation. Views and likes come from several places
+of different age; Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
 Channel profiles include `channel_id`, the original `description` and the creation date
@@ -171,9 +228,9 @@ signed in, or hand a session to a person who signs in. `refused` means that the 
 away the address of the server.
 
 Needs a login: X search, hashtags and more than three replies, LinkedIn search for people,
-private profiles everywhere, some public Threads profiles, the latest posts of an Instagram
-hashtag, Facebook groups and older posts. TikTok lists the latest videos of a hashtag only
-after a captcha.
+private profiles everywhere (an account of TikTok, Instagram or X has the field `private`),
+some public Threads profiles, the latest posts of an Instagram hashtag, Facebook groups and
+older posts. TikTok lists the latest videos of a hashtag only after a captcha.
 
 ## When Instagram refuses
 

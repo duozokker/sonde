@@ -12,9 +12,8 @@ mod dns;
 mod error;
 mod fetcher;
 mod headers;
-mod retry_after;
+mod rest;
 
 pub use captcha::{TWOCAPTCHA_BASE_URL, TwoCaptchaSolver, TwoCaptchaTiming};
 pub use challenge::classify;
 pub use fetcher::WreqFetcher;
-pub use retry_after::{MAX_RETRY_AFTER, parse_retry_after, retry_after};

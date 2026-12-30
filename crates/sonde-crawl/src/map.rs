@@ -205,6 +205,9 @@ pub(crate) async fn run(
         }
         truncated = true;
     }
+    if req.sitemap_only && found.links.is_empty() && truncated {
+        pipeline.fetcher.may_ask(&req.url)?;
+    }
 
     let mut links = rank(found.links.into_values().collect(), &words);
     truncated |= links.len() > limit;
