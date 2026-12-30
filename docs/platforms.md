@@ -90,6 +90,9 @@ A repost has the text and counts of the post it shares, with `original_author` a
 X does not name that post to visitors, so Sonde asks the embed for it, which takes two more
 requests. When the embed does not answer, likes, comments and views are left out.
 
+`not_found` means that X itself has no such account or post. Suspended, age-restricted and
+protected ones are there: Sonde does not call them missing, and has no text of them.
+
 ## Search posts
 
 `sonde search "sourdough starter" --topic post` asks these sources at once. Tested with 12
