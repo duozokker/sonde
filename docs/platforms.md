@@ -14,8 +14,8 @@ refused the direct request, or where the last column says so.
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
 | X | profile | Biography, exact followers and posts, kind of badge (`Government`, `Business`, `Blue`), the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
-| LinkedIn | person | Role, employers, education, followers, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
-| LinkedIn | post | Text, author, time, likes, media, up to about 10 comments | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
+| LinkedIn | person | Role, employers, education, followers, connections up to 500, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
+| LinkedIn | post | Text, author, time, likes, reposts, media, up to about 10 comments with their replies counted | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
 | Instagram | profile | Biography, website, category, whether it is a business, followers, following, number of posts, 6 posts, or as many as `--max-items` says, newest first | 36 of 40 | not needed | 1.1 s, 1.4 s for 10 posts | Public JSON of its pages |
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 38 of 38 | not needed | 0.7 s | Public JSON of its pages |
 | Instagram | hashtag | The newest posts of up to 36 accounts behind its popular reels, half of them from the last two days. No list of the latest of everybody | 34 of 39 | not needed | 4.3 s | Public JSON of its pages |
@@ -63,8 +63,20 @@ in about a minute. The pages are in [bench/platforms/pages.txt](../bench/platfor
 ## LinkedIn posts
 
 A post that quotes another is a `post`, with the quoted one in its text. A `repost` was passed on
-without a word. How often a post was reposted stays unknown: LinkedIn shows it to few visitors, in
-2 of 42 reads on 29 December 2026. A company address that does not exist answers with the error
+without a word. LinkedIn shows the numbers of the original beside it, so they are `original_likes`,
+`original_comments` and `original_shares`, and `missing` names its own. `original_url`,
+`original_author` and `original_published_date` tell which one it was, where LinkedIn does. The list
+of a person does not tell when they passed it on, so there `published_date` is missing too.
+
+LinkedIn draws a post in one of two designs, and only the rarer one, which about 1 new visitor in 7
+gets, says how often the post was reposted and how many replies a comment has. The anonymous cookie
+of the visitor decides, so Sonde keeps one visitor of each kind and asks as both. The first post
+after a start takes some seconds longer for that. For about 3 posts in 100 the rarer design shows
+nothing; then `missing` names `shares`. In a list only `--max-items` brings the reposts, because
+each post is a page of about 120 KB. Visitors see at most 10 comments, on small threads often fewer
+than the post counts.
+
+A company address that does not exist answers with the error
 `not_found`, and the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 
 ## Reviews

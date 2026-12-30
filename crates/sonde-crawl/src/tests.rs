@@ -442,6 +442,26 @@ async fn a_source_reads_what_the_browser_got() {
 }
 
 #[tokio::test]
+async fn a_site_that_refuses_its_source_is_not_asked_in_another_way() {
+    let page = "https://www.linkedin.com/company/example";
+    let company = "https://www.linkedin.com/organization-guest/company/example";
+    let school = "https://www.linkedin.com/organization-guest/school/example";
+    // The fetcher answers for a site that it leaves alone after a 429.
+    let web = Web::new([(company, status(429)), (page, reply("resting"))]);
+    let chromium = Chromium::new(Ok("rendered"));
+    let sources = sonde_sources::Sources::new(web.clone(), MockRuntime::default().search());
+    let c = builder(&web)
+        .browser(chromium.clone())
+        .sources(Arc::new(sources))
+        .build()
+        .unwrap();
+    let error = c.scrape(ScrapeRequest::new(url(page))).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    let asked = [company, school, page].map(|at| web.count(at));
+    assert_eq!((asked, chromium.renders()), ([1, 0, 1], 0));
+}
+
+#[tokio::test]
 async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     let web = Web::new([
         ("https://a.test/", reply("plain")),
