@@ -2,8 +2,8 @@
 
 use serde_json::{Map, Value};
 use sonde_proto::{
-    BrowserProfile, DateTime, ErrorCode, FetchRequest, FetchResponse, Fetcher, SearchRequest,
-    SondeError, SondeResult, TimeRange, Url, Utc,
+    BrowserProfile, DateTime, ErrorCode, FetchRequest, FetchResponse, Fetcher, Record,
+    SearchRequest, SondeError, SondeResult, TimeRange, Url, Utc,
 };
 
 pub(crate) fn url(text: &str) -> SondeResult<Url> {
@@ -61,6 +61,15 @@ pub(crate) fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, V
     let said = |v: &Value| !v.is_null() && v != "" && v.as_array().is_none_or(|a| !a.is_empty());
     let kept = pairs.into_iter().filter(|(_, v)| said(v));
     kept.map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+/// Names what the platform did not show.
+pub(crate) fn lacks(record: &mut Record, what: &[&str]) {
+    let missing = record.fields.entry("missing");
+    let missing = missing.or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(all) = missing.as_array_mut() {
+        all.extend(what.iter().map(|&w| w.into()));
+    }
 }
 
 /// The string at a JSON pointer, or "".

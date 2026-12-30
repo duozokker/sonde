@@ -90,14 +90,18 @@ fn video(item: &Value) -> Option<Record> {
         return None;
     }
     let text = caption(item);
-    let images = item["imagePost"]["images"].as_array();
-    let images: Vec<_> = images
+    let shown = item["imagePost"]["images"].as_array();
+    let images: Vec<_> = shown
         .into_iter()
         .flatten()
         .map(|i| str_at(i, "/imageURL/urlList/0"))
         .filter(|url| !url.is_empty())
         .map(|url| json!({ "type": "image", "url": url }))
         .collect();
+    // One without its address would be gone without a word, and photos are never none.
+    let unread = images.len() < shown.map_or(0, Vec::len)
+        || images.is_empty() && item["imagePost"].is_object();
+    let missing = unread.then(|| json!(["media"]));
     let (kind, part) = match item["imagePost"].is_object() {
         true => ("post", "photo"),
         false => ("video", "video"),
@@ -128,6 +132,7 @@ fn video(item: &Value) -> Option<Record> {
             ("lang", lang.into()),
             ("duration_s", seconds.into()),
             ("media", images.into()),
+            ("missing", missing.into()),
         ]),
         ..Record::default()
     })
@@ -293,8 +298,14 @@ async fn load(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Val
 
 /// The words of WebVTT subtitles.
 fn spoken(vtt: &str) -> String {
-    let lines = vtt.lines().skip(1).map(str::trim);
-    let words = lines.filter(|l| !l.is_empty() && !l.contains("-->"));
+    // Only what follows a time is spoken, up to the next empty line.
+    let mut timed = false;
+    let words = vtt.lines().filter(|line| {
+        let time = line.contains("-->");
+        timed = time || timed && !line.is_empty();
+        timed && !time
+    });
+    let words = words.map(str::trim).filter(|line| !line.is_empty());
     words.collect::<Vec<_>>().join(" ")
 }
 
@@ -315,11 +326,24 @@ async fn watch(http: &dyn Fetcher, url: Url, id: Option<&str>) -> SondeResult<Re
     let mut record = video(&item).ok_or_else(|| upstream("the video names no author"))?;
     if let Some((language, url)) = captions(&item) {
         match page(http, url).await {
-            Ok(vtt) => {
-                record.text += &format!("\n\n## Transcript\n\n{}", spoken(&vtt));
-                record.fields.insert("transcript".into(), language.into());
+            Ok(vtt)
+                if vtt.trim_start_matches('\u{feff}').split_whitespace().next()
+                    != Some("WEBVTT") =>
+            {
+                web::lacks(&mut record, &["transcript"]);
             }
-            Err(e) => tracing::debug!(code = %e.code, "no transcript"),
+            Ok(vtt) => {
+                let words = spoken(&vtt);
+                // Captions without a word are whole: nobody speaks.
+                if !words.is_empty() {
+                    record.text += &format!("\n\n## Transcript\n\n{words}");
+                    record.fields.insert("transcript".into(), language.into());
+                }
+            }
+            Err(e) => {
+                tracing::debug!(code = %e.code, "no transcript");
+                web::lacks(&mut record, &["transcript"]);
+            }
         }
     }
     Ok(record)
@@ -442,7 +466,7 @@ async fn thread(
     let incomplete = wanted > 0 && (asked.is_err() || short);
     record.cut = incomplete || said.len() > wanted || (wanted > 0 && count > Some(wanted as u64));
     if incomplete {
-        record.fields.insert("missing".into(), json!(["comments"]));
+        web::lacks(&mut record, &["comments"]);
     }
     let said: Vec<_> = said
         .iter()
@@ -611,14 +635,21 @@ mod tests {
 
     #[test]
     fn photos_are_posts() {
-        let item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
+        let mut item = json!({ "id": "71", "desc": "One", "createTime": 1_564_234_358,
             "author": { "uniqueId": "ada" }, "textLanguage": "un",
             "imagePost": { "images": [{ "imageURL": { "urlList": ["https://a.example/1.jpg"] } }] } });
         let got = video(&item).unwrap();
         assert_eq!(got.url, "https://www.tiktok.com/@ada/photo/71");
         assert_eq!(got.fields["kind"], "post");
         assert_eq!(got.fields["media"][0]["type"], "image");
-        assert!(!got.fields.contains_key("lang"));
+        assert!(!got.fields.contains_key("lang") && !got.fields.contains_key("missing"));
+        let images = item["imagePost"]["images"].as_array_mut().unwrap();
+        images.push(json!({ "imageURL": { "urlList": [] } }));
+        let got = video(&item).unwrap();
+        assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
+        assert_eq!(got.fields["missing"], json!(["media"]));
+        item["imagePost"] = json!({});
+        assert_eq!(video(&item).unwrap().fields["missing"], json!(["media"]));
     }
 
     #[test]
@@ -659,6 +690,9 @@ mod tests {
         assert!(captions(&json!({})).is_none());
         let vtt = "WEBVTT\n\n00:00:00.560 --> 00:00:03.820\nGuten Tag\n\n00:00:04.480 --> 00:00:05.960\nzusammen";
         assert_eq!(spoken(vtt), "Guten Tag zusammen");
+        assert_eq!(spoken("WEBVTT\n\nNOTE\nNo dialogue\n"), "");
+        let blank = "WEBVTT\n\n00:01.000 --> 00:02.000\nOne\n\u{a0}\ntwo\n";
+        assert_eq!(spoken(blank), "One two");
     }
 
     #[test]
@@ -717,6 +751,13 @@ mod tests {
                     };
                     json!({ "status_code": 0, "comments": page, "total": 120, "has_more": 0 })
                 }
+                false if path == "/captions" && !self.1 => return Err(upstream("gone")),
+                false if path == "/captions" => json!({}),
+                false if path == "/@museum/video/75" => {
+                    json!({"itemStruct":{"id":"75","author":{"uniqueId":"museum"},
+                        "video":{"claInfo":{"captionInfos":[{"languageCode":"en",
+                            "captionFormat":"webvtt","url":"https://a.example/captions"}]}}}})
+                }
                 false if path == "/@museum/video/73" && self.1 => {
                     return Err(upstream("no video route"));
                 }
@@ -772,6 +813,15 @@ mod tests {
         }
         let short = read("https://vm.tiktok.com/abc", None, false).await;
         assert_eq!(short[0].text, "One");
+    }
+
+    #[tokio::test]
+    async fn captions_that_do_not_load_are_missing() {
+        for empty in [false, true] {
+            let got = read("https://www.tiktok.com/@museum/video/75", None, empty).await;
+            assert_eq!(got[0].fields["missing"], json!(["transcript"]));
+            assert!(!got[0].fields.contains_key("transcript"));
+        }
     }
 
     #[tokio::test]
