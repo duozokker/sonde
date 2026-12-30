@@ -1103,3 +1103,31 @@ async fn two_videos_in_the_same_gap_need_exact_times_to_decide_their_order() {
         assert_eq!(marked(&got[0], "missing", "unchecked order"), !proxy);
     }
 }
+
+async fn limited_gap(limit: usize) -> Vec<Record> {
+    // The page and feed agree on the first video, but each has a different second one.
+    let site = Hidden {
+        proxy: false,
+        list: "UULF1",
+        feed: &[
+            ("aaaaaaaaaa1", "12-23", "2401"),
+            ("hidden00000", "12-22", "7"),
+        ],
+        own: json!({}),
+    };
+    listed_with(site, limit).await.0
+}
+
+#[tokio::test]
+async fn a_gap_after_the_last_result_does_not_affect_the_list() {
+    let got = limited_gap(1).await;
+    assert_eq!(got.len(), 2);
+    assert!(!marked(&got[0], "missing", "unchecked order"));
+}
+
+#[tokio::test]
+async fn a_gap_across_the_limit_can_change_the_last_result() {
+    let got = limited_gap(2).await;
+    assert_eq!(got.len(), 3);
+    assert!(marked(&got[0], "missing", "unchecked order"));
+}

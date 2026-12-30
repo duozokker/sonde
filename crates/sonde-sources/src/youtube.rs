@@ -1315,6 +1315,7 @@ async fn read_channel(
     gaps.retain(|gap| !order_gap(&mut videos, gap));
     if let Some(limit) = limit {
         videos.truncate(limit);
+        gaps.retain(|&(start, _, _)| start < videos.len());
         complete(&mut videos, true, &stale, http).await;
         gaps.retain(|gap| !order_gap(&mut videos, gap));
     } else {
