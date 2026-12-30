@@ -12,7 +12,7 @@ refused the direct request, or where the last column says so.
 | YouTube | video, short, live | Exact time, description, chapters, length, views, likes, transcript, up to `--max-items` comments | 10 of 10, day only, no transcript | 10 of 10 | 1.1 s | JSON of the page. Time and transcript need the proxy |
 | YouTube | channel, its shorts or streams, playlist, hashtag | Description, followers, 50 videos with time, likes, comments and description | 16 of 16, time of the newest 15, else the day | 16 of 16 | 0.4 s, 50 videos 3 s | JSON of the page and the feed. Times of older videos need the proxy |
 | X | post | Text, author, date, likes, reposts, replies, views, media, quoted post, up to 3 replies | 18 of 18 | not needed | 0.4 s | Public API of its web app, with a guest token |
-| X | profile | Biography, exact followers and posts, the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
+| X | profile | Biography, exact followers and posts, kind of badge (`Government`, `Business`, `Blue`), the newest posts: as many as asked for from about half of the accounts, 5 from the others. `missing` says what is not in the list | 15 of 15 | not needed | 1.3 s | The same |
 | LinkedIn | company, school, showcase | Headquarters, size, industry, website, followers, up to about 80 posts with likes, comments and media | 10 of 13 | 13 of 13 | 0.9 s, 50 posts 2.2 s | Guest page. Answers `rate_limited` for a minute after about ten companies in a row |
 | LinkedIn | person | Role, employers, education, followers, connections up to 500, about 10 posts and the articles | 0 of 10 | 10 of 10 | 1.1 s | Page data, needs the proxy. One address gets about 15 people in a row, then `refused` for some minutes |
 | LinkedIn | post | Text, author, time, likes, reposts, media, up to about 10 comments with their replies counted | 10 of 10 | 10 of 10 | 0.8 s | Page data and embed page |
@@ -20,7 +20,7 @@ refused the direct request, or where the last column says so.
 | Instagram | post, reel | Caption, exact time, likes, number of comments, images and video, 10 comments, or as many as `--max-items` says | 12 of 12 | not needed | 0.5 s | Public JSON of its pages |
 | Instagram | hashtag | Up to 60 popular reels, no list of the latest | 5 of 5 | not needed | 0.8 s | Public JSON of its pages |
 | TikTok | profile | Biography, website, exact followers, likes, 15 videos with all counts, or as many as `--max-items` says, newest first | 11 of 11 | not needed | 1.8 s for 20 videos, 2.7 s for 50 | Page data and public JSON |
-| TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, number of comments and as many of them as `--max-items` says | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
+| TikTok | video, photos | Caption, exact time, views, likes, shares, transcript where the video has captions, comment count and up to `--max-items` public comments ranked by likes, including pictures and stickers | 10 of 10 | not needed | 0.7 s, 1.0 s with 20 comments, 5.7 s with 200 | Page data and public JSON |
 | TikTok | hashtag | About 10 popular videos, no list of the latest | 4 of 5 | not needed | 2.7 s | Embed page, then each video |
 | Facebook | page | Intro, website, followers, 5 to 9 posts with exact time, likes, comments and shares. Some pages show only posts from years ago. Most posts have the address of the page, because Facebook does not tell theirs | 3 of 3, followers rounded, no website | 3 of 3 | 2.7 s | Page data and the plugin for other sites. After some pages an address is asked to log in, then the proxy |
 | Threads | profile | Biography, website, followers, the 4 newest posts. With the proxy as many as `--max-items` says, until its address has asked too often | 12 of 12 | 10 of 10 | 1.4 s, 7.5 s for 20 posts | Page data, then public JSON |
@@ -90,6 +90,14 @@ leaves out:
   years. Sonde leaves them out, because they would pass for the newest.
 
 When X refuses in the middle, `missing` names `older posts` or `newest posts` too.
+
+Of 40 accounts of public bodies and brands, 25 showed visitors a whole list on 30 December 2026.
+
+## A single post of X
+
+A repost has the text and counts of the post it shares, with `original_author` and `parent_url`.
+This takes one more request. When X does not answer it within 2 s, `missing` names `kind`, and
+the counts too where they may be those of the repost, which X writes as 0.
 
 ## Search posts
 
