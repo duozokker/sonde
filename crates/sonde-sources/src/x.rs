@@ -547,6 +547,7 @@ fn profile(user: &Value) -> SondeResult<Record> {
             ),
             ("verified", badge.is_some().into()),
             ("verified_type", badge.into()),
+            ("private", known["protected"].clone()),
             ("joined", since(str_at(known, "/created_at")).into()),
         ]),
         ..Record::default()

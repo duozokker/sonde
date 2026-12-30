@@ -124,6 +124,8 @@ maps        reviews    50 https://www.google.com/maps/place/Brandenburg+Gate/  .
 maps        reviews    50 https://www.google.com/maps?cid=10222232094831998944  .
 maps        reviews    20 https://www.google.com/maps/place/?q=place_id:ChIJiQnyVcZRqEcRY0xnhE77uyY  .
 maps        reviews    20 https://maps.app.goo.gl/2nWdWPR2gTpXpxqx6           .
+maps        reviews    10 https://www.google.com/maps?cid=10222232094831998944&stars=3  rating: 3
+maps        reviews    10 https://www.google.com/maps?cid=7767492959796490416&stars=2   rating: 2
 trustpilot  profile    0  https://www.trustpilot.com/review/www.amazon.com    rating: [1-5]
 trustpilot  profile    0  https://de.trustpilot.com/review/zalando.de         rating: [1-5]
 trustpilot  reviews    20 https://www.trustpilot.com/review/github.com?sort=recency  .
