@@ -1,6 +1,6 @@
 use crate::{
     CrawlerBuilder, DATABASE_FILE, DefaultCrawler, Robots, dedup_key, normalize_url,
-    politeness::{HostLimiter, Pace, Slots},
+    politeness::Pace,
     store::{Change, NewPage, PageRecord, PageState, Store},
 };
 use proptest::prelude::*;
@@ -132,6 +132,14 @@ impl Fetcher for Web {
             elapsed_ms: 1,
         })
     }
+    fn may_ask(&self, url: &Url) -> SondeResult<()> {
+        match self.pages.lock().unwrap().get(url.as_str()) {
+            Some(found) if found.body == "resting" => {
+                Err(SondeError::slow_down(Duration::from_secs(30)))
+            }
+            _ => Ok(()),
+        }
+    }
     fn classify(&self, _: u16, _: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         let kind = if body.starts_with(b"still-blocked") {
             ChallengeKind::CloudflareTurnstile
@@ -156,6 +164,9 @@ impl Extractor for Extract {
         let body = String::from_utf8_lossy(&req.body);
         let anchor = Regex::new(r#"<a href="([^"]*)">([^<]*)</a>"#).unwrap();
         self.0.fetch_add(1, Ordering::Relaxed);
+        if req.content_type.as_deref() == Some("application/pdf") {
+            return Err(SondeError::new(ErrorCode::ExtractFailed, "not a PDF"));
+        }
         // Like the real extractor: all links, whatever content was selected.
         let links = anchor
             .captures_iter(&body)
@@ -302,7 +313,7 @@ fn request(seed: &str) -> CrawlRequest {
 }
 
 async fn finished(crawler: &DefaultCrawler, id: &str) -> CrawlJob {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let job = crawler.job(id).await.unwrap();
             if job.status.is_terminal() {
@@ -439,7 +450,10 @@ async fn scrape_stays_on_http_when_a_browser_would_not_help() {
             Reply {
                 status: 429,
                 challenge: ChallengeKind::RateLimited,
-                headers: vec![("Retry-After".into(), "7".into())],
+                headers: vec![
+                    ("Retry-After".into(), "7".into()),
+                    ("Content-Type".into(), "application/pdf".into()),
+                ],
                 ..reply("slow down")
             },
         ),
@@ -458,8 +472,16 @@ async fn scrape_stays_on_http_when_a_browser_would_not_help() {
     let limited = ScrapeRequest::new(url("https://a.test/limited"));
     let error = with.scrape(limited.clone()).await.unwrap_err();
     assert_eq!(error, SondeError::slow_down(Duration::from_secs(7)));
-    let map = with.map(MapRequest::new(limited.url)).await.unwrap_err();
-    assert_eq!(map, error);
+    let map = MapRequest::new(limited.url.clone());
+    assert_eq!(with.map(map).await.unwrap_err(), error);
+    // An answer for every site, also where there is none.
+    let mut signals = limited;
+    signals.options.signals = acme();
+    let got = with.scrape(signals).await.unwrap().page.signals;
+    assert_eq!(
+        got[0].reason.as_deref(),
+        Some("the site asked to slow down")
+    );
     let mut never = ScrapeRequest::new(url("https://a.test/spa"));
     never.options.render = RenderMode::Never;
     assert!(!with.scrape(never).await.unwrap().rendered);
@@ -1590,32 +1612,6 @@ async fn a_shorter_path_found_after_a_restart_reaches_deeper_pages() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn waiting_requests_respect_a_later_pause() {
-    let limiter = HostLimiter::default();
-    let slots = Slots::new(8);
-    let second = Duration::from_secs(1);
-    let start = tokio::time::Instant::now();
-    limiter.wait("h", second, &slots).await;
-    let (first, other, ()) = tokio::join!(
-        async {
-            limiter.wait("h", second, &slots).await;
-            start.elapsed()
-        },
-        async {
-            limiter.wait("h", second, &slots).await;
-            start.elapsed()
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            limiter.penalize("h", Duration::from_secs(20));
-        }
-    );
-    let (first, other) = (first.min(other), first.max(other));
-    assert!(first >= Duration::from_millis(20_500), "{first:?}");
-    assert!(other >= first + second, "{other:?}");
-}
-
-#[tokio::test(start_paused = true)]
 async fn page_and_job_limits_hold_across_the_process() {
     let slow = || delayed(1, page(&["/1", "/2", "/3", "/4"]));
     let web = Web::new([
@@ -2277,22 +2273,46 @@ async fn a_crawl_waits_for_a_site_that_is_left_alone() {
     let job = crawler.start(request("https://a.test/")).await.unwrap();
     until("the refusal", || web.count(limited) > 0).await;
     let asked = tokio::time::Instant::now();
-    // Only what reached the site counts as a try.
-    until("a long pause", || web.count(limited) > 4).await;
-    let refused = Reply {
-        headers: vec![("Retry-After".into(), "120".into())],
-        ..status(429)
-    };
-    web.pages.lock().unwrap().insert(limited.into(), refused);
-    until("a real refusal", || web.count(limited) > 5).await;
     web.pages.lock().unwrap().insert(limited.into(), page(&[]));
     while !crawler.job(&job.id).await.unwrap().status.is_terminal() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(crawler.job(&job.id).await.unwrap().completed, 2);
-    assert_eq!(web.count(limited), 7, "not once during the pause");
+    assert_eq!(web.count(limited), 2);
     let waited = asked.elapsed();
-    assert!(waited >= Duration::from_secs(5 * 30 + 119), "{waited:?}");
+    assert!(waited >= Duration::from_secs(29), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crawl_waits_for_a_minute_in_all() {
+    let paths: Vec<String> = (0..20).map(|i| format!("/p{i}")).collect();
+    let mut links: Vec<&str> = paths.iter().map(String::as_str).collect();
+    links.push("https://b.test/");
+    let after = |secs: &str| Reply {
+        headers: vec![("Retry-After".into(), secs.into())],
+        ..status(429)
+    };
+    // Pages that wait at the same time count once, and nobody waits for longer than that.
+    for (limited, wait) in [(reply("resting"), 60), (after("30"), 60), (after("120"), 0)] {
+        let web = Web::new([
+            ("https://a.test/", page(&links)),
+            ("https://b.test/", page(&[])),
+        ]);
+        for path in &paths {
+            let at = format!("https://a.test{path}");
+            web.pages.lock().unwrap().insert(at, limited.clone());
+        }
+        let mut req = request("https://a.test/");
+        req.allow_external = true;
+        let started = tokio::time::Instant::now();
+        let (job, items) = crawl(&crawler(&web), req).await;
+        let took = started.elapsed().as_secs();
+        assert!((wait..=wait + 15).contains(&took), "{took}");
+        assert_eq!((job.completed, job.failed), (2, 20));
+        let error = items["https://a.test/p19"].error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::RateLimited);
+        assert!(error.retry_after_ms.is_some());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2353,10 +2373,11 @@ async fn one_429_does_not_slow_down_the_whole_crawl() {
             .insert(format!("https://a.test{path}"), page);
     }
     let limited = "https://a.test/p0";
-    web.pages
-        .lock()
-        .unwrap()
-        .insert(limited.into(), status(429));
+    let refused = Reply {
+        headers: vec![("Retry-After".into(), "1".into())],
+        ..status(429)
+    };
+    web.pages.lock().unwrap().insert(limited.into(), refused);
     let crawler = crawler(&web);
     let job = crawler.start(request("https://a.test/")).await.unwrap();
     until("the refusal", || web.count(limited) > 0).await;
@@ -2430,6 +2451,14 @@ async fn sitemaps_beyond_fifty_are_read_and_missing_ones_reported() {
         ]);
         assert!(mapped(&web).await.truncated);
     }
+    let resting = ["", "robots.txt", "sitemap.xml"].map(|file| format!("https://a.test/{file}"));
+    let web = Web::new([]);
+    let pages = resting.map(|url| (url, reply("resting")));
+    web.pages.lock().unwrap().extend(pages);
+    let mut req = MapRequest::new(url("https://a.test/"));
+    req.sitemap_only = true;
+    let error = crawler(&web).map(req).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
 }
 
 #[tokio::test]
@@ -2783,6 +2812,8 @@ async fn a_signal_is_found_on_a_likely_page_and_the_search_stops_there() {
     let home = r#"<a href="/way">Way</a> <a href="/partners">Partners</a> <a href="/privacy">Privacy</a> <a href="/zoo">Zoo</a>"#;
     let web = Web::new([
         ("https://a.test/", words(home)),
+        // Not asked again at once.
+        ("https://a.test/way", status(429)),
         (
             "https://a.test/partners",
             words(r#"<img src="/Acme_Logo.png">"#),

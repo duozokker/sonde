@@ -87,7 +87,11 @@ impl Net<'_> {
         request.proxy = self.options.proxy.clone();
         request.timeout_ms = self.options.timeout_ms.min(MAX_TIMEOUT_MS);
         request.max_bytes = max_bytes;
-        Ok((self.pipeline.fetcher.fetch(request).await?, slot))
+        let response = self.pipeline.fetcher.fetch(request).await?;
+        if response.status == 429 {
+            return Err(SondeError::slow_down(pause_after_429(&response.headers)));
+        }
+        Ok((response, slot))
     }
 
     pub async fn robots(self, url: &Url) -> RobotsState {
@@ -100,9 +104,6 @@ impl Net<'_> {
         };
         match response.status {
             200..=299 => RobotsState::Rules(Robots::parse(&response.body)),
-            429 => {
-                RobotsState::Unreachable(SondeError::slow_down(pause_after_429(&response.headers)))
-            }
             status @ 500.. => RobotsState::Unreachable(
                 SondeError::new(
                     ErrorCode::UpstreamFailed,
@@ -244,7 +245,6 @@ impl Net<'_> {
         }
         match response.status {
             200..=299 => {}
-            429 => return Err(SondeError::slow_down(pause_after_429(&response.headers))),
             status @ 500.. => {
                 return Err(SondeError::new(
                     ErrorCode::UpstreamFailed,

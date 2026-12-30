@@ -552,9 +552,6 @@ impl Crawler for DefaultCrawler {
                         .pipeline
                         .scrape(req.clone(), false, None, slot)
                         .await?;
-                    if let Some(pause) = page.retry_after {
-                        return Err(SondeError::slow_down(pause));
-                    }
                     match sources.and_then(|s| s.parse(&req.url, &page.body)) {
                         Some(found) => ScrapeResponse {
                             rendered: page.response.rendered,

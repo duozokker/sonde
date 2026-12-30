@@ -18,7 +18,7 @@ use sonde_proto::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{
@@ -31,6 +31,8 @@ use url::Url;
 
 const MAX_LINKS_PER_PAGE: usize = 10_000;
 const RATE_LIMIT_RETRIES: u32 = 2;
+/// Once the pause of a site that does not say how long, and a little.
+const PATIENCE: Duration = Duration::from_secs(61);
 const MAX_PATTERNS: usize = 100;
 const MAX_PATTERN_LEN: usize = 1000;
 const MAX_FINISH_PAUSE: Duration = Duration::from_secs(30);
@@ -86,9 +88,28 @@ struct Context {
     robots: DashMap<String, Arc<OnceCell<RobotsState>>>,
     /// The crawl this one is compared with.
     previous: Option<Previous>,
+    /// How much longer the job may wait for sites that want a pause, and until when it does.
+    patience: Mutex<(Duration, Instant)>,
 }
 
 impl Context {
+    /// Wait until the site may be asked again, unless the job has waited enough. Pages that
+    /// wait at the same time count once.
+    async fn rest(&self, refusal: &SondeError) -> bool {
+        let pause = Duration::from_millis(refusal.retry_after_ms.unwrap_or(1000));
+        {
+            let mut patience = self.patience.lock().unwrap_or_else(PoisonError::into_inner);
+            let (left, until) = *patience;
+            let end = Instant::now() + pause;
+            let Some(left) = left.checked_sub(end - until.max(Instant::now())) else {
+                return false;
+            };
+            *patience = (left, until.max(end));
+        }
+        sleep(pause).await;
+        true
+    }
+
     /// The request lists its pages.
     fn is_batch(&self) -> bool {
         !self.request.urls.is_empty()
@@ -141,10 +162,10 @@ impl Context {
                 match self.net(self.job_delay()).robots(url).await {
                     // Every page of the site depends on it.
                     RobotsState::Unreachable(e)
-                        if e.code == ErrorCode::RateLimited && attempt < RATE_LIMIT_RETRIES =>
+                        if e.code == ErrorCode::RateLimited
+                            && attempt < RATE_LIMIT_RETRIES
+                            && self.rest(&e).await =>
                     {
-                        let pause = e.retry_after_ms.unwrap_or(0).max(1000);
-                        sleep(Duration::from_millis(pause)).await;
                         attempt += 1;
                     }
                     known => return known,
@@ -270,20 +291,6 @@ async fn load_page(
         match loaded {
             Ok(scraped) => {
                 let response = &scraped.response;
-                if let Some(pause) = scraped.retry_after {
-                    throttled = true;
-                    // Who refused may be another host than the one that led there.
-                    let refused = scraped.final_url.host_str().unwrap_or(&host);
-                    ctx.inner.limiter.penalize(refused, pause);
-                    if attempt < RATE_LIMIT_RETRIES {
-                        attempt += 1;
-                        sleep(pause).await;
-                        continue;
-                    }
-                    let error = SondeError::slow_down(pause)
-                        .with_fix("Raise delay_ms or lower concurrency.");
-                    return done(Outcome::Failed(error), throttled, spaced);
-                }
                 let landed = ctx.identity.normalize(&scraped.final_url);
                 if !is_seed && landed != url {
                     if !scope.contains(&landed) {
@@ -309,9 +316,12 @@ async fn load_page(
                 };
                 return done(outcome, throttled, spaced);
             }
-            // Not asked, so no attempt: this host, or one it leads to, wanted a pause before.
             Err(e) if e.code == ErrorCode::RateLimited => {
-                sleep(Duration::from_millis(e.retry_after_ms.unwrap_or(1000))).await;
+                throttled = true;
+                if attempt == RATE_LIMIT_RETRIES || !ctx.rest(&e).await {
+                    return done(Outcome::Failed(e), throttled, spaced);
+                }
+                attempt += 1;
             }
             Err(e) if e.is_retryable() && attempt == 0 => attempt += 1,
             Err(e) => return done(Outcome::Failed(e), throttled, spaced),
@@ -900,6 +910,7 @@ async fn crawl(
             seed,
             robots: DashMap::new(),
             previous: stored.previous,
+            patience: Mutex::new((PATIENCE, Instant::now())),
         }),
         filter,
         scope: Arc::new(scope),

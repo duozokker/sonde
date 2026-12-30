@@ -41,8 +41,6 @@ pub(crate) struct Scraped {
     pub final_url: Url,
     /// As received, or as Chromium left it.
     pub body: Bytes,
-    /// After a `429`: how long the site wants to be left alone.
-    pub retry_after: Option<Duration>,
     pub validators: Validators,
 }
 
@@ -212,7 +210,10 @@ impl Pipeline {
             }
         };
 
-        let retry_after = (got.status == 429).then(|| pause_after_429(&got.headers));
+        // Its page is of no use, whatever type it has.
+        if got.status == 429 {
+            return Err(SondeError::slow_down(pause_after_429(&got.headers)));
+        }
         // A rendered page is more than the document they stand for.
         let validators = if rendered {
             Validators::default()
@@ -253,7 +254,6 @@ impl Pipeline {
             links,
             final_url,
             body,
-            retry_after,
             validators,
         })
     }
@@ -386,7 +386,6 @@ impl Known {
                 .collect(),
             final_url,
             body: Bytes::new(),
-            retry_after: None,
             validators: self.validators,
         }
     }

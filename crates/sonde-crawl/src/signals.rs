@@ -11,7 +11,7 @@ use futures_util::{
     stream,
 };
 use sonde_proto::{
-    Answer, ExtractFormat, ExtractedPage, FetchRequest, ScrapeOptions, ScrapeRequest,
+    Answer, ErrorCode, ExtractFormat, ExtractedPage, FetchRequest, ScrapeOptions, ScrapeRequest,
     ScrapeResponse, Signal, SignalAnswer, SondeError, SondeResult, Url,
 };
 use sonde_sources::{
@@ -113,7 +113,6 @@ pub(crate) fn unanswered(url: &Url, signals: &[Signal], error: &SondeError) -> S
         body: sonde_proto::Bytes::new(),
         links: Vec::new(),
         final_url: url.clone(),
-        retry_after: None,
         validators: Validators::default(),
     }
 }
@@ -322,7 +321,7 @@ impl Inner {
             self.pipeline.scrape(request, false, None, slot).await
         };
         match load().await {
-            Err(e) if e.is_retryable() => load().await,
+            Err(e) if e.is_retryable() && e.code != ErrorCode::RateLimited => load().await,
             loaded => loaded,
         }
     }

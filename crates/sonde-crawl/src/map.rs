@@ -82,9 +82,6 @@ impl Collector {
             Ok(page) => page,
             Err(e) => return Some(e),
         };
-        if let Some(pause) = page.retry_after {
-            return Some(SondeError::slow_down(pause));
-        }
         // `example.com` -> `docs.example.com` must not filter out every link.
         self.scope.add(&page.final_url);
         self.section.add(&page.final_url);
@@ -207,6 +204,9 @@ pub(crate) async fn run(
             return Err(e);
         }
         truncated = true;
+    }
+    if req.sitemap_only && found.links.is_empty() && truncated {
+        pipeline.fetcher.may_ask(&req.url)?;
     }
 
     let mut links = rank(found.links.into_values().collect(), &words);
