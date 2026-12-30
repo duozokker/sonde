@@ -7,12 +7,11 @@ use crate::{
     signals,
     urls::{is_hash_route, is_web},
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
 use sonde_proto::{
     BrowserPool, Bytes, ChallengeKind, EgressGuard, ErrorCode, ExtractFormat, ExtractOptions,
     ExtractRequest, ExtractedPage, Extractor, FetchRequest, FetchResponse, Fetcher, PageLink,
     ProxyConfig, RenderMode, RenderRequest, ScrapeOptions, ScrapeRequest, ScrapeResponse,
-    SondeError, SondeResult,
+    SondeError, SondeResult, pause_after_429,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
@@ -20,7 +19,6 @@ use url::Url;
 
 /// Slack on top of the fetcher's own timeout before we give up on it.
 const FETCH_GRACE: Duration = Duration::from_secs(1);
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Whatever a caller asks for: a page holds one of few slots meanwhile.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
 const MAX_WAIT_MS: u64 = 60_000;
@@ -43,7 +41,6 @@ pub(crate) struct Scraped {
     pub final_url: Url,
     /// As received, or as Chromium left it.
     pub body: Bytes,
-    pub retry_after: Option<Duration>,
     pub validators: Validators,
 }
 
@@ -175,6 +172,8 @@ impl Pipeline {
             let escalate = options.render == RenderMode::Auto
                 && (got.challenge.needs_browser() || route)
                 && self.browser.is_some()
+                // Asks us to slow down, whatever its page looks like.
+                && got.status != 429
                 && !remaining.is_zero();
             if escalate {
                 // The fetcher tried the fallback proxy already, so a wall is still there. Where
@@ -211,11 +210,10 @@ impl Pipeline {
             }
         };
 
-        let retry_after = got
-            .headers
-            .get("retry-after")
-            .and_then(|v| parse_retry_after(v, Utc::now()))
-            .map(|pause| pause.min(MAX_RETRY_AFTER));
+        // Its page is of no use, whatever type it has.
+        if got.status == 429 {
+            return Err(SondeError::slow_down(pause_after_429(&got.headers)));
+        }
         // A rendered page is more than the document they stand for.
         let validators = if rendered {
             Validators::default()
@@ -256,7 +254,6 @@ impl Pipeline {
             links,
             final_url,
             body,
-            retry_after,
             validators,
         })
     }
@@ -272,6 +269,7 @@ impl Pipeline {
         let direct = self.render(url, options, budget, false).await?;
         let left = budget.saturating_sub(started.elapsed());
         if !direct.challenge.is_wall()
+            || direct.status == 429
             || !self.fallback_proxy
             || options.proxy.is_some()
             || left.is_zero()
@@ -279,8 +277,9 @@ impl Pipeline {
             return Ok(direct);
         }
         match self.render(url, options, left, true).await {
-            Ok(page) if !page.challenge.is_wall() => Ok(page),
-            _ => Ok(direct),
+            Ok(page) if page.status != 429 && page.challenge.is_wall() => Ok(direct),
+            Err(e) if e.code != ErrorCode::RateLimited => Ok(direct),
+            got => got,
         }
     }
 
@@ -387,29 +386,9 @@ impl Known {
                 .collect(),
             final_url,
             body: Bytes::new(),
-            retry_after: None,
             validators: self.validators,
         }
     }
-}
-
-/// Seconds or any of the three HTTP date formats (RFC 9110). The past gives zero.
-pub(crate) fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
-    let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        // Only overflow can fail here.
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
-    }
-    let at = DateTime::parse_from_rfc2822(value)
-        .map(|date| date.to_utc())
-        .ok()
-        .or_else(|| {
-            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
-                .iter()
-                .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-                .map(|date| date.and_utc())
-        })?;
-    Some((at - now).to_std().unwrap_or_default())
 }
 
 pub(crate) fn millis(d: Duration) -> u64 {

@@ -792,6 +792,10 @@ fn walls(path: &str, _: &str) -> (String, String) {
             widget("")
         )),
         "/nowhere" => html(&widget("")),
+        "/enough" => {
+            let (headers, body) = walls("/form", "");
+            (format!("{headers}retry-after: 90\r\n"), body)
+        }
         "/inside" => html(&format!("<p>inside {query}</p>")),
         _ => html("<p>no wall</p>"),
     }
@@ -847,6 +851,13 @@ async fn captcha_solutions_reach_the_page() {
     let nowhere = w.pool.render(request("/nowhere", true)).await.unwrap_err();
     assert_eq!(nowhere.code, ErrorCode::CaptchaFailed);
     assert!(asked().is_empty(), "nothing to hand a solution to");
+
+    // A 429 is no captcha to solve, and the site is then left alone.
+    let page = w.pool.render(request("/enough", true)).await.unwrap();
+    assert_eq!((page.status, asked().len()), (429, 0));
+    let error = w.pool.render(request("/inside", false)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert!(error.retry_after_ms.unwrap() > 60_000);
     w.finish().await;
 }
 

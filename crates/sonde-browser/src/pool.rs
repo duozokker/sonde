@@ -137,7 +137,8 @@ impl ChromiumBrowserPool {
         Ok(Self { inner })
     }
 
-    /// For renders with `solve_challenges`. `fetcher` only classifies pages.
+    /// For renders with `solve_challenges`. `fetcher` classifies pages, and knows which sites
+    /// want a pause.
     #[must_use]
     pub fn solving(self, fetcher: Arc<dyn Fetcher>, captcha: Arc<dyn CaptchaSolver>) -> Self {
         let solver = ChallengeSolver { fetcher, captcha };

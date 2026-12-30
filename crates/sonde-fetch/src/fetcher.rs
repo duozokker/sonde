@@ -5,6 +5,7 @@ use crate::{
     dns::{Pin, PinnedResolver},
     error::{proxy_auth_error, transport_error, unreachable_through_proxy},
     headers::{request_headers, response_headers, strip_body_headers, strip_credentials},
+    rest::Resting,
 };
 use futures_util::StreamExt;
 use sonde_egress::{ERROR_HEADER, LocalEgressProxy, is_public};
@@ -161,6 +162,7 @@ pub struct WreqFetcher {
     default_proxy: Option<ProxyConfig>,
     fallback_proxies: Vec<ProxyConfig>,
     walled: Mutex<HashMap<String, Wall>>,
+    resting: Resting,
     spread: RandomState,
     redirect_cookies: bool,
     resolver: PinnedResolver,
@@ -220,6 +222,7 @@ impl WreqFetcher {
             default_proxy,
             fallback_proxies: Vec::new(),
             walled: Mutex::default(),
+            resting: Resting::default(),
             spread: RandomState::new(),
             redirect_cookies: false,
             resolver,
@@ -253,6 +256,7 @@ impl WreqFetcher {
         let eligible = req.proxy.is_none()
             && default.is_none()
             && req.trust == EgressTrust::Untrusted
+            && !req.by_key
             && (req.only_asks
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
@@ -270,11 +274,15 @@ impl WreqFetcher {
         }
         match self.run_fallbacks(&req, known.proxy).await {
             Ok(mut got) if !refused(&got) => {
-                self.update(host, |wall| wall.since = Some(Instant::now()));
+                // A site that has enough of us did not show that it lets the proxy in.
+                if got.status != 429 {
+                    self.update(host, |wall| wall.since = Some(Instant::now()));
+                }
                 got.elapsed_ms += direct.elapsed_ms;
                 Ok(got)
             }
             Ok(_) => Ok(direct),
+            Err(e) if e.code == ErrorCode::RateLimited => Err(e),
             Err(e) => {
                 tracing::warn!(code = %e.code, "no fallback proxy helped");
                 Ok(direct)
@@ -301,7 +309,8 @@ impl WreqFetcher {
             };
             let got = self.run(req.clone(), all.get(proxy)).await;
             waiting.answered = true;
-            if got.as_ref().is_ok_and(|got| !refused(got)) {
+            let slow_down = |e: &SondeError| e.code == ErrorCode::RateLimited;
+            if got.as_ref().map_or_else(slow_down, |got| !refused(got)) {
                 return got;
             }
             // A refusal says more than a proxy that is down.
@@ -376,11 +385,14 @@ impl WreqFetcher {
         let jar = self.redirect_cookies.then(|| Arc::new(Jar::default()));
         let mut proxy_pin = None;
 
-        let response = loop {
+        let (response, shared) = loop {
             require_http(&url)?;
             let host = url.host_str().unwrap_or_default().to_owned();
             // Trust covers the configured origin only, not wherever it redirects.
             let trusted = req.trust == EgressTrust::Operator && url.origin() == req.url.origin();
+            let keyed = req.by_key && url.origin() == req.url.origin();
+            // Who brings a proxy or a key is counted by the site on their own.
+            let shared = req.proxy.is_none() && !trusted && !keyed;
             let _target_pin = if trusted {
                 None
             } else {
@@ -410,8 +422,12 @@ impl WreqFetcher {
             } else {
                 &self.guarded
             };
+            let client = clients.get(req.profile)?;
+            if shared {
+                self.resting.check(&url)?;
+            }
             let response = send(
-                &clients.get(req.profile)?,
+                &client,
                 &url,
                 &method,
                 &headers,
@@ -431,7 +447,7 @@ impl WreqFetcher {
                 None
             };
             let Some(next) = next else {
-                break response;
+                break (response, shared);
             };
             drain(response).await;
 
@@ -449,8 +465,14 @@ impl WreqFetcher {
 
         let status = response.status().as_u16();
         let headers = response_headers(response.headers());
+        if status == 429 && shared {
+            self.resting.add(&url, &headers);
+        }
         let has_body = method != Method::HEAD && !matches!(status, 204 | 304);
-        let (body, truncated) = if has_body {
+        let (body, truncated) = if status == 429 {
+            // An answer already, and its page says nothing more.
+            (Bytes::new(), has_body)
+        } else if has_body {
             let host = url.host_str().unwrap_or_default();
             read_body(response, req.max_bytes, host).await?
         } else {
@@ -546,11 +568,18 @@ impl Fetcher for WreqFetcher {
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         challenge::classify(status, headers, body)
     }
+    fn may_ask(&self, url: &Url) -> SondeResult<()> {
+        self.resting.check(url)
+    }
+    fn rest(&self, url: &Url, headers: &HeaderList) {
+        self.resting.add(url, headers);
+    }
 }
 
-/// Hosting companies refuse addresses they dislike without a word about it.
+/// Hosting companies refuse addresses they dislike without a word about it. A `429` is meant
+/// for us and not for the address: asking on from another one would only get around it.
 fn refused(answer: &FetchResponse) -> bool {
-    answer.challenge.is_wall() || matches!(answer.status, 403 | 503)
+    answer.status != 429 && (answer.challenge.is_wall() || matches!(answer.status, 403 | 503))
 }
 
 async fn send(
