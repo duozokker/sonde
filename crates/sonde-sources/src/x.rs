@@ -295,20 +295,18 @@ fn since(text: &str) -> Option<String> {
 }
 
 /// Text with the real addresses in place of the short ones. X ends a post with one more link for
-/// its pictures and one for the post it quotes: so many are left out, any other one stays.
-fn full(text: &str, links: &[&Value], own: usize) -> String {
+/// its pictures and one for the post it quotes: those in `own` are left out, any other one stays.
+fn full(text: &str, links: &[&Value], own: &[&str]) -> String {
     let mut text = text.to_owned();
     for link in links.iter().filter_map(|l| l.as_array()).flatten() {
         if let (Some(short), Some(long)) = (link["url"].as_str(), link["expanded_url"].as_str()) {
             text = text.replace(short, long);
         }
     }
-    for _ in 0..own {
-        let last = text.rfind("https://t.co/").max(text.rfind("http://t.co/"));
-        let Some(at) = last.filter(|at| !text[*at..].contains(char::is_whitespace)) else {
-            break;
-        };
-        text.truncate(text[..at].trim_end().len());
+    for link in own {
+        if let Some(rest) = text.strip_suffix(link) {
+            text.truncate(rest.trim_end().len());
+        }
     }
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -442,13 +440,12 @@ fn tweet(value: &Value) -> Option<Record> {
         "/quoted_status_result/result",
     ];
     let quoted = tweet(either(t, &quoted));
-    // The short form of a long text ends with X's own link, the long one mostly without.
-    let last = text.split_whitespace().last();
-    let own = match last.zip(short) {
-        Some((last, short)) if !short.trim_end().ends_with(last) => 0,
-        _ => usize::from(!media.is_empty()) + usize::from(quoted.is_some()),
-    };
-    let mut text = full(text, &links, own);
+    // The short form of a long text ends with X's own links, the long one mostly without.
+    let own = usize::from(!media.is_empty()) + usize::from(quoted.is_some());
+    let words = short.unwrap_or_default().split_whitespace().rev().take(own);
+    let link = |word: &'_ str| word.rfind("https://t.co/").or(word.rfind("http://t.co/"));
+    let own: Vec<_> = words.map_while(|word| Some(&word[link(word)?..])).collect();
+    let mut text = full(text, &links, &own);
     let title = format!("{name}: {}", headline(&text));
     if let Some(quoted) = quoted {
         let lines = quoted.text.replace('\n', "\n> ");
@@ -539,7 +536,7 @@ fn profile(user: &Value) -> SondeResult<Record> {
     Ok(Record {
         title: str_at(known, "/name").to_owned(),
         url: format!("https://x.com/{handle}"),
-        text: full(str_at(known, "/description"), &links, 0),
+        text: full(str_at(known, "/description"), &links, &[]),
         fields: fields([
             ("kind", "account".into()),
             ("handle", handle.into()),
@@ -794,6 +791,12 @@ mod tests {
             long["note_tweet"] = json!({ "note_tweet_results": { "result": { "text": text } } });
             assert_eq!(says(&long), want);
         }
+        // Of two links at the end, each one counts by itself.
+        long["legacy"]["full_text"] = "Read…https://t.co/y https://t.co/q".into();
+        long["quoted_status_result"] = json!({ "result": old("4", "One", 1) });
+        long["note_tweet"]["note_tweet_results"]["result"]["text"] =
+            "Read https://t.co/x https://t.co/q".into();
+        assert!(says(&long).starts_with("Read https://t.co/x\n\n> One"));
         let bio = |text: &str| {
             let about = json!({ "screen_name": "ada", "name": "Ada", "description": text });
             profile(&json!({ "legacy": about })).unwrap().text
@@ -1191,7 +1194,7 @@ mod tests {
     proptest! {
         #[test]
         fn any_text_is_survived(text in "(https://t.co/|[a&;ü \n]){0,12}") {
-            full(&text, &[&json!([{ "url": "https://t.co/a", "expanded_url": "ü" }])], 2);
+            full(&text, &[&json!([{ "url": "https://t.co/a", "expanded_url": "ü" }])], &["https://t.co/", "ü"]);
             since(&text);
         }
     }
