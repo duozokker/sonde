@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Reply, Seen, Server, TestGuard};
+use futures_util::future::join_all;
 use sonde_fetch::WreqFetcher;
 use sonde_proto::{
     BrowserProfile, ChallengeKind, EgressTrust, ErrorCode, FetchRequest, Fetcher, HeaderList,
@@ -638,6 +639,31 @@ async fn a_blocked_fallback_proxy_gives_way_to_the_next() {
     let all = [blocked.seen(), open.seen()].concat();
     let sent = all.iter().filter(|seen| seen.method == "POST").count();
     assert_eq!(sent, 1, "a form is never sent twice");
+}
+
+#[tokio::test]
+async fn a_proxy_that_hangs_is_left_by_callers_who_give_up() {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let dead = Server::start(|_| Reply::html("").delayed(Duration::from_secs(60))).await;
+    let open = Server::start(tunnel_to(|_| Reply::html("in"))).await;
+    let proxies = [&dead, &open]
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    // Which proxy a host starts at is left to chance.
+    let hosts: Vec<_> = (0..20).map(|n| format!("{n}.test")).collect();
+    let known: Vec<_> = hosts.iter().map(|host| (&**host, wall.addr)).collect();
+    let fetcher = WreqFetcher::new(TestGuard::with(&known), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = async |host: &str| {
+        let url = format!("http://{host}:{}/", wall.addr.port());
+        let ask = fetcher.fetch(FetchRequest::new(Url::parse(&url).unwrap()));
+        let got = tokio::time::timeout(Duration::from_millis(3_200), ask).await;
+        got.is_ok_and(|got| got.unwrap().body == "in")
+    };
+    let first = join_all(hosts.iter().map(|host| ask(host))).await;
+    assert!(first.contains(&false), "some start at the one that hangs");
+    let second = join_all(hosts.iter().map(|host| ask(host))).await;
+    assert!(!second.contains(&false), "none is asked there again");
 }
 
 #[tokio::test]
