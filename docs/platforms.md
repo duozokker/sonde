@@ -89,11 +89,12 @@ Google hands out works: the address bar, the share button, `cid=` and `place_id:
 shows 20 a page and has its own `?sort=recency`, `&stars=1` and `&page=2`; it needs Chromium,
 because a script challenge guards everything else.
 
-Google's newest list has gaps: reviews 20 to 130 minutes old can be missing between those shown, and
-most are filled in later. On 30 December 2026 this was so in the first 10 reviews of 8 of 39 places,
-nothing in the answer shows it, and asking again at once mostly gives the same list. To miss
-nothing, read again later and compare the last 24 hours, not only up to the first known review. In
-14 lists by `highest` and `lowest` no gap was found.
+Google's newest list has gaps: reviews between half an hour and two hours old can be missing, and
+most are filled in later. On 30 December 2026 this was so in the first 10 reviews of 13 of 39
+places, as a second read three hours later showed. At one more place the whole list was a week
+behind. Nothing in the answer shows it, and asking again at once mostly gives the same list. To miss
+little, read again later and compare the last 24 hours, not only up to the first known review. In 14
+lists by `highest` and `lowest` nothing changed within four hours.
 
 `stars=3` lists only the reviews with three stars, by date. Google sorts by stars but does not
 filter, so Sonde reads the newest 60 and enters the list by rating where the three stars begin. When
