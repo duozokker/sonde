@@ -76,6 +76,12 @@ fn channel_page() -> Value {
     })
 }
 
+/// The list of the channel's videos as YouTube shows it.
+fn own_page(videos: &[(&str, &str)]) -> Value {
+    let videos: Vec<_> = videos.iter().map(|(id, age)| lockup_of(id, age)).collect();
+    json!({ "header": { "playlistHeaderRenderer": { "playlistId": "UULF1" } }, "contents": videos })
+}
+
 /// Longer than an excerpt.
 const LONG: &str = "In full: The channel explains here at length what the video shows, who \
     helped to make it, which music is heard in it, where the pictures come from, when the next \
@@ -186,6 +192,9 @@ impl Fetcher for Site {
                 json!({ "videoId":id,"countText": { "simpleText": "9,886 Comments" } }).to_string()
             }
             "next" => comment_page(token != "more").to_string(),
+            "browse" if str_at(&asked, "/browseId").starts_with("VLUU") => {
+                own_page(&[("aaaaaaaaaa1", "1 day ago"), ("aaaaaaaaaa2", "2 years ago")]).to_string()
+            }
             "browse" => match token {
                 "about" => json!({ "aboutChannelViewModel": {
                     "subscriberCountText": "40.3K subscribers", "videoCountText": "265 videos",
@@ -1204,6 +1213,101 @@ async fn two_videos_in_the_same_gap_need_exact_times_to_decide_their_order() {
     }
 }
 
+/// A channel whose own list says something else than its page and feed.
+struct Ahead {
+    list: Option<Value>,
+    /// When the player says that `newvideo001` came.
+    came: &'static str,
+}
+
+#[async_trait]
+impl Fetcher for Ahead {
+    async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+        let body = req.body.as_ref().map_or("{}", |b| b.expose());
+        let asked: Value = serde_json::from_str(body).unwrap();
+        let own = str_at(&asked, "/browseId") == "VLUULF1";
+        let new =
+            str_at(&asked, "/videoId") == "newvideo001" && req.url.path().ends_with("/player");
+        let mut response = Site { proxy: true }.fetch(req).await?;
+        if own {
+            let list = self.list.as_ref();
+            let list = list.ok_or_else(|| upstream("no list"))?;
+            response.body = list.to_string().into_bytes().into();
+        } else if new {
+            let mut player: Value = serde_json::from_slice(&response.body).unwrap();
+            let about = &mut player["microformat"]["playerMicroformatRenderer"];
+            about["publishDate"] = self.came.into();
+            about["viewCount"] = "0".into();
+            response.body = player.to_string().into_bytes().into();
+        }
+        Ok(response)
+    }
+    fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+        ChallengeVerdict::default()
+    }
+}
+
+async fn ahead(list: Option<Value>, came: &'static str, limit: usize) -> (Vec<String>, bool) {
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let site = Ahead { list, came };
+    let got = YouTube.read(&url, Some(limit), &site).await.unwrap();
+    let ids = got[1..]
+        .iter()
+        .map(|r| r.url[r.url.len() - 11..].to_owned());
+    (ids.collect(), marked(&got[0], "missing", "unchecked order"))
+}
+
+#[tokio::test]
+async fn a_video_that_neither_page_nor_feed_has_yet_comes_from_the_channels_own_list() {
+    const NEW: &str = "2026-12-24T08:00:00Z";
+    let (one, two) = (("aaaaaaaaaa1", "1 day ago"), ("aaaaaaaaaa2", "2 years ago"));
+    let with = |new| Some(own_page(&[new, one, two]));
+    // Nobody has seen it, so the list gives its age and no views.
+    let mut fresh = with(("newvideo001", "1 minute ago"));
+    let said = "/contents/0/lockupViewModel/metadata/lockupMetadataViewModel/metadata";
+    *fresh.as_mut().unwrap().pointer_mut(said).unwrap() =
+        json!([{ "text": { "content": "1 minute ago" } }]);
+    let (ids, unchecked) = ahead(fresh, NEW, 2).await;
+    assert_eq!(ids, ["newvideo001", "aaaaaaaaaa1"]);
+    assert!(!unchecked);
+    // One that is announced is not out yet.
+    let mut soon = with(("newvideo001", "Premieres 12/31/26, 6:00 PM"));
+    *soon.as_mut().unwrap().pointer_mut(said).unwrap() =
+        json!([{ "text": { "content": "Premieres 12/31/26, 6:00 PM" } }]);
+    let (ids, unchecked) = ahead(soon, NEW, 2).await;
+    assert_eq!(ids, ["aaaaaaaaaa1", "aaaaaaaaaa2"]);
+    assert!(!unchecked);
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_tell_what_is_newest_leaves_the_order_unchecked() {
+    let one = ("aaaaaaaaaa1", "1 day ago");
+    let two = ("aaaaaaaaaa2", "2 years ago");
+    let new = ("newvideo001", "1 minute ago");
+    let late = "2026-12-24T08:00:00Z";
+    let mut other = own_page(&[one, two]);
+    other["header"]["playlistHeaderRenderer"]["playlistId"] = "UULF2".into();
+    for (list, came, unchecked) in [
+        (Some(own_page(&[one, two])), late, false),
+        // It is behind the page.
+        (Some(own_page(&[two])), late, false),
+        // It does not come, is another one, or shares nothing with the page.
+        (None, late, true),
+        (Some(other), late, true),
+        (Some(own_page(&[new])), late, true),
+        // Both have newer ones of their own, or its first one is old.
+        (Some(own_page(&[new, two])), late, true),
+        (
+            Some(own_page(&[new, one, two])),
+            "2020-01-01T08:00:00Z",
+            true,
+        ),
+    ] {
+        let said = format!("{list:?} {came}");
+        assert_eq!(ahead(list, came, 2).await.1, unchecked, "{said}");
+    }
+}
+
 async fn limited_gap(limit: usize) -> Vec<Record> {
     // The page and feed agree on the first video, but each has a different second one.
     let site = Hidden {
@@ -1399,12 +1503,12 @@ async fn channel_list_request_count_for_10_20_and_50() {
     }
 
     let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
-    // Matches 0.5.3 request counts exactly:
-    // base = 1 resolve_url + 1 browse(tab) + 2 feeds + 1 about + 1 own = 6 (+1 grid cont for 50).
+    // One more than 0.5.3, the channel's own list:
+    // base = 1 resolve_url + 2 browse(tab, list) + 2 feeds + 1 about + 1 own = 7 (+1 grid cont for 50).
     // + N comment counts + max(0, N-15) player (+ max(0, N-15) watch fallback when player refuses).
     for (proxy, expected) in [
-        (true, [(10, 16), (20, 31), (50, 92)]),
-        (false, [(10, 16), (20, 36), (50, 127)]),
+        (true, [(10, 17), (20, 32), (50, 93)]),
+        (false, [(10, 17), (20, 37), (50, 128)]),
     ] {
         for (limit, want) in expected {
             let site = LargeChannel {

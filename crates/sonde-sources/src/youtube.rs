@@ -57,6 +57,7 @@ const DETAILS: &str = "microformat.playerMicroformatRenderer(publishDate,likeCou
     isLiveContent)";
 /// A channel in its owner's words. YouTube translates them where it can, but hardly into Zulu.
 const OWN_WORDS: &str = "metadata.channelMetadataRenderer(externalId,title,description)";
+const LIST: &str = "header.playlistHeaderRenderer.playlistId,contents";
 const CAPTIONS: &str = "playabilityStatus(status,reason),videoDetails(videoId,title,shortDescription),\
     captions.playerCaptionsTracklistRenderer(captionTracks(baseUrl,languageCode,kind,name),\
     audioTracks(audioTrackId,defaultCaptionTrackIndex))";
@@ -939,6 +940,23 @@ async fn newest(list: &str, http: &dyn Fetcher) -> Option<Vec<Record>> {
     (!videos.is_empty() || !xml.contains("<entry>")).then_some(videos)
 }
 
+/// The same list as YouTube itself shows it. It has a new video within about a minute, the page up
+/// to a minute later and the feed only after five to thirteen.
+async fn own_list(list: &str, http: &dyn Fetcher) -> Option<Vec<Record>> {
+    let asked = ask(
+        http,
+        "browse",
+        LIST,
+        json!({ "browseId": format!("VL{list}") }),
+    );
+    let data = tokio::time::timeout(Duration::from_secs(2), asked)
+        .await
+        .ok()?
+        .ok()?;
+    let named = str_at(&data, "/header/playlistHeaderRenderer/playlistId") == list;
+    named.then(|| listed(&data["contents"]))
+}
+
 /// Keep the first request alive if it is merely slow. A retry shares its deadline.
 async fn list_count(id: &str, deadline: Instant, http: &dyn Fetcher) -> Option<Count> {
     let mut attempts = stream::FuturesUnordered::new();
@@ -1140,6 +1158,36 @@ fn fill(videos: &mut Vec<Record>, feed: &[Record], gaps: &mut Vec<(usize, usize,
     true
 }
 
+fn dated(record: &Record) -> bool {
+    let time = record.published_date.as_deref();
+    time.is_some_and(|s| s.ends_with('Z'))
+}
+
+fn newest_first(videos: &[Record]) -> bool {
+    videos.iter().all(dated) && videos.is_sorted_by(|x, y| x.published_date >= y.published_date)
+}
+
+/// Put the videos in front that the page does not have yet. How many, or nothing when the list
+/// cannot tell: it shares no video with the page, or each has newer ones of its own. A video of
+/// neither age nor views may yet premiere.
+fn lead(videos: &mut Vec<Record>, list: &[Record]) -> Option<usize> {
+    let place = |r: &Record| videos.iter().position(|v| v.url == r.url);
+    let (ahead, there) = list
+        .iter()
+        .enumerate()
+        .find_map(|(i, r)| Some((i, place(r)?)))?;
+    let out = |r: &&Record| {
+        r.fields.contains_key("age") || r.fields.get("views").is_some_and(|n| *n != 0)
+    };
+    let newer: Vec<_> = list[..ahead].iter().filter(out).cloned().collect();
+    if !newer.is_empty() && there > 0 {
+        return None;
+    }
+    let count = newer.len();
+    videos.splice(..0, newer);
+    Some(count)
+}
+
 /// Order only a mixed gap, preserving each source's own sequence. A day or a tie
 /// between sources cannot establish which video came first.
 fn order_gap(videos: &mut [Record], &(start, split, end): &(usize, usize, usize)) -> bool {
@@ -1147,15 +1195,8 @@ fn order_gap(videos: &mut [Record], &(start, split, end): &(usize, usize, usize)
         return false;
     };
     let (a, b) = run.split_at(split - start);
-    let dated = |r: &Record| {
-        r.published_date
-            .as_deref()
-            .is_some_and(|s| s.ends_with('Z'))
-    };
-    let newest = |x: &Record, y: &Record| x.published_date >= y.published_date;
-    if !run.iter().all(dated)
-        || !a.is_sorted_by(newest)
-        || !b.is_sorted_by(newest)
+    if !newest_first(a)
+        || !newest_first(b)
         || a.iter()
             .any(|x| b.iter().any(|y| x.published_date == y.published_date))
     {
@@ -1247,10 +1288,17 @@ async fn read_channel(
             json!({ "browseId": id, "params": params }),
         )
     };
+    // Nobody asked for videos: then their order is no matter either.
+    let ordered = limit != Some(0);
+    let shown_as = async |feed: &str| match ordered {
+        true => own_list(feed, http).await,
+        false => None,
+    };
     let feed = list(tab);
-    let (data, mut fresh, channel_data) = futures_util::join!(
+    let (data, mut fresh, mut order, channel_data) = futures_util::join!(
         show(str_at(found, "/params")),
         newest(&feed, http),
+        shown_as(&feed),
         channel_feed(id, http)
     );
     let mut data = data?;
@@ -1268,10 +1316,11 @@ async fn read_channel(
             Some((name, params)) => {
                 let feed = list(name);
                 listed = name;
-                let (tab, feed) = futures_util::join!(show(&params), newest(&feed, http));
-                (data, fresh) = (tab?, feed);
+                let (tab, fed, own) =
+                    futures_util::join!(show(&params), newest(&feed, http), shown_as(&feed));
+                (data, fresh, order) = (tab?, fed, own);
             }
-            None => fresh = None,
+            None => (fresh, order) = (None, None),
         }
     }
     if first(&data, "channelMetadataRenderer")["externalId"] != id {
@@ -1305,9 +1354,14 @@ async fn read_channel(
         let empty_playlist = fresh.as_ref().is_some_and(Vec::is_empty);
         let mut fresh = fresh.unwrap_or_default();
         let mut gaps = Vec::new();
-        let checked = listed != "streams"
-            && tabs(&data).0 == Some(listed)
-            && fill(&mut videos, &fresh, &mut gaps);
+        let first_shown = videos.first().map(|v| v.url.clone());
+        let same_tab = listed != "streams" && tabs(&data).0 == Some(listed);
+        let ahead = match order {
+            Some(order) if same_tab => lead(&mut videos, &order),
+            _ => None,
+        };
+        let mut checked =
+            same_tab && fill(&mut videos, &fresh, &mut gaps) && (!ordered || ahead.is_some());
         let own = own.ok().and_then(Result::ok).unwrap_or_default();
         let own = &own["metadata"]["channelMetadataRenderer"];
         let mut only_translated = false;
@@ -1371,6 +1425,13 @@ async fn read_channel(
             gaps.retain(|&(start, _, _)| start < videos.len());
             complete_with(&mut videos, true, &stale, http, &slots).await;
             gaps.retain(|gap| !order_gap(&mut videos, gap));
+            // The list may be sorted by something else: only the exact times say that it is not.
+            if ahead > Some(0) {
+                let upto = videos
+                    .iter()
+                    .position(|v| Some(&v.url) == first_shown.as_ref());
+                checked &= upto.is_some_and(|i| newest_first(&videos[..=i]));
+            }
         } else {
             only_listed(&mut videos);
         }
