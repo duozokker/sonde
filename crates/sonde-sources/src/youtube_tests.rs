@@ -1041,6 +1041,24 @@ fn exact_labels_and_counts_replace_abbreviations() {
 }
 
 #[test]
+fn a_channel_without_a_badge_differs_from_one_whose_title_did_not_come() {
+    let mut data = channel_page();
+    for icon in ["CHECK_CIRCLE_FILLED", "AUDIO_BADGE"] {
+        data["header"]["pageHeaderViewModel"]["title"] = json!({ "imageName": icon });
+        let got = channel(&data, &Value::Null).unwrap();
+        assert_eq!(got.fields["verified"], true);
+    }
+    data["header"]["pageHeaderViewModel"]["title"] = json!({ "content": "Example Channel" });
+    let got = channel(&data, &Value::Null).unwrap();
+    assert_eq!(got.fields["verified"], false);
+    assert!(!marked(&got, "missing", "verified"));
+    data["header"] = json!({});
+    let got = channel(&data, &Value::Null).unwrap();
+    assert!(!got.fields.contains_key("verified"));
+    assert!(marked(&got, "missing", "verified"));
+}
+
+#[test]
 fn a_missing_description_differs_from_an_empty_one() {
     let mut data = channel_page();
     let meta = &mut data["metadata"]["channelMetadataRenderer"];
