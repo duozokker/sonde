@@ -1433,8 +1433,18 @@ fn channel(data: &Value, about: &Value) -> SondeResult<Record> {
     }
     let total = |key: &str| count(str_at(more, key));
     let title = &first(&data["header"], "pageHeaderViewModel")["title"];
-    let badge = find(title, "imageName");
-    let verified = badge.iter().any(|b| *b == "CHECK_CIRCLE_FILLED");
+    let title = &title["dynamicTextViewModel"]["text"];
+    let icons = find(title, "imageName");
+    // The badge stands behind the name, a note for the official channel of an artist. Only a
+    // name without any icon says that there is none: another icon may be a badge we do not know.
+    let known = |icon: &&Value| **icon == "CHECK_CIRCLE_FILLED" || **icon == "AUDIO_BADGE";
+    let verified = if str_at(title, "/content").is_empty() {
+        None
+    } else if icons.is_empty() {
+        Some(false)
+    } else {
+        icons.iter().any(known).then_some(true)
+    };
     let joined = label(&more["joinedDateText"]);
     let mut record = Record {
         title: name.to_owned(),
@@ -1444,11 +1454,14 @@ fn channel(data: &Value, about: &Value) -> SondeResult<Record> {
             ("handle", handle(&url).into()),
             ("location", more["country"].clone()),
             ("joined", date(&joined).into()),
-            ("verified", verified.then_some(true).into()),
+            ("verified", verified.into()),
         ]),
         url,
         ..Record::default()
     };
+    if verified.is_none() {
+        lacks(&mut record, "verified");
+    }
     if let Some(description) = own["description"].as_str() {
         record
             .fields

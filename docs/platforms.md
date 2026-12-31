@@ -42,7 +42,7 @@ Instagram was measured again on 30 December 2026 with 40 targets per row, once, 
 Germany. Of the four profiles, two are for adults only and ask visitors to log in, one is private, and
 one has no embed page to tell its number of posts. 37 posts were compared with
 another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
-Likes are missing where the account hides them.
+Likes and views are missing where the account hides them, and `hidden` then names both.
 A post that several accounts published together stands in the list of each, under the name of one.
 `with` has the profile URLs of the others, as Instagram names them for that post.
 The time for 10 posts is from before 12 more were read to find the newest.
@@ -115,7 +115,7 @@ A caption that the page does not hold at all is `missing` as `text`, and so is a
 Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
 
 A picture on Instagram comes as it was posted, mostly 1,080 or 1,440 wide, and not in the 640 of the
-page. Only where Instagram names no whole one it is that.
+page. Where Instagram names no whole one, it is the one of the page.
 
 ## Places
 
@@ -223,6 +223,9 @@ The `missing` list names unknown totals and absent channel IDs, `time` where the
 publishing is not known, and `original text` where YouTube gave a title or description only in its
 own translation. A missing `description` means no
 full description was supplied. An explicitly empty description counts as present.
+A channel's `verified` says whether its title carries a badge, the check mark or the note of an
+official artist channel. When the title came in another form or with an icon Sonde does not
+know, it is `missing`.
 Views and likes come from several snapshots. Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.
