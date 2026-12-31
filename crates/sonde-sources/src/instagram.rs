@@ -317,6 +317,7 @@ fn post(item: &Value) -> Option<Record> {
             ("likes", shown("like_count")),
             ("comments", count(&item["comment_count"])),
             ("views", shown("play_count")),
+            ("hidden", hidden.then(|| json!(["likes", "views"])).into()),
             ("media", media.into()),
         ]),
         ..Record::default()
@@ -1143,7 +1144,7 @@ mod tests {
         assert_eq!(got.fields["author"], "Example");
         assert_eq!(got.fields["likes"], 9);
         assert_eq!(got.fields["media"][1]["type"], "video");
-        assert!(!got.fields.contains_key("missing"));
+        assert!(!got.fields.contains_key("missing") && !got.fields.contains_key("hidden"));
         item["carousel_media"][0] = json!({});
         let got = post(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
@@ -1163,6 +1164,7 @@ mod tests {
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);
+        assert_eq!(got.fields["hidden"], json!(["likes", "views"]));
         assert!(post(&json!({})).is_none());
     }
 
