@@ -214,6 +214,15 @@ fn borrows(post: &Record) -> bool {
     original.iter().any(|k| post.fields.contains_key(*k))
 }
 
+/// The page behind LinkedIn's own redirect, which names it in its query.
+fn leads_to(link: &str) -> Option<String> {
+    let link = Url::parse(link).ok()?;
+    let ours = link.domain()?.ends_with(".linkedin.com") && link.path() == "/redir/redirect";
+    let mut query = link.query_pairs().filter(|_| ours);
+    let page = query.find(|(key, _)| key == "url")?.1.into_owned();
+    (page.starts_with("https://") || page.starts_with("http://")).then_some(page)
+}
+
 fn media(card: &str) -> Value {
     let mut all: Vec<Value> = PICTURE
         .captures_iter(card)
@@ -235,7 +244,11 @@ fn media(card: &str) -> Value {
     all.extend(link.map(|l| {
         let l = text(l);
         // A shared page keeps its query, which may name it.
-        let l = if l.contains("trk=") { clean(&l) } else { l };
+        let l = match leads_to(&l) {
+            Some(page) => page,
+            None if l.contains("trk=") => clean(&l),
+            None => l,
+        };
         json!({ "type": "link", "url": l })
     }));
     all.into()
@@ -881,12 +894,18 @@ fn sharer(post: &mut Record, html: &str) {
     if post.fields.contains_key("author") {
         return;
     }
+    let address = crate::embedded::meta(html, "og:url");
+    let number = |url: &str| Some(URN.captures_iter(url).last()?[2].to_owned());
+    // The head of another post, such as the original, names somebody else.
+    if number(&address).is_none_or(|n| Some(n) != number(&post.url)) {
+        return;
+    }
     let title = crate::embedded::meta(html, "og:title");
     let name = title.strip_prefix("See ");
-    let Some(name) = name.and_then(|t| t.strip_suffix("’s activity on LinkedIn")) else {
+    let name = name.and_then(|t| t.strip_suffix("’s activity on LinkedIn"));
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
         return;
     };
-    let address = crate::embedded::meta(html, "og:url");
     post.title = format!("{name}: {}", headline(&post.text));
     let known = fields([("author", name.into()), ("handle", handle(&address).into())]);
     post.fields.extend(known);

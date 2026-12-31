@@ -144,18 +144,21 @@ pub(crate) async fn graphql(
     req.body = Some(Sensitive::new(form.query().unwrap_or_default()));
     let got = http.fetch(req.clone()).await;
     let refused = got.as_ref().is_ok_and(|got| got.status == 401);
-    match got
+    let unanswered = || upstream("the site did not answer this query");
+    let failed = match got
         .and_then(web::good)
         .and_then(|got| web::parse(&got.body))
     {
         Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
-        got => {
-            if let Some(data) = got.ok().and_then(told) {
+        Err(e) => e,
+        Ok(answer) => match told(answer) {
+            Some(data) => {
                 http.shown(&req.url);
                 return Ok(data);
             }
-        }
-    }
+            None => unanswered(),
+        },
+    };
     // How an address is told that it asked too much, or that it is not welcome at all.
     if refused {
         let instagram = site.contains("instagram.com");
@@ -166,9 +169,12 @@ pub(crate) async fn graphql(
         };
         http.login(&req.url, pause)?;
     }
+    if !http.has_fallback_proxy() {
+        return Err(failed);
+    }
     req.via_fallback = true;
     let got = web::json(http, req).await?;
-    told(got).ok_or_else(|| upstream("the site did not answer this query"))
+    told(got).ok_or_else(unanswered)
 }
 
 /// The data of an answer. With errors it may lack anything, and a good one never has any.
@@ -196,7 +202,12 @@ async fn carried(
     let mut req = FetchRequest::new(url);
     req.timeout_ms = 8_000;
     // A profile sends some addresses to the login form, which is a page like any other.
-    for via_fallback in [false, true] {
+    let tries: &[bool] = if http.has_fallback_proxy() {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &via_fallback in tries {
         req.via_fallback = via_fallback;
         let html = match send(http, req.clone()).await {
             Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
@@ -2175,6 +2186,61 @@ mod tests {
             let error = ask_for(&nobody, path, Some(3)).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::NotFound, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn skips_duplicate_fallback_retry_without_fallback_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct DirectOnly(AtomicUsize, Option<ErrorCode>);
+        #[async_trait]
+        impl Fetcher for DirectOnly {
+            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+                self.0.fetch_add(1, Relaxed);
+                if let Some(code) = self.1 {
+                    return Err(SondeError::new(code, "no answer"));
+                }
+                Ok(FetchResponse {
+                    final_url: req.url,
+                    status: 200,
+                    headers: HeaderList::default(),
+                    body: "{}".into(),
+                    truncated: false,
+                    redirects: Vec::new(),
+                    challenge: ChallengeVerdict::default(),
+                    elapsed_ms: 0,
+                })
+            }
+            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+                ChallengeVerdict::default()
+            }
+            fn has_fallback_proxy(&self) -> bool {
+                false
+            }
+        }
+
+        let ask = async |direct: &DirectOnly| {
+            let site = "https://www.instagram.com/graphql/query";
+            graphql(direct, site, BrowserProfile::Firefox151, PROFILE, json!({}))
+                .await
+                .unwrap_err()
+                .code
+        };
+        let hung = DirectOnly(AtomicUsize::new(0), Some(ErrorCode::Timeout));
+        assert_eq!(ask(&hung).await, ErrorCode::Timeout, "the reason stays");
+        let direct = DirectOnly(AtomicUsize::new(0), None);
+        assert_eq!(ask(&direct).await, ErrorCode::UpstreamFailed);
+        assert_eq!(
+            direct.0.load(Relaxed),
+            1,
+            "must not repeat the same direct request when no fallback proxy exists"
+        );
+        assert!(
+            carried(&direct, "example", "xig_user_by_username", |_| true)
+                .await
+                .is_err()
+        );
+        assert_eq!(direct.0.load(Relaxed), 2);
     }
 
     #[test]

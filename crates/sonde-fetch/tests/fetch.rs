@@ -679,12 +679,19 @@ async fn a_spent_budget_stops_what_is_under_way() {
     assert_eq!(paid("/refused"), 1, "the second proxy is not asked");
     assert_eq!(paid("/slow"), 0, "nor the first, once it is spent");
 
-    // Seven times nine pages of 16 KiB that only lead on.
+    // Six full nine-hop chains stay under 1 MB; the seventh spends the rest mid-chain
+    // and stops before the next hop goes through the proxy.
     let two = fetcher();
-    for _ in 0..7 {
+    for _ in 0..6 {
         assert_eq!(ask(&two, "/hop/9").await, 200);
     }
+    assert_eq!(ask(&two, "/hop/9").await, 403, "stops mid-chain once spent");
     assert_eq!(ask(&two, "/hop/9").await, 403, "they cost too");
+    assert_eq!(
+        paid("/hop/0"),
+        6,
+        "no redirect hop goes out after the budget is spent"
+    );
 }
 
 #[tokio::test]
@@ -1061,4 +1068,455 @@ async fn a_login_after_an_answer_means_asked_too_often() {
     assert_eq!(got.body, "in");
     fetcher.shown(&url);
     fetcher.login(&url, hour).unwrap();
+}
+
+#[tokio::test]
+async fn stalled_proxy_renewal_leaves_direct_and_healthy_proxy_warm() {
+    let origin = Server::start(|_| Reply::html("direct")).await;
+    let good_proxy = Server::start(tunnel_to(|_| Reply::html("good"))).await;
+    let hung_proxy = Server::start(|_| Reply::html("late").delayed(Duration::from_secs(60))).await;
+
+    let guard = TestGuard::with(&[
+        ("site.test", origin.addr),
+        ("good.proxy", good_proxy.addr),
+        ("hung.proxy", hung_proxy.addr),
+    ]);
+    let fetcher = WreqFetcher::new(guard, None).unwrap();
+    let url = origin.url_for("site.test", "/");
+    let good_cfg =
+        ProxyConfig::parse(&format!("http://good.proxy:{}", good_proxy.addr.port())).unwrap();
+    let hung_cfg =
+        ProxyConfig::parse(&format!("http://hung.proxy:{}", hung_proxy.addr.port())).unwrap();
+
+    // Warm direct and good_proxy pools.
+    assert_eq!(
+        fetcher
+            .fetch(FetchRequest::new(url.clone()))
+            .await
+            .unwrap()
+            .body,
+        "direct"
+    );
+    let mut via_good = FetchRequest::new(url.clone());
+    via_good.proxy = Some(good_cfg);
+    assert_eq!(fetcher.fetch(via_good.clone()).await.unwrap().body, "good");
+
+    let direct_conn_before = origin.seen().last().unwrap().connection;
+    let good_conn_before = good_proxy.seen().last().unwrap().connection;
+
+    // Timeout through hung_proxy (>= STUCK) renews ONLY hung_proxy's client slot.
+    let mut via_hung = FetchRequest::new(url.clone());
+    via_hung.proxy = Some(hung_cfg);
+    via_hung.timeout_ms = 1_150;
+    let err = fetcher.fetch(via_hung).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout);
+
+    // Direct and good_proxy connections stay warm and are reused.
+    assert_eq!(
+        fetcher.fetch(FetchRequest::new(url)).await.unwrap().body,
+        "direct"
+    );
+    assert_eq!(fetcher.fetch(via_good).await.unwrap().body, "good");
+    assert_eq!(origin.seen().last().unwrap().connection, direct_conn_before);
+    assert_eq!(
+        good_proxy.seen().last().unwrap().connection,
+        good_conn_before
+    );
+}
+
+#[tokio::test]
+async fn has_fallback_proxy_reflects_active_configuration() {
+    let guard = TestGuard::with(&[]);
+    let proxy = ProxyConfig::parse("http://proxy.test:8080").unwrap();
+    let direct = WreqFetcher::new(guard.clone(), None).unwrap();
+    assert!(!direct.has_fallback_proxy());
+    let with_fb = WreqFetcher::new(guard.clone(), None)
+        .unwrap()
+        .with_fallback_proxies([proxy.clone()]);
+    assert!(with_fb.has_fallback_proxy());
+    let with_default = WreqFetcher::new(guard, Some(proxy.clone()))
+        .unwrap()
+        .with_fallback_proxies([proxy]);
+    assert!(!with_default.has_fallback_proxy());
+}
+
+#[tokio::test]
+async fn timeout_rotates_proxy_once_not_twice() {
+    use std::sync::Mutex;
+
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let first_seen = Arc::new(Mutex::new(None::<usize>));
+    let mut servers = Vec::new();
+    for idx in 0..3usize {
+        let first_seen = first_seen.clone();
+        servers.push(
+            Server::start(tunnel_to(move |seen| {
+                if seen.target.ends_with("/probe") {
+                    *first_seen.lock().unwrap() = Some(idx);
+                    return Reply::html(&idx.to_string());
+                }
+                let first = first_seen.lock().unwrap().unwrap();
+                if idx == first {
+                    Reply::html("dead").delayed(Duration::from_secs(60))
+                } else {
+                    Reply::html(&idx.to_string())
+                }
+            }))
+            .await,
+        );
+    }
+    let proxies = servers
+        .iter()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(TestGuard::with(&[("wall.test", wall.addr)]), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |path: &str, timeout_ms: u64| {
+        let url = format!("http://wall.test:{}{path}", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+
+    let first: usize = String::from_utf8(ask("/probe", 5_000).await.unwrap().body.to_vec())
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Single timeout >= STUCK must rotate once from `first` to `(first + 1) % 3`, not twice.
+    assert_eq!(
+        ask("/hang", 1_150).await.unwrap_err().code,
+        ErrorCode::Timeout
+    );
+    let next: usize = String::from_utf8(ask("/next", 5_000).await.unwrap().body.to_vec())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        next,
+        (first + 1) % 3,
+        "timeout must rotate proxy once, not twice"
+    );
+}
+
+#[tokio::test]
+async fn slow_setup_before_send_does_not_blame_working_proxy() {
+    use sonde_proto::{EgressGuard, EgressPolicy, SondeResult, ValidatedAddr, async_trait};
+    use std::{
+        net::{IpAddr, SocketAddr},
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    struct SlowOnceGuard {
+        policy: EgressPolicy,
+        addr: SocketAddr,
+        sleep_next: AtomicBool,
+    }
+
+    #[async_trait]
+    impl EgressGuard for SlowOnceGuard {
+        fn policy(&self) -> &EgressPolicy {
+            &self.policy
+        }
+        fn validate_url(&self, _: &Url) -> SondeResult<()> {
+            Ok(())
+        }
+        fn validate_ip(&self, _: IpAddr) -> SondeResult<()> {
+            Ok(())
+        }
+        async fn resolve_and_validate(&self, url: &Url) -> SondeResult<ValidatedAddr> {
+            if self.sleep_next.swap(false, SeqCst) {
+                // Exceeds STUCK (1s) before the request is ever sent to the proxy.
+                tokio::time::sleep(Duration::from_millis(1_050)).await;
+            }
+            Ok(ValidatedAddr {
+                host: url.host_str().unwrap_or_default().to_owned(),
+                port: url.port_or_known_default().unwrap(),
+                addrs: vec![self.addr],
+            })
+        }
+    }
+
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let slow = || {
+        Server::start(tunnel_to(|_| {
+            Reply::html("in").delayed(Duration::from_millis(250))
+        }))
+    };
+    let both = [slow().await, slow().await];
+    let proxies = both
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let guard = Arc::new(SlowOnceGuard {
+        policy: EgressPolicy::default(),
+        addr: wall.addr,
+        sleep_next: AtomicBool::new(false),
+    });
+    let fetcher = WreqFetcher::new(guard.clone(), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |timeout_ms| {
+        let url = format!("http://wall.test:{}/", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+
+    // Call 0 warms the first proxy.
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    // Call 1 spends 1050ms in DNS setup and only ~150ms (< STUCK) waiting on the proxy.
+    guard.sleep_next.store(true, SeqCst);
+    assert_eq!(ask(1_200).await.unwrap_err().code, ErrorCode::Timeout);
+    // Call 2 must still use the exact same working proxy.
+    assert_eq!(ask(10_000).await.unwrap().body, "in");
+    let used = both.iter().filter(|p| !p.seen().is_empty()).count();
+    assert_eq!(
+        used, 1,
+        "slow pre-send setup must not rotate a healthy proxy"
+    );
+}
+
+#[tokio::test]
+async fn fallback_never_retries_same_exit_while_another_is_untried() {
+    use std::sync::Mutex;
+
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let first_seen = Arc::new(Mutex::new(None::<usize>));
+    let mut servers = Vec::new();
+    for idx in 0..3usize {
+        let first_seen = first_seen.clone();
+        servers.push(
+            Server::start(tunnel_to(move |seen| {
+                if seen.target.ends_with("/probe") {
+                    *first_seen.lock().unwrap() = Some(idx);
+                    return Reply::html(&idx.to_string());
+                }
+                let a = first_seen.lock().unwrap().unwrap();
+                let b = (a + 1) % 3;
+                let c = (a + 2) % 3;
+                if idx == a {
+                    Reply::new(403, "refused-a")
+                } else if idx == b {
+                    if seen.target.ends_with("/slow") {
+                        Reply::new(403, "refused-b").delayed(Duration::from_millis(250))
+                    } else {
+                        Reply::new(403, "refused-b")
+                    }
+                } else if idx == c && seen.target.ends_with("/slow") {
+                    Reply::html("reached-c")
+                } else {
+                    Reply::new(403, "refused-c")
+                }
+            }))
+            .await,
+        );
+    }
+    let proxies = servers
+        .iter()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = Arc::new(
+        WreqFetcher::new(TestGuard::with(&[("wall.test", wall.addr)]), None)
+            .unwrap()
+            .with_fallback_proxies(proxies),
+    );
+    let ask = |path: &str| {
+        let fetcher = fetcher.clone();
+        let url = format!("http://wall.test:{}{path}", wall.addr.port());
+        async move {
+            let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+            req.via_fallback = true;
+            fetcher.fetch(req).await
+        }
+    };
+
+    // Learn which exit starts first (`a`).
+    assert_eq!(ask("/probe").await.unwrap().status, 200);
+
+    // Req 1 (/slow): tries `a` (403 -> wall moves to `b`), then waits 250ms on `b`.
+    // Req 2 (/fast, started at 60ms): tries `b` (403 -> `c`), `c` (403 -> wraps wall back to `a`).
+    // When Req 1 finishes on `b`, `after(host, b)` returns `a`, which Req 1 already tried.
+    // Req 1 must pick untried `c` and succeed instead of retrying `a`.
+    let req1 = tokio::spawn(ask("/slow"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = ask("/fast").await;
+    let got = req1.await.unwrap().unwrap();
+    assert_eq!(
+        (got.status, got.body.as_ref()),
+        (200, b"reached-c".as_slice()),
+        "request must try the untried exit instead of repeating an already-tried one"
+    );
+}
+
+#[tokio::test]
+async fn proxy_that_sent_headers_is_not_rotated_when_body_stalls() {
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let stalling = || {
+        Server::start(tunnel_to(|seen| {
+            if seen.target.ends_with("/stall-body") {
+                // Sends 200 headers immediately, then never sends the 100-byte body.
+                Reply::new(200, "").header("Content-Length", "100")
+            } else {
+                Reply::html("in")
+            }
+        }))
+    };
+    let both = [stalling().await, stalling().await];
+    let proxies = both
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(TestGuard::with(&[("wall.test", wall.addr)]), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |path: &str, timeout_ms: u64| {
+        let url = format!("http://wall.test:{}{path}", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+
+    assert_eq!(ask("/ok", 5_000).await.unwrap().body, "in");
+    // Body stalls past STUCK (1s), triggering timeout AFTER headers were received.
+    assert_eq!(
+        ask("/stall-body", 1_200).await.unwrap_err().code,
+        ErrorCode::Timeout
+    );
+    assert_eq!(ask("/ok", 5_000).await.unwrap().body, "in");
+    let used = both.iter().filter(|p| !p.seen().is_empty()).count();
+    assert_eq!(
+        used, 1,
+        "a proxy that already sent its headers must not be rotated as silent"
+    );
+}
+
+#[tokio::test]
+async fn slow_dns_before_redirect_hop_does_not_blame_working_proxy() {
+    use sonde_proto::{EgressGuard, EgressPolicy, SondeResult, ValidatedAddr, async_trait};
+    use std::{
+        net::{IpAddr, SocketAddr},
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    struct SlowHop2Guard {
+        policy: EgressPolicy,
+        addr: SocketAddr,
+        sleep_hop2: AtomicBool,
+    }
+
+    #[async_trait]
+    impl EgressGuard for SlowHop2Guard {
+        fn policy(&self) -> &EgressPolicy {
+            &self.policy
+        }
+        fn validate_url(&self, _: &Url) -> SondeResult<()> {
+            Ok(())
+        }
+        fn validate_ip(&self, _: IpAddr) -> SondeResult<()> {
+            Ok(())
+        }
+        async fn resolve_and_validate(&self, url: &Url) -> SondeResult<ValidatedAddr> {
+            if url.path() == "/hop2" && self.sleep_hop2.swap(false, SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1_050)).await;
+            }
+            Ok(ValidatedAddr {
+                host: url.host_str().unwrap_or_default().to_owned(),
+                port: url.port_or_known_default().unwrap(),
+                addrs: vec![self.addr],
+            })
+        }
+    }
+
+    let wall = Server::start(|_| Reply::new(403, "no")).await;
+    let proxy = || {
+        let port = wall.addr.port();
+        Server::start(tunnel_to(move |seen| {
+            if seen.target.ends_with("/hop1") {
+                Reply::redirect(302, &format!("http://wall.test:{port}/hop2"))
+            } else if seen.target.ends_with("/hop2") {
+                Reply::html("in").delayed(Duration::from_millis(350))
+            } else {
+                Reply::html("in")
+            }
+        }))
+    };
+    let both = [proxy().await, proxy().await];
+    let proxies = both
+        .each_ref()
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let guard = Arc::new(SlowHop2Guard {
+        policy: EgressPolicy::default(),
+        addr: wall.addr,
+        sleep_hop2: AtomicBool::new(false),
+    });
+    let fetcher = WreqFetcher::new(guard.clone(), None)
+        .unwrap()
+        .with_fallback_proxies(proxies);
+    let ask = |path: &str, timeout_ms: u64| {
+        let url = format!("http://wall.test:{}{path}", wall.addr.port());
+        let mut req = FetchRequest::new(Url::parse(&url).unwrap());
+        (req.timeout_ms, req.via_fallback) = (timeout_ms, true);
+        fetcher.fetch(req)
+    };
+
+    assert_eq!(ask("/ok", 5_000).await.unwrap().body, "in");
+    guard.sleep_hop2.store(true, SeqCst);
+    assert_eq!(
+        ask("/hop1", 1_250).await.unwrap_err().code,
+        ErrorCode::Timeout
+    );
+    assert_eq!(ask("/ok", 5_000).await.unwrap().body, "in");
+    let used = both.iter().filter(|p| !p.seen().is_empty()).count();
+    assert_eq!(
+        used, 1,
+        "slow DNS before a redirect hop must not count toward proxy silence"
+    );
+}
+
+#[tokio::test]
+async fn fallback_budget_counts_across_all_profile_and_proxy_pools() {
+    let site = Server::start(|_| Reply::new(403, "no")).await;
+    let p0 = Server::start(tunnel_to(|_| Reply::html(&"x".repeat(600_000)))).await;
+    let p1 = Server::start(tunnel_to(|_| Reply::html(&"x".repeat(600_000)))).await;
+    let proxies = [&p0, &p1]
+        .map(|p| ProxyConfig::parse(&format!("http://localhost:{}", p.addr.port())).unwrap());
+    let fetcher = WreqFetcher::new(
+        TestGuard::with(&[("a.test", site.addr), ("b.test", site.addr)]),
+        None,
+    )
+    .unwrap()
+    .with_fallback_proxies(proxies)
+    .with_fallback_budget(1);
+
+    assert!(fetcher.has_fallback_proxy());
+    let ask = |host: &str, profile: BrowserProfile| {
+        let mut req = FetchRequest::new(site.url_for(host, "/"));
+        req.profile = profile;
+        req.via_fallback = true;
+        fetcher.fetch(req)
+    };
+    // 600 KB on Chrome149 + 600 KB on Firefox151 across separate pools exceeds the 1 MB budget.
+    assert_eq!(
+        ask("a.test", BrowserProfile::Chrome149)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        ask("b.test", BrowserProfile::Firefox151)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert!(
+        !fetcher.has_fallback_proxy(),
+        "has_fallback_proxy must become false once the daily budget is spent"
+    );
+    // Further requests bypass fallback proxies and hit direct (403).
+    assert_eq!(
+        ask("a.test", BrowserProfile::Safari26)
+            .await
+            .unwrap()
+            .status,
+        403
+    );
 }

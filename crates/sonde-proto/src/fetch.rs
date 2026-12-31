@@ -322,6 +322,11 @@ pub trait Fetcher: Send + Sync {
     /// Pure classification, also used on browser-rendered HTML.
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict;
 
+    /// Whether retrying with `FetchRequest::via_fallback` can take a different exit than direct.
+    fn has_fallback_proxy(&self) -> bool {
+        true
+    }
+
     /// `RateLimited` while the site is left alone after a `429`. For a browser, which asks by
     /// itself and reports a `429` to [`Self::rest`].
     fn may_ask(&self, _: &Url) -> SondeResult<()> {
