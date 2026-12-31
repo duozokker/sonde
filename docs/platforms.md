@@ -79,6 +79,10 @@ than the post counts.
 A company address that does not exist answers with the error
 `not_found`, and the right one may be close: `company/lego-group`, not `company/the-lego-group`.
 
+The classic design has most pictures 800 wide. The rarer one, which is asked for anyway, has four of
+a post's pictures in every size, so these come in the widest one, mostly 1,280. More than five
+pictures are not shown to a visitor: `images` says how many there are.
+
 ## Reviews
 
 `sonde scrape <place> --max-items 50` lists the newest reviews below the place. Every link that

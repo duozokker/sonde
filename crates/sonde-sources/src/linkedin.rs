@@ -929,6 +929,13 @@ fn complete(post: &mut Record, counts: &Counts) {
         let video = json!([{"type": "video", "url": live}]);
         post.fields.insert("media".into(), video);
     }
+    // The classic page has most pictures 800 wide.
+    let media = post.fields.get_mut("media").and_then(Value::as_array_mut);
+    for one in media.into_iter().flatten().filter(|m| m["type"] == "image") {
+        if let Some(wider) = one["url"].as_str().and_then(|url| counts.wider(url)) {
+            one["url"] = wider.into();
+        }
+    }
 }
 
 impl LinkedIn {

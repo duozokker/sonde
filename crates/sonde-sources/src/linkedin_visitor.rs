@@ -8,6 +8,7 @@ use crate::embedded::{number, upstream};
 use crate::web;
 use futures_util::{StreamExt, stream};
 use regex::Regex;
+use serde_json::Value;
 use sonde_proto::{ErrorCode, FetchRequest, Fetcher, SondeResult, Url};
 use std::{
     collections::{HashMap, HashSet},
@@ -165,6 +166,49 @@ pub(crate) struct Counts {
     pub(crate) replies: HashMap<String, u64>,
     /// The recording of a live event, which the other design leaves out.
     pub(crate) live: Option<String>,
+    /// Every picture on the page in all its sizes, by the name LinkedIn has for it.
+    pub(crate) pictures: HashMap<String, Vec<(u64, String)>>,
+}
+
+/// What LinkedIn calls a picture whatever its size, and the size with its own name. The number at
+/// the end is a time, which can differ by a millisecond from one page to the next.
+fn picture(url: &str) -> Option<(&str, &str)> {
+    let path = url.split('?').next()?;
+    let path = path.strip_prefix("https://media.licdn.com/dms/image/v2/")?;
+    let (path, _) = path.rsplit_once('/')?;
+    path.split_once('/')
+}
+
+impl Counts {
+    /// The widest form of a picture, when the app shows the same one and has a wider one.
+    pub(crate) fn wider(&self, url: &str) -> Option<&str> {
+        let (name, size) = picture(url)?;
+        let forms = self.pictures.get(name)?;
+        let same = |form: &&(u64, String)| picture(&form.1).is_some_and(|(_, s)| s == size);
+        let (width, _) = forms.iter().find(same)?;
+        let (widest, url) = forms.iter().max_by_key(|(width, _)| *width)?;
+        (widest > width).then_some(url)
+    }
+}
+
+/// The app names a picture once and then the end of the address for each size.
+fn pictures(state: &str) -> HashMap<String, Vec<(u64, String)>> {
+    static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""rootUrl":"(https://media\.licdn\.com/dms/image/v2/[^"\\]*)","imageRenditions":(\[[^\]]*\])"#)
+            .expect("constant pattern")
+    });
+    let found = PICTURE.captures_iter(state).filter_map(|c| {
+        let (_, [root, forms]) = c.extract();
+        let forms: Vec<Value> = serde_json::from_str(forms).ok()?;
+        let forms = forms.iter().filter_map(|f| {
+            let end = f["suffixUrl"].as_str().filter(|end| !end.is_empty())?;
+            Some((f["width"].as_u64()?, format!("{root}{end}")))
+        });
+        let forms: Vec<_> = forms.collect();
+        let name = picture(&forms.first()?.1)?.0.to_owned();
+        Some((name, forms))
+    });
+    found.collect()
 }
 
 /// A number written in full. A form that nobody has seen yet, such as `1.3K`, is none.
@@ -252,6 +296,7 @@ pub(crate) fn counts(html: &str, id: &str, names: &[String]) -> Counts {
         shares,
         replies: replies.collect(),
         live: live.map(|c| c[1].to_owned()),
+        pictures: pictures(&state),
     }
 }
 
@@ -310,5 +355,27 @@ mod tests {
         assert_eq!(counts(&own).live.as_deref(), Some(video));
         let of_another = format!("{app}{event}");
         assert_eq!(counts(&of_another).live, None);
+    }
+
+    #[test]
+    fn a_picture_is_known_in_its_widest_form() {
+        let at = "https://media.licdn.com/dms/image/v2";
+        // In pieces, as the app has it.
+        let state = format!(
+            r#"{STATE} = [ '{{"rootUrl":"{at}/D4a/feedshare-","imageRenditions":[{{"width":800,"height":9,"suffixUrl":"shrink_800/B4Ag-/0/17?e=1&v=b&t=x"}},{{"wid',
+ 'th":1280,"height":9,"suffixUrl":"shrink_1280/B4AI-/0/16?e=1&v=b&t=y"}},{{"width":1228,"height":9,"suffixUrl":"image-high-res/B4AQ-/0/16?e=1&v=b&t=z"}},{{"width":2048,"suffixUrl":""}}]}}' ]"#
+        );
+        let got = counts(&state);
+        let wide = format!("{at}/D4a/feedshare-shrink_1280/B4AI-/0/16?e=1&v=b&t=y");
+        let wider = |path: &str| got.wider(&format!("{at}/{path}")).map(str::to_owned);
+        // The time at the end is another one there.
+        let small = "feedshare-shrink_800/B4Ag-/0/18?e=2&v=b&t=q";
+        assert_eq!(wider(&format!("D4a/{small}")), Some(wide));
+        assert_eq!(wider("D4a/feedshare-shrink_1280/B4AI-/0/16?e=2"), None);
+        // Another picture, and a size the app does not name: how wide that is nobody knows.
+        assert_eq!(wider(&format!("D4b/{small}")), None);
+        assert_eq!(wider("D4a/feedshare-shrink_2048/B4Aw-/0/16?e=2"), None);
+        assert_eq!(got.wider("https://example.com/a.jpg"), None);
+        assert_eq!(Counts::default().wider(at), None);
     }
 }

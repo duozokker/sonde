@@ -979,6 +979,42 @@ async fn a_search_ends_when_another_page_of_the_read_is_refused() {
     assert_eq!(got, (ErrorCode::Timeout, 0));
 }
 
+#[test]
+fn a_picture_comes_in_its_widest_form() {
+    let at = "https://media.licdn.com/dms/image/v2";
+    let picture = |name: &str| {
+        format!(
+            "<li class=\"feed-images-content__list-item\"> <img \
+             data-delayed-url=\"{at}/{name}/feedshare-shrink_800/B4Ag-/0/17?e=1&amp;t=x\">"
+        )
+    };
+    let shown =
+        "<p class=\"whitespace-pre-wrap\" data-test-id=\"main-feed-activity-card__commentary\">";
+    let (before, after) = POST.split_once(shown).unwrap();
+    let cards = format!("{}{}{shown}", picture("D4a"), picture("D4b"));
+    let classic = format!("{before}{cards}{after}");
+    let app = include_str!("../fixtures/linkedin_app.html");
+    let state = format!(
+        r#"[ '{{"rootUrl":"{at}/D4a/feedshare-","imageRenditions":[{{"width":800,"suffixUrl":"shrink_800/B4Ag-/0/18?e=1&t=y"}},{{"width":1280,"suffixUrl":"shrink_1280/B4AI-/0/17?e=1&t=z"}}]}}"#
+    );
+    let app = app.replacen("[ '", &state, 1);
+    let mut own = records(&classic).remove(0);
+    complete(&mut own, &counts(&app, "7542574946422579201", &[]));
+    let media = own.fields["media"].as_array().unwrap();
+    let urls: Vec<_> = media.iter().filter(|m| m["type"] == "image").collect();
+    assert_eq!(urls.len(), 2);
+    assert_eq!(
+        urls[0]["url"],
+        format!("{at}/D4a/feedshare-shrink_1280/B4AI-/0/17?e=1&t=z")
+    );
+    // The app does not show the other one.
+    assert_eq!(
+        urls[1]["url"],
+        format!("{at}/D4b/feedshare-shrink_800/B4Ag-/0/17?e=1&t=x")
+    );
+    assert_eq!(own.fields["shares"], 1314);
+}
+
 #[tokio::test]
 async fn who_passed_a_post_on_is_named_in_the_head_when_the_card_does_not() {
     // Such a page has no data, and its card shows only the original.
