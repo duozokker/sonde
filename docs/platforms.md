@@ -225,7 +225,8 @@ The `missing` list names unknown totals and absent channel IDs, and `original te
 gave a title or description only in its own translation. A missing `description` means no
 full description was supplied. An explicitly empty description counts as present.
 A channel's `verified` says whether its title carries a badge, the check mark or the note of an
-official artist channel. When the page came without a title it is `missing`.
+official artist channel. When the title came in another form or with an icon Sonde does not
+know, it is `missing`.
 Views and likes come from several snapshots. Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned
 or comments are off. The displayed total includes replies.

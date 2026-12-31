@@ -57,7 +57,8 @@ fn lockup_of(id: &str, age: &str) -> Value {
 fn channel_page() -> Value {
     json!({
         "header": {
-            "pageHeaderViewModel":{"title":{"imageName":"CHECK_CIRCLE_FILLED"}},
+            "pageHeaderViewModel":{"title":{"dynamicTextViewModel":{"text":{"content":"Example Channel",
+                "attachmentRuns":[{"imageName":"CHECK_CIRCLE_FILLED"}]}}}},
             "showEngagementPanelEndpoint": { "token": "about" },
         },
         "metadata": { "channelMetadataRenderer": {
@@ -1041,21 +1042,37 @@ fn exact_labels_and_counts_replace_abbreviations() {
 }
 
 #[test]
-fn a_channel_without_a_badge_differs_from_one_whose_title_did_not_come() {
-    let mut data = channel_page();
-    for icon in ["CHECK_CIRCLE_FILLED", "AUDIO_BADGE"] {
-        data["header"]["pageHeaderViewModel"]["title"] = json!({ "imageName": icon });
+fn a_channel_without_a_badge_differs_from_one_whose_badge_is_not_known() {
+    let read = |title: Value| {
+        let mut data = channel_page();
+        data["header"]["pageHeaderViewModel"]["title"] = title;
         let got = channel(&data, &Value::Null).unwrap();
-        assert_eq!(got.fields["verified"], true);
+        let verified = got.fields.get("verified").and_then(Value::as_bool);
+        assert_eq!(marked(&got, "missing", "verified"), verified.is_none());
+        verified
+    };
+    let named = |runs: Value| json!({ "dynamicTextViewModel": { "text": { "content": "Example Channel", "attachmentRuns": runs } } });
+    let icon = |name: &str| {
+        json!({ "element": { "type": { "imageType": { "image": { "sources": [
+            { "clientResource": { "imageName": name } }] } } } } })
+    };
+    for name in ["CHECK_CIRCLE_FILLED", "AUDIO_BADGE"] {
+        assert_eq!(read(named(json!([icon(name)]))), Some(true));
+        assert_eq!(read(named(json!([icon("OTHER"), icon(name)]))), Some(true));
     }
-    data["header"]["pageHeaderViewModel"]["title"] = json!({ "content": "Example Channel" });
-    let got = channel(&data, &Value::Null).unwrap();
-    assert_eq!(got.fields["verified"], false);
-    assert!(!marked(&got, "missing", "verified"));
-    data["header"] = json!({});
-    let got = channel(&data, &Value::Null).unwrap();
-    assert!(!got.fields.contains_key("verified"));
-    assert!(marked(&got, "missing", "verified"));
+    assert_eq!(read(named(json!([]))), Some(false));
+    assert_eq!(read(named(Value::Null)), Some(false));
+    // An icon we do not know may be a badge, and another form of the title may hold it elsewhere.
+    assert_eq!(read(named(json!([icon("OTHER")]))), None);
+    let nameless = json!({ "dynamicTextViewModel": {} });
+    for title in [
+        json!({}),
+        json!({ "simpleText": "Example Channel" }),
+        nameless,
+        Value::Null,
+    ] {
+        assert_eq!(read(title), None);
+    }
 }
 
 #[test]
