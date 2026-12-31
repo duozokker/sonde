@@ -13,7 +13,7 @@ use sonde_proto::{
     DateTime, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchTopic, Sensitive,
     SondeError, SondeResult, Source, Url, async_trait,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
 
 #[derive(Default)]
@@ -217,6 +217,7 @@ impl X {
             add(&mut posts, list, handle);
         }
         let mut all = true;
+        let mut seen = HashSet::new();
         while let Some(at) = next
             .take()
             .filter(|_| limit.is_some_and(|n| posts.len() < n))
@@ -226,10 +227,22 @@ impl X {
                 all = false;
                 break;
             }
+            seen.insert(at.clone());
             // What is there already counts more than a page that fails.
             match page(Some(at)).await {
-                Ok(more) if add(&mut posts, &more, handle) => next = cursor(&more),
-                Ok(_) => {}
+                Ok(more) => {
+                    let fresh = add(&mut posts, &more, handle);
+                    let bottom = cursor(&more);
+                    if bottom.as_ref().is_some_and(|c| seen.contains(c)) {
+                        // X leads back to a page we had, so what is below stays unseen.
+                        all = limit.is_some_and(|n| posts.len() >= n);
+                    } else if fresh {
+                        next = bottom;
+                    } else if bottom.is_some() && !find(&more, "tweet_results").is_empty() {
+                        // Nothing new, but not the empty page a list ends with either.
+                        all = false;
+                    }
+                }
                 Err(_) => all = false,
             }
         }
@@ -1507,6 +1520,104 @@ mod tests {
             };
             let got = X::default().read(&url, None, &site).await;
             assert_eq!(got.unwrap_err().code, want, "{refused} {down}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_that_stops_early_says_so() {
+        /// Answers the second page with `second`, and the third with two more posts.
+        struct Pages {
+            second: Value,
+            asked: AtomicU32,
+        }
+        #[async_trait]
+        impl Fetcher for Pages {
+            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+                let url = req.url.to_string();
+                let vars = req.url.query_pairs().find(|(k, _)| k == "variables");
+                let vars: Value =
+                    serde_json::from_str(&vars.map_or("{}".into(), |(_, v)| v)).unwrap();
+                let body = if url.contains("activate") {
+                    json!({ "guest_token": "1" })
+                } else if url.contains("UserByScreenName") {
+                    json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
+                        "screen_name": "ada", "name": "Ada", "statuses_count": 4 } } } } })
+                } else if url.contains("UserOriginalsTimeline") {
+                    json!([])
+                } else {
+                    self.asked.fetch_add(1, Relaxed);
+                    match vars["cursor"].as_str() {
+                        None => json!([post("A", 20), bottom("c1")]),
+                        Some("c1") => self.second.clone(),
+                        Some("c2") => json!([post("C", 18), post("D", 17), bottom("c3")]),
+                        other => panic!("unexpected cursor: {other:?}"),
+                    }
+                };
+                Ok(FetchResponse {
+                    final_url: req.url,
+                    status: 200,
+                    headers: HeaderList::default(),
+                    body: Bytes::from(body.to_string()),
+                    truncated: false,
+                    redirects: Vec::new(),
+                    challenge: ChallengeVerdict::default(),
+                    elapsed_ms: 0,
+                })
+            }
+            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+                ChallengeVerdict::default()
+            }
+        }
+        fn post(id: &str, day: u8) -> Value {
+            json!({ "tweet_results": { "result": old(id, "Hi", day) } })
+        }
+        fn bottom(at: &str) -> Value {
+            json!({ "cursorType": "Bottom", "value": at })
+        }
+        let of_another = || new("Z", "bob", None, 1_797_674_400_000);
+        for (second, limit, want, asked, cut) in [
+            (json!([post("B", 19), bottom("c2")]), 4, "ABCD", 3, false),
+            // Back to a page we had: with a new post, an old one or none.
+            (json!([post("B", 19), bottom("c1")]), 4, "AB", 2, true),
+            (json!([post("A", 20), bottom("c1")]), 4, "A", 2, true),
+            (json!([bottom("c1")]), 4, "A", 2, true),
+            (json!([post("B", 19), bottom("c1")]), 2, "AB", 2, false),
+            // On to a new page, but with nothing new of this account.
+            (json!([post("A", 20), bottom("c2")]), 4, "A", 2, true),
+            (json!([of_another(), bottom("c2")]), 4, "A", 2, true),
+            (
+                json!([{ "tweet_results": {} }, bottom("c2")]),
+                4,
+                "A",
+                2,
+                true,
+            ),
+            // So a list ends.
+            (json!([post("A", 20)]), 4, "A", 2, false),
+            (json!([]), 4, "A", 2, false),
+            (json!([bottom("c2")]), 4, "A", 2, false),
+        ] {
+            let case = second.to_string();
+            let site = Pages {
+                second,
+                asked: AtomicU32::new(0),
+            };
+            let got = X::default()
+                .read(&at("https://x.com/ada"), Some(limit), &site)
+                .await
+                .unwrap();
+            let ids: String = got[1..]
+                .iter()
+                .map(|r| r.url.rsplit('/').next().unwrap())
+                .collect();
+            assert_eq!(
+                (ids.as_str(), site.asked.load(Relaxed), got[0].cut),
+                (want, asked, cut),
+                "{case} {limit}"
+            );
+            let missing = got[0].fields.get("missing").map(Value::to_string);
+            let named = missing.is_some_and(|m| m.contains("older posts"));
+            assert_eq!(named, cut, "{case} {limit}");
         }
     }
 

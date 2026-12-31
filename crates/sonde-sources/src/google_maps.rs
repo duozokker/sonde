@@ -57,6 +57,9 @@ impl Fetcher for Hurried<'_> {
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         self.0.classify(status, headers, body)
     }
+    fn has_fallback_proxy(&self) -> bool {
+        self.0.has_fallback_proxy()
+    }
 }
 
 /// Width in metres, longitude and latitude of what the map shows.

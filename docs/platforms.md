@@ -114,11 +114,6 @@ handed on: where the exact one is absent and the other could be rounded, `missin
 A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
 Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
 
-TikTok gives many counts twice, once exact and once rounded like 1.2 million. Only exact ones are
-handed on: where the exact one is absent and the other could be rounded, `missing` names the count.
-A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
-Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
-
 ## Places
 
 `sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and
@@ -221,8 +216,9 @@ comments are off. Lists retry a missing total once within the same time budget. 
 checks the comment panel for a count. Each record lists abbreviated counts in `rounded`.
 For example, 2.1K likes gives `"likes": 2100, "rounded": ["likes"]`. An exact label like
 2,135 likes takes precedence when available in the same response.
-The `missing` list names unknown totals and absent channel IDs, and `original text` where YouTube
-gave a title or description only in its own translation. A missing `description` means no
+The `missing` list names unknown totals and absent channel IDs, `time` where the exact time of
+publishing is not known, and `original text` where YouTube gave a title or description only in its
+own translation. A missing `description` means no
 full description was supplied. An explicitly empty description counts as present.
 Views and likes come from several snapshots. Sonde keeps the highest of each. When comments were requested,
 `comments_end: true` on the video means the last page of top-level comments was returned

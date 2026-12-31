@@ -17,9 +17,9 @@ use sonde_proto::{
 };
 use std::{
     collections::HashMap,
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use wreq::{
@@ -32,6 +32,8 @@ use wreq_util::{Emulation, Platform, Profile};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_PER_HOST: usize = 32;
+/// Maximum cached `(profile, proxy)` clients; keeps ad-hoc per-request proxies bounded.
+const MAX_CLIENT_SLOTS: usize = 128;
 /// How long a host that refused a direct request is asked through the fallback proxy.
 const WALL_MEMORY: Duration = Duration::from_secs(600);
 const MAX_WALLED: usize = 4096;
@@ -44,69 +46,131 @@ const STUCK: Duration = Duration::from_secs(1);
 const REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 const REDIRECT_DRAIN_TIME: Duration = Duration::from_millis(250);
 
-/// One pooled client per [`BrowserProfile`], built when first needed: a command usually
-/// needs one of eight.
-struct Clients {
-    resolver: Option<PinnedResolver>,
-    chrome: Slot,
-    firefox: Slot,
-    safari: Slot,
-    raw: Slot,
+/// Hashable identity of a proxy exit. Never logged.
+#[derive(Clone, PartialEq, Eq)]
+struct ProxyKey(ProxyConfig);
+
+impl Hash for ProxyKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.scheme.as_str().hash(state);
+        self.0.host.hash(state);
+        self.0.port.hash(state);
+        self.0.username.as_ref().map(|s| s.expose()).hash(state);
+        self.0.password.as_ref().map(|s| s.expose()).hash(state);
+    }
 }
 
-/// A client, and how many were thrown away before it.
-type Slot = Mutex<(u64, Option<Client>)>;
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientKey {
+    profile: BrowserProfile,
+    proxy: Option<ProxyKey>,
+}
+
+impl ClientKey {
+    fn new(profile: BrowserProfile, proxy: Option<&ProxyConfig>) -> Self {
+        Self {
+            profile,
+            proxy: proxy.cloned().map(ProxyKey),
+        }
+    }
+}
+
+/// One pooled client per `(BrowserProfile, proxy exit)`, built lazily.
+///
+/// Isolating each proxy exit from direct traffic and from other proxies keeps warm
+/// HTTP/2 connections alive when one tunnel stalls and has to be renewed.
+struct Clients {
+    resolver: Option<PinnedResolver>,
+    slots: Mutex<HashMap<ClientKey, ClientSlot>>,
+}
+
+struct ClientSlot {
+    age: u64,
+    client: Option<Client>,
+    last_used: Instant,
+}
 
 impl Clients {
     fn new(resolver: Option<PinnedResolver>) -> Self {
         Self {
             resolver,
-            chrome: Slot::default(),
-            firefox: Slot::default(),
-            safari: Slot::default(),
-            raw: Slot::default(),
+            slots: Mutex::default(),
         }
     }
 
-    fn slot(&self, profile: BrowserProfile) -> MutexGuard<'_, (u64, Option<Client>)> {
-        let slot = match profile {
-            BrowserProfile::Chrome149 => &self.chrome,
-            BrowserProfile::Firefox151 => &self.firefox,
-            BrowserProfile::Safari26 => &self.safari,
-            BrowserProfile::Raw => &self.raw,
-        };
-        slot.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn get(&self, profile: BrowserProfile) -> SondeResult<Client> {
-        let mut slot = self.slot(profile);
-        if let Some(client) = &slot.1 {
-            return Ok(client.clone());
+    fn get(
+        &self,
+        profile: BrowserProfile,
+        proxy: Option<&ProxyConfig>,
+    ) -> SondeResult<(u64, Client)> {
+        let key = ClientKey::new(profile, proxy);
+        let now = Instant::now();
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = slots.get_mut(&key)
+                && let Some(client) = &slot.client
+            {
+                slot.last_used = now;
+                return Ok((slot.age, client.clone()));
+            }
         }
-        let built = client(profile, self.resolver.as_ref())
-            .map_err(|_| SondeError::internal("could not initialise the HTTP client"))?;
-        Ok(slot.1.insert(built).clone())
+        // Build outside the lock so BoringSSL/client setup never blocks concurrent lookups.
+        let built = client(profile, self.resolver.as_ref(), proxy)?;
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots.len() >= MAX_CLIENT_SLOTS
+            && !slots.contains_key(&key)
+            && let Some(oldest) = slots
+                .iter()
+                .filter(|(k, _)| k.proxy.is_some())
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            slots.remove(&oldest);
+        }
+        let slot = slots.entry(key).or_insert(ClientSlot {
+            age: 0,
+            client: None,
+            last_used: now,
+        });
+        slot.last_used = now;
+        if let Some(existing) = &slot.client {
+            return Ok((slot.age, existing.clone()));
+        }
+        let client = slot.client.insert(built).clone();
+        Ok((slot.age, client))
     }
 
-    fn age(&self, profile: BrowserProfile) -> u64 {
-        self.slot(profile).0
-    }
-
-    /// Start over with new connections, unless somebody did since `age`.
-    fn renew(&self, profile: BrowserProfile, age: u64) {
-        let mut slot = self.slot(profile);
-        if slot.0 == age {
-            *slot = (age + 1, None);
+    /// Start over with new connections for this `(profile, proxy)` only, unless already renewed.
+    fn renew(&self, profile: BrowserProfile, proxy: Option<&ProxyConfig>, age: u64) {
+        let key = ClientKey::new(profile, proxy);
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(&key)
+            && slot.age == age
+        {
+            slot.age = age + 1;
+            slot.client = None;
         }
     }
 }
 
-fn client(profile: BrowserProfile, resolver: Option<&PinnedResolver>) -> wreq::Result<Client> {
+fn client(
+    profile: BrowserProfile,
+    resolver: Option<&PinnedResolver>,
+    proxy: Option<&ProxyConfig>,
+) -> SondeResult<Client> {
     let mut builder = Client::builder()
-        // Ignore HTTP_PROXY and friends: proxies come from SondeConfig only.
-        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_max_idle_per_host(MAX_IDLE_PER_HOST);
+    builder = match proxy {
+        Some(proxy) => {
+            // The error text would contain the proxy URL.
+            let proxy = Proxy::all(proxy.expose_url())
+                .map_err(|_| SondeError::invalid("invalid proxy address"))?;
+            builder.proxy(proxy)
+        }
+        // Ignore HTTP_PROXY and friends: proxies come from SondeConfig only.
+        None => builder.no_proxy(),
+    };
     if let Some(resolver) = resolver {
         builder = builder.dns_resolver(resolver.clone());
     }
@@ -116,7 +180,7 @@ fn client(profile: BrowserProfile, resolver: Option<&PinnedResolver>) -> wreq::R
         BrowserProfile::Safari26 => Some(Profile::Safari26),
         BrowserProfile::Raw => None,
     };
-    match emulated {
+    let builder = match emulated {
         Some(profile) => {
             // Chromium takes over on pages that need it and cannot hide its system.
             let platform = match std::env::consts::OS {
@@ -140,14 +204,15 @@ fn client(profile: BrowserProfile, resolver: Option<&PinnedResolver>) -> wreq::R
                 .user_agent(concat!("sonde/", env!("CARGO_PKG_VERSION")))
                 .tls_min_version(TlsVersion::TLS_1_2)
         }
-    }
-    .build()
+    };
+    builder
+        .build()
+        .map_err(|_| SondeError::internal("could not initialise the HTTP client"))
 }
 
 /// Client for operator-configured APIs, without the SSRF guard.
 pub(crate) fn operator_client() -> SondeResult<Client> {
-    client(BrowserProfile::Raw, None)
-        .map_err(|_| SondeError::internal("could not initialise the HTTP client"))
+    client(BrowserProfile::Raw, None, None)
 }
 
 /// Pooled, browser-fingerprinted HTTP client behind the SSRF guard.
@@ -186,19 +251,29 @@ struct Wall {
     refused: Vec<(usize, Instant)>,
 }
 
-/// Waits for a proxy. Whoever gives up before it has answered, because the time of the request
-/// is over or a search has to go on, leaves it behind for the next request too.
+/// Waits for a proxy to answer with response headers. Whoever gives up while silent for at
+/// least `STUCK` leaves it behind for the next request too. The clock runs only during an
+/// active `send` attempt, never during DNS/route setup or after response headers arrive.
 struct Waiting<'a> {
     fetcher: &'a WreqFetcher,
     host: &'a str,
     proxy: usize,
-    since: Instant,
-    answered: bool,
+    sent: Option<Instant>,
+}
+
+impl Waiting<'_> {
+    fn start(&mut self) {
+        self.sent = Some(Instant::now());
+    }
+
+    fn stop(&mut self) {
+        self.sent = None;
+    }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if !self.answered && self.since.elapsed() >= STUCK {
+        if self.sent.is_some_and(|since| since.elapsed() >= STUCK) {
             self.fetcher.after(self.host, self.proxy);
         }
     }
@@ -276,14 +351,20 @@ impl WreqFetcher {
                 || req.via_fallback
                 || matches!(req.method, HttpMethod::Get | HttpMethod::Head));
         if self.fallback_proxies.is_empty() || !eligible || self.budget.is_spent() {
-            return self.run(req, default).await;
+            return self.run(req, default, None).await;
         }
         let host = req.url.host_str().unwrap_or_default();
         let known = self.wall(host);
         if req.via_fallback || known.since.is_some_and(|t| t.elapsed() < WALL_MEMORY) {
-            return self.run_fallbacks(&req, known.proxy).await;
+            return match self.run_fallbacks(&req, known.proxy).await {
+                // Others used up the rest before this one was sent.
+                Err(e) if e.message == BUDGET_SPENT && harmless(&req) => {
+                    self.run(req, None, None).await
+                }
+                other => other,
+            };
         }
-        let direct = self.run(req.clone(), None).await?;
+        let direct = self.run(req.clone(), None, None).await?;
         // Others may have used up the rest in the meantime.
         if !refused(&direct) || self.budget.is_spent() {
             return Ok(direct);
@@ -310,21 +391,23 @@ impl WreqFetcher {
     async fn run_fallbacks(&self, req: &FetchRequest, first: usize) -> SondeResult<FetchResponse> {
         let all = &self.fallback_proxies;
         // A form must not be sent twice.
-        let harmless = req.only_asks || matches!(req.method, HttpMethod::Get | HttpMethod::Head);
-        let tries = if harmless { MAX_PROXIES } else { 1 };
+        let tries = if harmless(req) { MAX_PROXIES } else { 1 };
         let host = req.url.host_str().unwrap_or_default();
         let mut proxy = first;
+        let mut tried = Vec::with_capacity(tries.min(all.len()));
         let mut answer = Err(SondeError::internal("no fallback proxy"));
         for _ in 0..tries.min(all.len()) {
+            tried.push(proxy);
             let mut waiting = Waiting {
                 fetcher: self,
                 host,
                 proxy,
-                since: Instant::now(),
-                answered: false,
+                sent: None,
             };
-            let got = self.run(req.clone(), all.get(proxy)).await;
-            waiting.answered = true;
+            let got = self
+                .run(req.clone(), all.get(proxy), Some(&mut waiting))
+                .await;
+            waiting.stop();
             let slow_down = |e: &SondeError| e.code == ErrorCode::RateLimited;
             if got.as_ref().map_or_else(slow_down, |got| !refused(got)) {
                 return got;
@@ -333,10 +416,17 @@ impl WreqFetcher {
             if got.is_ok() || answer.is_err() {
                 answer = got;
             }
-            proxy = self.after(host, proxy);
             if self.budget.is_spent() {
                 break;
             }
+            let next = self.after(host, proxy);
+            let Some(untried) = (0..all.len())
+                .map(|step| (next + step) % all.len())
+                .find(|p| !tried.contains(p))
+            else {
+                break;
+            };
+            proxy = untried;
         }
         answer
     }
@@ -400,6 +490,7 @@ impl WreqFetcher {
         &self,
         req: FetchRequest,
         standard: Option<&ProxyConfig>,
+        mut waiting: Option<&mut Waiting<'_>>,
     ) -> SondeResult<FetchResponse> {
         let started = Instant::now();
         let mut headers = request_headers(&req.headers)?;
@@ -454,22 +545,43 @@ impl WreqFetcher {
             } else {
                 &self.guarded
             };
-            let client = clients.get(req.profile)?;
+            let effective_proxy = checked.as_ref().or(proxy.map(|(proxy, _)| proxy));
+            let (age, client) = clients.get(req.profile, effective_proxy)?;
             if shared {
                 self.resting.check(&url)?;
             }
+            if paid && self.budget.is_spent() {
+                return Err(budget_spent());
+            }
             let sent = headers.iter().map(|(k, v)| k.as_str().len() + v.len());
             count(url.as_str().len() + sent.sum::<usize>() + body.as_ref().map_or(0, |b| b.len()));
-            let response = send(
+            if let Some(waiting) = waiting.as_deref_mut() {
+                waiting.start();
+            }
+            let mut guard = RenewOnDrop {
+                clients,
+                profile: req.profile,
+                proxy: effective_proxy,
+                age,
+                since: Instant::now(),
+                after: STUCK,
+                armed: effective_proxy.is_some(),
+            };
+            let attempt = send(
                 &client,
                 &url,
                 &method,
                 &headers,
                 body.as_deref(),
-                checked.as_ref().or(proxy.map(|(proxy, _)| proxy)),
+                effective_proxy.is_some(),
                 jar.as_ref(),
             )
-            .await?;
+            .await;
+            guard.armed = false;
+            if let Some(waiting) = waiting.as_deref_mut() {
+                waiting.stop();
+            }
+            let response = attempt?;
             if checked.is_some() && response.headers().contains_key(ERROR_HEADER) {
                 return Err(unreachable_through_proxy(&host));
             }
@@ -584,25 +696,21 @@ impl WreqFetcher {
 #[async_trait]
 impl Fetcher for WreqFetcher {
     async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-        let (ms, profile) = (req.timeout_ms, req.profile);
-        let proxied = req.proxy.is_some()
-            || self.default_proxy.is_some()
-            || !self.fallback_proxies.is_empty();
-        let age = self.guarded.age(profile);
+        let ms = req.timeout_ms;
         tokio::time::timeout(Duration::from_millis(ms), self.fetch_any_way(req))
             .await
             .unwrap_or_else(|_| {
-                // A tunnel can die without a word, and HTTP/2 would send every further
-                // request into it.
-                if proxied {
-                    self.guarded.renew(profile, age);
-                }
+                // `Waiting` inside `run_fallbacks` leaves a silent proxy, and `RenewOnDrop`
+                // inside `run` drops only that proxy exit's client.
                 Err(SondeError::timeout("fetch", ms).with_fix("Raise timeout_ms, or retry later."))
             })
     }
 
     fn classify(&self, status: u16, headers: &HeaderList, body: &[u8]) -> ChallengeVerdict {
         challenge::classify(status, headers, body)
+    }
+    fn has_fallback_proxy(&self) -> bool {
+        self.default_proxy.is_none() && !self.fallback_proxies.is_empty() && !self.budget.is_spent()
     }
     fn may_ask(&self, url: &Url) -> SondeResult<()> {
         self.resting.check(url)
@@ -625,6 +733,26 @@ impl Fetcher for WreqFetcher {
     }
 }
 
+/// Drops only this proxy exit's client if a request is cancelled after waiting on a dead tunnel.
+/// Short cancellations (such as racing two requests) and healthy proxy exits stay warm.
+struct RenewOnDrop<'a> {
+    clients: &'a Clients,
+    profile: BrowserProfile,
+    proxy: Option<&'a ProxyConfig>,
+    age: u64,
+    since: Instant,
+    after: Duration,
+    armed: bool,
+}
+
+impl Drop for RenewOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.since.elapsed() >= self.after {
+            self.clients.renew(self.profile, self.proxy, self.age);
+        }
+    }
+}
+
 /// Hosting companies refuse addresses they dislike without a word about it. A `429` is meant
 /// for us and not for the address: asking on from another one would only get around it.
 fn refused(answer: &FetchResponse) -> bool {
@@ -637,7 +765,7 @@ async fn send(
     method: &Method,
     headers: &HeaderMap,
     body: Option<&str>,
-    proxy: Option<&ProxyConfig>,
+    proxied: bool,
     jar: Option<&Arc<Jar>>,
 ) -> SondeResult<Response> {
     let host = url.host_str().unwrap_or_default();
@@ -649,18 +777,12 @@ async fn send(
     if let Some(body) = body {
         request = request.body(body.to_owned());
     }
-    if let Some(proxy) = proxy {
-        // The error text would contain the proxy URL.
-        let proxy = Proxy::all(proxy.expose_url())
-            .map_err(|_| SondeError::invalid("invalid proxy address"))?;
-        request = request.proxy(proxy);
-    }
     if let Some(jar) = jar {
         request = request.cookie_provider(Arc::clone(jar));
     }
     let request = request
         .build()
-        .map_err(|e| transport_error(&e, host, proxy.is_some()))?;
+        .map_err(|e| transport_error(&e, host, proxied))?;
     // The guard judged `url`. Refuse to connect if the client parsed another host.
     if request.uri().host() != Some(host) {
         return Err(SondeError::invalid("the URL host is ambiguous"));
@@ -668,9 +790,9 @@ async fn send(
     let response = client
         .execute(request)
         .await
-        .map_err(|e| transport_error(&e, host, proxy.is_some()))?;
+        .map_err(|e| transport_error(&e, host, proxied))?;
     // Plain HTTP is forwarded, not tunnelled, so the proxy itself answers.
-    if proxy.is_some() && response.status().as_u16() == 407 {
+    if proxied && response.status().as_u16() == 407 {
         return Err(proxy_auth_error());
     }
     Ok(response)
@@ -711,6 +833,16 @@ async fn drain(response: Response, count: impl Fn(usize)) {
         let read = read_body(response, REDIRECT_DRAIN_BYTES, "", count);
         let _ = tokio::time::timeout(REDIRECT_DRAIN_TIME, read).await;
     }
+}
+
+fn harmless(req: &FetchRequest) -> bool {
+    req.only_asks || matches!(req.method, HttpMethod::Get | HttpMethod::Head)
+}
+
+const BUDGET_SPENT: &str = "daily fallback proxy budget is spent";
+
+fn budget_spent() -> SondeError {
+    SondeError::new(ErrorCode::ProxyFailed, BUDGET_SPENT)
 }
 
 fn method(method: HttpMethod) -> Method {
@@ -845,17 +977,43 @@ mod tests {
     }
 
     #[test]
-    fn clients_are_renewed_once_per_dead_connection() {
+    fn clients_are_renewed_once_per_dead_connection_and_isolated_by_proxy() {
         let clients = Clients::new(None);
         let raw = BrowserProfile::Raw;
-        clients.get(raw).unwrap();
-        let age = clients.age(raw);
-        // Two requests that waited on the same connection.
-        clients.renew(raw, age);
-        assert!(clients.slot(raw).1.is_none());
-        clients.get(raw).unwrap();
-        clients.renew(raw, age);
-        assert!(clients.slot(raw).1.is_some());
+        let p1 = ProxyConfig::parse("http://127.0.0.1:8081").unwrap();
+        let p2 = ProxyConfig::parse("http://127.0.0.1:8082").unwrap();
+        let is_warm = |proxy: Option<&ProxyConfig>| {
+            let key = ClientKey::new(raw, proxy);
+            clients
+                .slots
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|slot| slot.client.is_some())
+        };
+        let (age_direct, _) = clients.get(raw, None).unwrap();
+        let (age_p1, _) = clients.get(raw, Some(&p1)).unwrap();
+        let (age_p2, _) = clients.get(raw, Some(&p2)).unwrap();
+        assert!(is_warm(None) && is_warm(Some(&p1)) && is_warm(Some(&p2)));
+
+        // Renewing proxy 1 leaves direct and proxy 2 warm.
+        clients.renew(raw, Some(&p1), age_p1);
+        assert!(is_warm(None));
+        assert!(is_warm(Some(&p2)));
+        assert!(!is_warm(Some(&p1)));
+        assert_eq!(clients.get(raw, None).unwrap().0, age_direct);
+        assert_eq!(clients.get(raw, Some(&p2)).unwrap().0, age_p2);
+        assert_eq!(clients.get(raw, Some(&p1)).unwrap().0, age_p1 + 1);
+
+        // Two requests that waited on the same dead direct client renew it only once.
+        clients.renew(raw, None, age_direct);
+        assert!(!is_warm(None));
+        let (new_age, _) = clients.get(raw, None).unwrap();
+        assert_eq!(new_age, age_direct + 1);
+        assert!(is_warm(None));
+        clients.renew(raw, None, age_direct);
+        assert!(is_warm(None));
+        assert_eq!(clients.get(raw, None).unwrap().0, new_age);
     }
 
     #[test]

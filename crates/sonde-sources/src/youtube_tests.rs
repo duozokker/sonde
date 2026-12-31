@@ -1101,6 +1101,49 @@ async fn a_dated_video_can_still_have_only_a_translated_description() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn channel_overlaps_about_with_video_completion() {
+    struct TimedChannel;
+    #[async_trait]
+    impl Fetcher for TimedChannel {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let body = req.body.as_ref().map_or("{}", |b| b.expose());
+            if body.contains("\"about\"")
+                || req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT)
+            {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Site { proxy: true }.fetch(req).await
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    let started = Instant::now();
+    let got = YouTube.read(&url, Some(2), &TimedChannel).await.unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].fields["followers"], 40_300);
+    assert_eq!(got[1].fields["comments"], 9886);
+    assert_eq!(got[1].fields["channel_id"], got[0].fields["channel_id"]);
+    let missing = got[1]
+        .fields
+        .get("missing")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !missing.contains(&json!("channel_id")),
+        "missing must not name channel_id once it is filled in: {missing:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "about and complete should overlap: {:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn two_videos_in_the_same_gap_need_exact_times_to_decide_their_order() {
     // The page has 1, 2, 3. The playlist has 1, hidden, 3.
@@ -1152,4 +1195,381 @@ async fn a_gap_across_the_limit_can_change_the_last_result() {
     let got = limited_gap(2).await;
     assert_eq!(got.len(), 3);
     assert!(marked(&got[0], "missing", "unchecked order"));
+}
+
+#[tokio::test]
+async fn missing_names_time_when_exact_date_is_absent() {
+    let has_time = |record: &Record| {
+        record
+            .fields
+            .get("missing")
+            .and_then(Value::as_array)
+            .is_some_and(|m| m.contains(&json!("time")))
+    };
+
+    // Day-only fallback (player refused, watch page gives YYYY-MM-DD) names "time" in missing.
+    for counted in [true, false] {
+        let mut video = page_record("aaaaaaaaaa2");
+        video.published_date = None;
+        let mut list = [video];
+        complete(&mut list, counted, &HashSet::new(), &Site { proxy: false }).await;
+        assert_eq!(list[0].published_date.as_deref(), Some("2017-10-05"));
+        assert!(
+            has_time(&list[0]),
+            "day-only fallback must name time in missing (counted={counted}): {:?}",
+            list[0].fields.get("missing")
+        );
+    }
+
+    // Exact timestamp present (player succeeded) does NOT name "time" in missing.
+    let mut video = page_record("aaaaaaaaaa2");
+    video.published_date = None;
+    let mut list = [video];
+    complete(&mut list, true, &HashSet::new(), &Site { proxy: true }).await;
+    assert!(list[0].published_date.as_deref().unwrap().contains('T'));
+    assert!(
+        !has_time(&list[0]),
+        "exact timestamp must not name time in missing: {:?}",
+        list[0].fields.get("missing")
+    );
+}
+
+#[tokio::test]
+async fn channel_list_request_count_for_10_20_and_50() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct LargeChannel {
+        proxy: bool,
+        requests: AtomicUsize,
+    }
+
+    fn vid(i: usize) -> String {
+        format!("vid000000{i:02}")
+    }
+
+    #[async_trait]
+    impl Fetcher for LargeChannel {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            self.requests.fetch_add(1, Relaxed);
+            let asked: Value =
+                serde_json::from_str(req.body.as_ref().map_or("{}", |b| b.expose())).unwrap();
+            let token = str_at(&asked, "/continuation");
+            let id = str_at(&asked, "/videoId");
+            let body = match req.url.path().rsplit('/').next().unwrap() {
+                "resolve_url" => json!({ "endpoint": { "browseEndpoint": { "browseId": "UC1" } } })
+                    .to_string(),
+                "videos.xml" if req.url.query().unwrap_or_default().starts_with("channel_id=") => {
+                    "<feed><yt:channelId>1</yt:channelId><published>2007-08-22T17:34:43-07:00</published></feed>"
+                        .to_owned()
+                }
+                "videos.xml" => {
+                    let entries: String = (1..=15)
+                        .map(|i| {
+                            format!(
+                                "<entry><yt:videoId>{}</yt:videoId><title>Video {i}</title>\
+                                 <published>2026-12-{:02}T20:00:01+00:00</published>\
+                                 <media:description>Desc {i}</media:description>\
+                                 <media:starRating count=\"12\" average=\"5.00\"/>\
+                                 <media:statistics views=\"2400\"/></entry>",
+                                vid(i),
+                                25 - i,
+                            )
+                        })
+                        .collect();
+                    format!("<feed><yt:playlistId>UULF1</yt:playlistId>{entries}</feed>")
+                }
+                "browse" if token == "about" => json!({ "aboutChannelViewModel": {
+                    "subscriberCountText": "40.3K subscribers",
+                    "videoCountText": "55 videos",
+                    "viewCountText": "1,000,000 views",
+                    "joinedDateText": { "content": "Joined Aug 22, 2007" },
+                } })
+                .to_string(),
+                "browse" if token == "grid-2" => {
+                    let items: Vec<_> = (31..=55)
+                        .map(|i| lockup_of(&vid(i), "2 months ago"))
+                        .collect();
+                    json!({ "continuationItems": items }).to_string()
+                }
+                "browse" => {
+                    let mut items: Vec<_> = (1..=30)
+                        .map(|i| lockup_of(&vid(i), "1 week ago"))
+                        .collect();
+                    items.push(json!({ "continuationItemRenderer": { "token": "grid-2" } }));
+                    json!({
+                        "header": {
+                            "pageHeaderViewModel": { "title": { "imageName": "CHECK_CIRCLE_FILLED" } },
+                            "showEngagementPanelEndpoint": { "token": "about" },
+                        },
+                        "metadata": { "channelMetadataRenderer": {
+                            "externalId": "UC1",
+                            "title": "Example Channel",
+                            "description": "All about examples.",
+                            "vanityChannelUrl": "http://www.youtube.com/@example",
+                        } },
+                        "tabs": [{ "tabRenderer": { "selected": true, "endpoint": {
+                            "commandMetadata": { "webCommandMetadata": { "url": "/@example/videos" } }
+                        } } }],
+                        "richGridRenderer": { "contents": items },
+                    })
+                    .to_string()
+                }
+                "player" if !self.proxy => {
+                    json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED" } }).to_string()
+                }
+                "player" => json!({
+                    "microformat": { "playerMicroformatRenderer": {
+                        "publishDate": "2026-10-05T20:11:25Z",
+                        "likeCount": "100",
+                        "viewCount": "2400",
+                        "ownerProfileUrl": "http://www.youtube.com/@example",
+                    } },
+                    "videoDetails": {
+                        "videoId": id,
+                        "channelId": "UC1",
+                        "title": format!("Original {id}"),
+                        "author": "Example Channel",
+                        "shortDescription": "Desc",
+                        "lengthSeconds": "300",
+                        "isLiveContent": false,
+                    },
+                })
+                .to_string(),
+                "next" if !token.is_empty() => {
+                    let v = (1..=55)
+                        .map(vid)
+                        .find(|v| first_comments(v) == token)
+                        .unwrap();
+                    let mut page = comment_page(true);
+                    page["videoId"] = v.into();
+                    page.to_string()
+                }
+                "next" => page_of(id).to_string(),
+                other => panic!("unexpected endpoint {other}"),
+            };
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: 200,
+                headers: HeaderList::default(),
+                body: body.into_bytes().into(),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+    // Matches 0.5.3 request counts exactly:
+    // base = 1 resolve_url + 1 browse(tab) + 2 feeds + 1 about + 1 own = 6 (+1 grid cont for 50).
+    // + N comment counts + max(0, N-15) player (+ max(0, N-15) watch fallback when player refuses).
+    for (proxy, expected) in [
+        (true, [(10, 16), (20, 31), (50, 92)]),
+        (false, [(10, 16), (20, 36), (50, 127)]),
+    ] {
+        for (limit, want) in expected {
+            let site = LargeChannel {
+                proxy,
+                requests: AtomicUsize::new(0),
+            };
+            let got = YouTube.read(&url, Some(limit), &site).await.unwrap();
+            assert_eq!(got.len(), limit + 1);
+            assert_eq!(
+                site.requests.load(Relaxed),
+                want,
+                "proxy={proxy} limit={limit}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn about_counts_toward_enrichment_concurrency_limit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+    use tokio::sync::Notify;
+
+    struct ConcurrencyChannel {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        about_open: Arc<Notify>,
+        release_about: Arc<Notify>,
+        comments_started: AtomicUsize,
+        seven_comments: Arc<Notify>,
+        release_comments: Arc<Notify>,
+        comments_released: AtomicBool,
+    }
+
+    fn vid(i: usize) -> String {
+        format!("lim000000{i:02}")
+    }
+
+    #[async_trait]
+    impl Fetcher for ConcurrencyChannel {
+        async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
+            let asked: Value =
+                serde_json::from_str(req.body.as_ref().map_or("{}", |b| b.expose())).unwrap();
+            let token = str_at(&asked, "/continuation");
+            let endpoint = req.url.path().rsplit('/').next().unwrap();
+            let is_about = endpoint == "browse" && token == "about";
+            let is_comment =
+                endpoint == "next" && req.headers.get("X-Goog-FieldMask") == Some(COMMENT_COUNT);
+
+            if is_about || is_comment {
+                let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(now, SeqCst);
+            }
+
+            if is_about {
+                self.about_open.notify_one();
+                self.release_about.notified().await;
+            } else if is_comment {
+                if self.comments_started.fetch_add(1, SeqCst) + 1 == AT_ONCE - 1 {
+                    self.seven_comments.notify_one();
+                }
+                while !self.comments_released.load(SeqCst) {
+                    self.release_comments.notified().await;
+                }
+            }
+
+            let body = match endpoint {
+                "resolve_url" => {
+                    json!({ "endpoint": { "browseEndpoint": { "browseId": "UC1" } } }).to_string()
+                }
+                "videos.xml"
+                    if req
+                        .url
+                        .query()
+                        .unwrap_or_default()
+                        .starts_with("channel_id=") =>
+                {
+                    "<feed><yt:channelId>1</yt:channelId></feed>".to_owned()
+                }
+                "videos.xml" => {
+                    let entries: String = (1..=10)
+                        .map(|i| {
+                            format!(
+                                "<entry><yt:videoId>{}</yt:videoId><title>V{i}</title>\
+                                 <published>2026-12-{:02}T20:00:01+00:00</published>\
+                                 <media:description>D{i}</media:description>\
+                                 <media:starRating count=\"12\" average=\"5.00\"/>\
+                                 <media:statistics views=\"2400\"/></entry>",
+                                vid(i),
+                                25 - i,
+                            )
+                        })
+                        .collect();
+                    format!("<feed><yt:playlistId>UULF1</yt:playlistId>{entries}</feed>")
+                }
+                "browse" if token == "about" => json!({ "aboutChannelViewModel": {
+                    "subscriberCountText": "10K subscribers",
+                    "videoCountText": "10 videos",
+                } })
+                .to_string(),
+                "browse" => {
+                    let items: Vec<_> =
+                        (1..=10).map(|i| lockup_of(&vid(i), "1 week ago")).collect();
+                    json!({
+                        "header": {
+                            "showEngagementPanelEndpoint": { "token": "about" },
+                        },
+                        "metadata": { "channelMetadataRenderer": {
+                            "externalId": "UC1",
+                            "title": "Example Channel",
+                            "description": "All about examples.",
+                            "vanityChannelUrl": "http://www.youtube.com/@example",
+                        } },
+                        "tabs": [{ "tabRenderer": { "selected": true, "endpoint": {
+                            "commandMetadata": { "webCommandMetadata": { "url": "/@example/videos" } }
+                        } } }],
+                        "richGridRenderer": { "contents": items },
+                    })
+                    .to_string()
+                }
+                "next" => {
+                    let v = (1..=10)
+                        .map(vid)
+                        .find(|v| first_comments(v) == token)
+                        .unwrap();
+                    let mut page = comment_page(true);
+                    page["videoId"] = v.into();
+                    page.to_string()
+                }
+                other => panic!("unexpected endpoint {other}"),
+            };
+
+            if is_about || is_comment {
+                self.in_flight.fetch_sub(1, SeqCst);
+            }
+
+            Ok(FetchResponse {
+                final_url: req.url,
+                status: 200,
+                headers: HeaderList::default(),
+                body: body.into_bytes().into(),
+                truncated: false,
+                redirects: Vec::new(),
+                challenge: ChallengeVerdict::default(),
+                elapsed_ms: 0,
+            })
+        }
+        fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
+            ChallengeVerdict::default()
+        }
+    }
+
+    let site = Arc::new(ConcurrencyChannel {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        about_open: Arc::new(Notify::new()),
+        release_about: Arc::new(Notify::new()),
+        comments_started: AtomicUsize::new(0),
+        seven_comments: Arc::new(Notify::new()),
+        release_comments: Arc::new(Notify::new()),
+        comments_released: AtomicBool::new(false),
+    });
+    let s = site.clone();
+    let task = tokio::spawn(async move {
+        let url = Url::parse("https://www.youtube.com/@example/videos").unwrap();
+        YouTube.read(&url, Some(10), s.as_ref()).await.unwrap()
+    });
+
+    site.about_open.notified().await;
+    site.seven_comments.notified().await;
+    // Give any 8th enrichment task a chance to erroneously fire while About is still open.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        site.in_flight.load(SeqCst),
+        AT_ONCE,
+        "About + enrichment workers must never exceed AT_ONCE ({AT_ONCE})"
+    );
+    assert_eq!(
+        site.peak.load(SeqCst),
+        AT_ONCE,
+        "peak concurrent requests (counting About) must stay <= {AT_ONCE}"
+    );
+
+    // Release About, then release comment requests so all 10 videos complete.
+    site.release_about.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        site.peak.load(SeqCst) <= AT_ONCE,
+        "releasing About must not push peak above {AT_ONCE}"
+    );
+    site.comments_released.store(true, SeqCst);
+    site.release_comments.notify_waiters();
+
+    let got = task.await.unwrap();
+    assert_eq!(got.len(), 11);
+    assert!(
+        site.peak.load(SeqCst) <= AT_ONCE,
+        "overall peak must never exceed {AT_ONCE}, saw {}",
+        site.peak.load(SeqCst)
+    );
 }
