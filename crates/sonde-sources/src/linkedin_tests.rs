@@ -978,3 +978,25 @@ async fn a_search_ends_when_another_page_of_the_read_is_refused() {
     let got = asked(None, Budget::new(Duration::ZERO)).await;
     assert_eq!(got, (ErrorCode::Timeout, 0));
 }
+
+#[test]
+fn a_link_names_the_page_behind_the_redirect() {
+    let link = |href: &str| {
+        let card = format!("<a href=\"{href}\"><div data-test-id=\"article-content\">");
+        media(&card)[0]["url"].clone()
+    };
+    let redirect = "https://www.linkedin.com/redir/redirect";
+    let to = "https%3A%2F%2Fexample%2Ecom%2Fa%3Fb%3D1";
+    assert_eq!(
+        link(&format!("{redirect}?url={to}&amp;urlhash=x&amp;trk=y")),
+        "https://example.com/a?b=1"
+    );
+    // Without a page to go to it stays what it was.
+    for query in ["url=javascript%3Aa&amp;trk=y", "trk=y"] {
+        assert_eq!(link(&format!("{redirect}?{query}")), redirect);
+    }
+    let own = "https://www.linkedin.com/pulse/tea";
+    assert_eq!(link(&format!("{own}?trk=y")), own);
+    let elsewhere = format!("https://example.com/redir/redirect?url={to}");
+    assert_eq!(link(&elsewhere), elsewhere);
+}
