@@ -979,6 +979,52 @@ async fn a_search_ends_when_another_page_of_the_read_is_refused() {
     assert_eq!(got, (ErrorCode::Timeout, 0));
 }
 
+#[tokio::test]
+async fn who_passed_a_post_on_is_named_in_the_head_when_the_card_does_not() {
+    // Such a page has no data, and its card shows only the original.
+    let number = "7542574946422579201";
+    let read = async |title: &str, number: &str| {
+        let (_, card) = POST.split_once("<article").unwrap();
+        let head = format!(
+            "<meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:url\" content=\"https://www.linkedin.com/posts/\
+             partner_activity-{number}-aB1c\">"
+        );
+        let site = Two(passed_on(&format!("{head}<article{card}")));
+        let reader = LinkedIn::default();
+        for (design, cookie) in [(Design::Classic, "classic"), (Design::App, "app")] {
+            reader.visitors.keep(design, cookie).await;
+        }
+        let got = reader.read(&post_url(), None, &site).await;
+        got.unwrap().remove(0)
+    };
+    let title = "See Partner &amp; Sons’s activity on LinkedIn";
+    let own = read(title, number).await;
+    assert_eq!(own.title, "Partner & Sons: An invented post.");
+    assert_eq!(
+        (&own.fields["author"], &own.fields["handle"]),
+        (&json!("Partner & Sons"), &json!("partner"))
+    );
+    assert_eq!(own.fields["original_author"], "Example");
+    assert_eq!(
+        own.fields["missing"],
+        json!(["likes", "comments", "shares"])
+    );
+    // Any other title names nobody, and neither does the head of the original.
+    let empty = "See ’s activity on LinkedIn";
+    let original = "7540441598204186624";
+    for (title, number) in [
+        ("An invented post.", number),
+        (empty, number),
+        (title, original),
+    ] {
+        let own = read(title, number).await;
+        assert!(!own.fields.contains_key("author") && !own.fields.contains_key("handle"));
+        let missing = own.fields["missing"].as_array().unwrap();
+        assert!(missing.contains(&json!("author")), "{missing:?}");
+    }
+}
+
 #[test]
 fn a_link_names_the_page_behind_the_redirect() {
     let link = |href: &str| {

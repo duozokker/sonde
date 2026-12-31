@@ -889,6 +889,29 @@ async fn more(
     }
 }
 
+/// Who passed a post on, from the head of its page. Some cards lack the line that says so.
+fn sharer(post: &mut Record, html: &str) {
+    if post.fields.contains_key("author") {
+        return;
+    }
+    let address = crate::embedded::meta(html, "og:url");
+    let number = |url: &str| Some(URN.captures_iter(url).last()?[2].to_owned());
+    // The head of another post, such as the original, names somebody else.
+    if number(&address).is_none_or(|n| Some(n) != number(&post.url)) {
+        return;
+    }
+    let title = crate::embedded::meta(html, "og:title");
+    let name = title.strip_prefix("See ");
+    let name = name.and_then(|t| t.strip_suffix("’s activity on LinkedIn"));
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return;
+    };
+    post.title = format!("{name}: {}", headline(&post.text));
+    let known = fields([("author", name.into()), ("handle", handle(&address).into())]);
+    post.fields.extend(known);
+    has(post, "author");
+}
+
 /// What only the rarer design tells of a post.
 fn complete(post: &mut Record, counts: &Counts) {
     // The page of a repost counts for the original.
@@ -949,9 +972,10 @@ impl LinkedIn {
             };
             let own = page.split_once("<article");
             let own = own.and_then(|(_, own)| card(&format!("href=\"{link}\" {own}"), None, ""));
-            let Some(own) = own else {
+            let Some(mut own) = own else {
                 return Err(html.err().unwrap_or_else(hidden));
             };
+            sharer(&mut own, &page);
             found.push(own);
             found.extend(shown.into_iter().map(|c| c.record(&link)));
             found[0].cut = lacks_comments(&found);
