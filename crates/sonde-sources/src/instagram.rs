@@ -9,12 +9,14 @@ use crate::embedded::{
 use crate::web::{self, between, fields, text as str_at};
 use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, future, join, stream};
+use regex::Regex;
 use serde_json::{Deserializer, Value, json};
 use sonde_proto::{
     BrowserProfile, ErrorCode, FetchRequest, Fetcher, HttpMethod, Record, SearchRequest,
     SearchTopic, Sensitive, SondeError, SondeResult, Source, Url, async_trait,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -265,10 +267,21 @@ async fn in_time<T>(
     (got.into_iter().map(|(_, answer)| answer).collect(), whole)
 }
 
+/// A picture as it was posted. It stands first, before smaller ones and square cuts, and only its
+/// address names no size such as `s1080x1080`. What is shown on the page is 640 wide.
+fn picture(m: &Value) -> &str {
+    static SIZED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[?&]stp=([^&]*_)?[ps]\d+x\d+").expect("constant pattern"));
+    match str_at(m, "/image_versions2/candidates/0/url") {
+        whole if !whole.is_empty() && !SIZED.is_match(whole) => whole,
+        _ => str_at(m, "/display_uri"),
+    }
+}
+
 fn media(item: &Value) -> Vec<Value> {
     let one = |m: &Value| {
         let (kind, url) = match str_at(m, "/video_versions/0/url") {
-            "" => ("image", str_at(m, "/display_uri")),
+            "" => ("image", picture(m)),
             video => ("video", video),
         };
         (!url.is_empty()).then(|| json!({ "type": kind, "url": url }))
@@ -1165,6 +1178,26 @@ mod tests {
         assert_eq!(got.fields["likes"], 9);
         assert_eq!(got.fields["media"][1]["type"], "video");
         assert!(!got.fields.contains_key("missing") && !got.fields.contains_key("hidden"));
+        // The whole picture where there is one, not a smaller form of it.
+        let mut pictured = |first: &str| {
+            let sizes =
+                json!([{ "url": first }, { "url": "https://a.example/1.jpg?stp=c0.1a_s9x9" }]);
+            item["carousel_media"][0]["image_versions2"] = json!({ "candidates": sizes });
+            post(&item).unwrap().fields["media"][0].clone()
+        };
+        for whole in [
+            "https://a.example/1.jpg?stp=dst-jpg_e35_tt6&x=p1x1",
+            "https://a.example/w.jpg",
+        ] {
+            assert_eq!(pictured(whole), json!({ "type": "image", "url": whole }));
+        }
+        for smaller in [
+            "",
+            "https://a.example/1.jpg?a=1&stp=dst-jpg_e35_p720x720_tt6",
+            "https://a.example/1.jpg?stp=s320x320",
+        ] {
+            assert_eq!(pictured(smaller)["url"], "https://a.example/1.jpg");
+        }
         item["carousel_media"][0] = json!({});
         let got = post(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
