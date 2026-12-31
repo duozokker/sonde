@@ -216,8 +216,8 @@ comments are off. Lists retry a missing total once within the same time budget. 
 checks the comment panel for a count. Each record lists abbreviated counts in `rounded`.
 For example, 2.1K likes gives `"likes": 2100, "rounded": ["likes"]`. An exact label like
 2,135 likes takes precedence when available in the same response.
-The `missing` list names unknown totals and absent channel IDs, `time` where only the day of
-publishing is known, and `original text` where YouTube gave a title or description only in its
+The `missing` list names unknown totals and absent channel IDs, `time` where the exact time of
+publishing is not known, and `original text` where YouTube gave a title or description only in its
 own translation. A missing `description` means no
 full description was supplied. An explicitly empty description counts as present.
 Views and likes come from several snapshots. Sonde keeps the highest of each. When comments were requested,

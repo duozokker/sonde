@@ -238,7 +238,7 @@ impl X {
                         all = limit.is_some_and(|n| posts.len() >= n);
                     } else if fresh {
                         next = bottom;
-                    } else if !tweets(&more).is_empty() {
+                    } else if bottom.is_some() && !find(&more, "tweet_results").is_empty() {
                         // Nothing new, but not the empty page a list ends with either.
                         all = false;
                     }
@@ -1585,7 +1585,15 @@ mod tests {
             // On to a new page, but with nothing new of this account.
             (json!([post("A", 20), bottom("c2")]), 4, "A", 2, true),
             (json!([of_another(), bottom("c2")]), 4, "A", 2, true),
+            (
+                json!([{ "tweet_results": {} }, bottom("c2")]),
+                4,
+                "A",
+                2,
+                true,
+            ),
             // So a list ends.
+            (json!([post("A", 20)]), 4, "A", 2, false),
             (json!([]), 4, "A", 2, false),
             (json!([bottom("c2")]), 4, "A", 2, false),
         ] {
