@@ -42,7 +42,7 @@ Instagram was measured again on 30 December 2026 with 40 targets per row, once, 
 Germany. Of the four profiles, two are for adults only and ask visitors to log in, one is private, and
 one has no embed page to tell its number of posts. 37 posts were compared with
 another reader at the same time: text, time and author were the same on all 37, likes within 2 %.
-Likes are missing where the account hides them.
+Likes and views are missing where the account hides them, and `hidden` then names both.
 A post that several accounts published together stands in the list of each, under the name of one.
 `with` has the profile URLs of the others, as Instagram names them for that post.
 The time for 10 posts is from before 12 more were read to find the newest.
