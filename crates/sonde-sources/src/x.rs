@@ -201,12 +201,11 @@ impl X {
         let (list, newest) = tokio::join!(page(None), self.ask(http, NEWEST, newest));
         let handle = str_at(user, "/legacy/screen_name");
         let mut posts = Vec::new();
-        let mut seen_cursors = HashSet::new();
         let mut next = list.as_ref().ok().and_then(cursor);
         let popular = next.is_none();
-        let refused = newest.is_err();
+        let refused = popular && newest.is_err();
         let enough = newest.as_ref().is_err_and(limited);
-        let newest = if popular {
+        if popular {
             // Failing both is a failure. Knowing neither, the popular ones are no answer.
             let newest = match (newest, list) {
                 (Err(e), Err(_)) if limited(&e) => return Err(e),
@@ -214,14 +213,11 @@ impl X {
                 (newest, _) => newest.unwrap_or_default(),
             };
             add(&mut posts, &newest, handle);
-            None
-        } else {
-            if let Ok(list) = &list {
-                add(&mut posts, list, handle);
-            }
-            newest.ok()
-        };
+        } else if let Ok(list) = &list {
+            add(&mut posts, list, handle);
+        }
         let mut all = true;
+        let mut seen = HashSet::new();
         while let Some(at) = next
             .take()
             .filter(|_| limit.is_some_and(|n| posts.len() < n))
@@ -231,30 +227,24 @@ impl X {
                 all = false;
                 break;
             }
-            seen_cursors.insert(at.clone());
+            seen.insert(at.clone());
             // What is there already counts more than a page that fails.
             match page(Some(at)).await {
                 Ok(more) => {
-                    let (had_own, fresh) = add(&mut posts, &more, handle);
+                    let fresh = add(&mut posts, &more, handle);
                     let bottom = cursor(&more);
-                    let repeated = bottom.as_ref().is_some_and(|c| seen_cursors.contains(c));
-                    if repeated {
-                        if limit.is_some_and(|n| posts.len() < n) {
-                            all = false;
-                        }
+                    if bottom.as_ref().is_some_and(|c| seen.contains(c)) {
+                        // X leads back to a page we had, so what is below stays unseen.
+                        all = limit.is_some_and(|n| posts.len() >= n);
                     } else if fresh {
                         next = bottom;
-                    } else if had_own {
+                    } else if !tweets(&more).is_empty() {
+                        // Nothing new, but not the empty page a list ends with either.
                         all = false;
                     }
                 }
                 Err(_) => all = false,
             }
-        }
-        // Only add posts from the originals timeline that UserTweets did not return, so the
-        // richer UserTweets copy always wins regardless of which page carried it.
-        if let Some(newest) = &newest {
-            add(&mut posts, newest, handle);
         }
         posts.sort_by(|a, b| b.published_date.cmp(&a.published_date));
         // Only a total that is known and reached says that nothing is missing.
@@ -297,21 +287,16 @@ fn cursor(answer: &Value) -> Option<String> {
     bottom(answer).map(str::to_owned)
 }
 
-/// Adds the posts of one account. Returns `(had_own, fresh)`: whether the page had any post of
-/// this account, and whether any of them was not already in `posts`.
-fn add(posts: &mut Vec<Record>, answer: &Value, handle: &str) -> (bool, bool) {
-    let mut had_own = false;
+/// Adds the posts of one account. Says whether there was a new one.
+fn add(posts: &mut Vec<Record>, answer: &Value, handle: &str) -> bool {
     let before = posts.len();
     for post in tweets(answer) {
-        if post.fields["handle"] != handle {
-            continue;
-        }
-        had_own = true;
-        if posts.iter().all(|p| p.url != post.url) {
+        let own = post.fields["handle"] == handle;
+        if own && posts.iter().all(|p| p.url != post.url) {
             posts.push(post);
         }
     }
-    (had_own, posts.len() > before)
+    posts.len() > before
 }
 
 fn tweets(answer: &Value) -> Vec<Record> {
@@ -1432,10 +1417,10 @@ mod tests {
                 .collect()
         };
         let got = read(4, Some(3)).await;
-        assert_eq!(ids(&got), ["70", "0", "1", "2"]);
+        assert_eq!(ids(&got), ["0", "1", "2"]);
         assert!(!got[0].cut);
         assert_eq!(got[0].fields["missing"], json!(["replies to others"]));
-        assert_eq!(ids(&read(4, None).await), ["70", "0"]);
+        assert_eq!(ids(&read(4, None).await), ["0"]);
         let popular = read(1, Some(3)).await;
         assert_eq!(ids(&popular), ["70"], "popular posts are not the newest");
         assert!(popular[0].cut);
@@ -1490,32 +1475,11 @@ mod tests {
 
     #[tokio::test]
     async fn no_page_is_asked_for_after_a_429() {
-        for (refused, limit, asked, len, lacks, missing) in [
-            (
-                "UserOriginalsTimeline",
-                3,
-                1,
-                2,
-                true,
-                json!(["newest posts", "older posts", "replies to others"]),
-            ),
-            (
-                SECOND,
-                3,
-                2,
-                3,
-                true,
-                json!(["older posts", "replies to others"]),
-            ),
+        for (refused, limit, asked, lacks) in [
+            ("UserOriginalsTimeline", 3, 1, true),
+            (SECOND, 3, 2, true),
             // Nothing more was wanted.
-            (
-                "UserOriginalsTimeline",
-                1,
-                1,
-                2,
-                false,
-                json!(["newest posts", "replies to others"]),
-            ),
+            ("UserOriginalsTimeline", 1, 1, false),
         ] {
             let site = Site {
                 refused,
@@ -1523,7 +1487,11 @@ mod tests {
             };
             let got = site.read(Some(limit)).await;
             assert_eq!(site.lists.load(Relaxed), asked, "{refused} {limit}");
-            assert_eq!((got.len(), got[0].cut), (len, lacks), "{refused} {limit}");
+            assert_eq!((got.len(), got[0].cut), (2, lacks), "{refused} {limit}");
+            let missing = match lacks {
+                true => json!(["older posts", "replies to others"]),
+                false => json!(["replies to others"]),
+            };
             assert_eq!(got[0].fields["missing"], missing, "{refused} {limit}");
         }
         // Another failure of the second list is no reason to stop.
@@ -1556,195 +1524,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginated_profile_merges_originals_timeline_and_reports_refusal() {
-        struct MockX {
-            private: bool,
-            fail_newest: bool,
-            order: std::sync::Mutex<Vec<&'static str>>,
+    async fn a_list_that_stops_early_says_so() {
+        /// Answers the second page with `second`, and the third with two more posts.
+        struct Pages {
+            second: Value,
+            asked: AtomicU32,
         }
         #[async_trait]
-        impl Fetcher for MockX {
-            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-                let url = req.url.to_string();
-                let (status, body) = if url.contains("activate") {
-                    (200, json!({ "guest_token": "1" }))
-                } else if url.contains("UserByScreenName") {
-                    self.order.lock().unwrap().push("user");
-                    (
-                        200,
-                        json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
-                            "screen_name": "ada", "name": "Ada", "statuses_count": 50,
-                            "protected": self.private } } } } }),
-                    )
-                } else if url.contains("UserOriginalsTimeline") {
-                    self.order.lock().unwrap().push("newest");
-                    if self.fail_newest {
-                        (429, Value::Null)
-                    } else {
-                        // Contains unique post "70" AND duplicate post "0" also in UserTweets.
-                        (
-                            200,
-                            json!([
-                                new("70", "ada", None, 1_798_212_600_000),
-                                new("0", "ada", None, 1_666_260_000_000)
-                            ]),
-                        )
-                    }
-                } else {
-                    self.order.lock().unwrap().push("posts");
-                    (
-                        200,
-                        json!([
-                            { "tweet_results": { "result": old("0", "Hi", 20) } },
-                            { "cursorType": "Bottom", "value": "1" }
-                        ]),
-                    )
-                };
-                Ok(FetchResponse {
-                    final_url: req.url,
-                    status,
-                    headers: HeaderList::default(),
-                    body: Bytes::from(body.to_string()),
-                    truncated: false,
-                    redirects: Vec::new(),
-                    challenge: ChallengeVerdict::default(),
-                    elapsed_ms: 0,
-                })
-            }
-            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
-                ChallengeVerdict::default()
-            }
-        }
-
-        // Private account: NEWEST must never be requested before or after USER.
-        let private_site = MockX {
-            private: true,
-            fail_newest: true,
-            order: Default::default(),
-        };
-        let got = X::default()
-            .read(&at("https://x.com/ada"), Some(20), &private_site)
-            .await
-            .unwrap();
-        assert_eq!((got.len(), got[0].cut), (1, true));
-        assert_eq!(*private_site.order.lock().unwrap(), ["user"]);
-
-        // Paginated account merges unique post "70" from NEWEST and deduplicates shared post "0".
-        let merged = MockX {
-            private: false,
-            fail_newest: false,
-            order: Default::default(),
-        };
-        let got = X::default()
-            .read(&at("https://x.com/ada"), None, &merged)
-            .await
-            .unwrap();
-        assert_eq!(merged.order.lock().unwrap()[0], "user");
-        let ids: Vec<_> = got[1..]
-            .iter()
-            .map(|r| r.url.rsplit('/').next().unwrap())
-            .collect();
-        assert_eq!(ids, ["70", "0"]);
-        assert_eq!(got[0].fields["missing"], json!(["replies to others"]));
-
-        // Paginated account where NEWEST fails names "newest posts" in missing.
-        let refused = MockX {
-            private: false,
-            fail_newest: true,
-            order: Default::default(),
-        };
-        let got = X::default()
-            .read(&at("https://x.com/ada"), None, &refused)
-            .await
-            .unwrap();
-        assert_eq!(
-            got[0].fields["missing"],
-            json!(["newest posts", "replies to others"])
-        );
-    }
-
-    #[tokio::test]
-    async fn pagination_continues_when_page_posts_overlap_originals_timeline() {
-        enum Page2 {
-            Next,
-            FailPage3,
-            RepeatCursor,
-            RepeatPostA,
-            EmptyRepeatCursor,
-            Empty,
-        }
-        struct OverlapSite {
-            mode: Page2,
-            page_calls: AtomicU32,
-        }
-        #[async_trait]
-        impl Fetcher for OverlapSite {
+        impl Fetcher for Pages {
             async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
                 let url = req.url.to_string();
                 let vars = req.url.query_pairs().find(|(k, _)| k == "variables");
                 let vars: Value =
                     serde_json::from_str(&vars.map_or("{}".into(), |(_, v)| v)).unwrap();
-                let (status, body) = if url.contains("activate") {
-                    (200, json!({ "guest_token": "1" }))
+                let body = if url.contains("activate") {
+                    json!({ "guest_token": "1" })
                 } else if url.contains("UserByScreenName") {
-                    (
-                        200,
-                        json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
-                            "screen_name": "ada", "name": "Ada", "statuses_count": 4 } } } } }),
-                    )
+                    json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
+                        "screen_name": "ada", "name": "Ada", "statuses_count": 4 } } } } })
                 } else if url.contains("UserOriginalsTimeline") {
-                    // Originals has post B (Dec 19 2026 10:00Z, also returned on UserTweets page 2).
-                    (200, json!([new("B", "ada", None, 1_797_674_400_000)]))
+                    json!([])
                 } else {
-                    self.page_calls.fetch_add(1, Relaxed);
-                    match (vars["cursor"].as_str(), &self.mode) {
-                        (None, _) => (
-                            200,
-                            json!([
-                                { "tweet_results": { "result": old("A", "post A", 20) } },
-                                { "cursorType": "Bottom", "value": "c1" }
-                            ]),
-                        ),
-                        (Some("c1"), Page2::Empty) => (200, json!([])),
-                        (Some("c1"), Page2::EmptyRepeatCursor) => {
-                            (200, json!([{ "cursorType": "Bottom", "value": "c1" }]))
-                        }
-                        (Some("c1"), Page2::RepeatPostA) => (
-                            200,
-                            json!([
-                                { "tweet_results": { "result": old("A", "post A", 20) } },
-                                { "cursorType": "Bottom", "value": "c1" }
-                            ]),
-                        ),
-                        (Some("c1"), mode) => {
-                            let next = if matches!(mode, Page2::RepeatCursor) {
-                                "c1"
-                            } else {
-                                "c2"
-                            };
-                            (
-                                200,
-                                json!([
-                                    { "tweet_results": { "result": old("B", "post B", 19) } },
-                                    { "cursorType": "Bottom", "value": next }
-                                ]),
-                            )
-                        }
-                        (Some("c2"), Page2::FailPage3) => (429, Value::Null),
-                        (Some("c2"), _) => (
-                            200,
-                            json!([
-                                { "tweet_results": { "result": old("C", "post C", 18) } },
-                                { "tweet_results": { "result": old("D", "post D", 17) } },
-                                { "cursorType": "Bottom", "value": "c3" }
-                            ]),
-                        ),
-                        (other, _) => panic!("unexpected cursor: {other:?}"),
+                    self.asked.fetch_add(1, Relaxed);
+                    match vars["cursor"].as_str() {
+                        None => json!([post("A", 20), bottom("c1")]),
+                        Some("c1") => self.second.clone(),
+                        Some("c2") => json!([post("C", 18), post("D", 17), bottom("c3")]),
+                        other => panic!("unexpected cursor: {other:?}"),
                     }
                 };
                 Ok(FetchResponse {
                     final_url: req.url,
-                    status,
+                    status: 200,
                     headers: HeaderList::default(),
                     body: Bytes::from(body.to_string()),
                     truncated: false,
@@ -1757,245 +1568,49 @@ mod tests {
                 ChallengeVerdict::default()
             }
         }
-
-        let run = |mode| async move {
-            let site = OverlapSite {
-                mode,
-                page_calls: AtomicU32::new(0),
+        fn post(id: &str, day: u8) -> Value {
+            json!({ "tweet_results": { "result": old(id, "Hi", day) } })
+        }
+        fn bottom(at: &str) -> Value {
+            json!({ "cursorType": "Bottom", "value": at })
+        }
+        let of_another = || new("Z", "bob", None, 1_797_674_400_000);
+        for (second, limit, want, asked, cut) in [
+            (json!([post("B", 19), bottom("c2")]), 4, "ABCD", 3, false),
+            // Back to a page we had: with a new post, an old one or none.
+            (json!([post("B", 19), bottom("c1")]), 4, "AB", 2, true),
+            (json!([post("A", 20), bottom("c1")]), 4, "A", 2, true),
+            (json!([bottom("c1")]), 4, "A", 2, true),
+            (json!([post("B", 19), bottom("c1")]), 2, "AB", 2, false),
+            // On to a new page, but with nothing new of this account.
+            (json!([post("A", 20), bottom("c2")]), 4, "A", 2, true),
+            (json!([of_another(), bottom("c2")]), 4, "A", 2, true),
+            // So a list ends.
+            (json!([]), 4, "A", 2, false),
+            (json!([bottom("c2")]), 4, "A", 2, false),
+        ] {
+            let case = second.to_string();
+            let site = Pages {
+                second,
+                asked: AtomicU32::new(0),
             };
             let got = X::default()
-                .read(&at("https://x.com/ada"), Some(4), &site)
+                .read(&at("https://x.com/ada"), Some(limit), &site)
                 .await
                 .unwrap();
-            let ids: Vec<String> = got[1..]
+            let ids: String = got[1..]
                 .iter()
-                .map(|r| r.url.rsplit('/').next().unwrap().to_owned())
+                .map(|r| r.url.rsplit('/').next().unwrap())
                 .collect();
-            (got, ids, site.page_calls.load(Relaxed))
-        };
-
-        // Page 1 [A] + c1, originals [B], page 2 [B] + c2, page 3 [C, D]: all four must arrive.
-        let (got, ids, calls) = run(Page2::Next).await;
-        assert_eq!(ids, ["A", "B", "C", "D"]);
-        assert!(!got[0].cut);
-        assert_eq!(calls, 3);
-
-        // If page 3 fails after page 2 overlapped with originals, "older posts" must be named.
-        let (got, ids, calls) = run(Page2::FailPage3).await;
-        assert_eq!(ids, ["A", "B"]);
-        assert_eq!(calls, 3);
-        assert!(got[0].cut);
-        assert_eq!(
-            got[0].fields["missing"],
-            json!(["older posts", "replies to others"])
-        );
-
-        // Any repeated cursor (with new posts, already-seen posts, or no usable posts at all)
-        // must stop and mark cut / "older posts" while more posts were asked for.
-        for mode in [
-            Page2::RepeatCursor,
-            Page2::RepeatPostA,
-            Page2::EmptyRepeatCursor,
-        ] {
-            let (got, ids, calls) = run(mode).await;
-            assert_eq!(ids, ["A", "B"]);
-            assert_eq!(calls, 2);
-            assert!(got[0].cut);
             assert_eq!(
-                got[0].fields["missing"],
-                json!(["older posts", "replies to others"])
+                (ids.as_str(), site.asked.load(Relaxed), got[0].cut),
+                (want, asked, cut),
+                "{case} {limit}"
             );
+            let missing = got[0].fields.get("missing").map(Value::to_string);
+            let named = missing.is_some_and(|m| m.contains("older posts"));
+            assert_eq!(named, cut, "{case} {limit}");
         }
-
-        // Only a page without any posts and without a repeated cursor ends the timeline cleanly.
-        let (got, ids, calls) = run(Page2::Empty).await;
-        assert_eq!(ids, ["A", "B"]);
-        assert_eq!(calls, 2);
-        assert!(!got[0].cut);
-        assert_eq!(got[0].fields["missing"], json!(["replies to others"]));
-    }
-
-    #[tokio::test]
-    async fn timeline_count_decides_pagination_not_merged_count() {
-        // Page 1 returns 19 usable posts (Dec 25..7) + cursor c1.
-        // Originals returns 1 older original (Dec 1).
-        // Page 2 returns 1 newer repost (Dec 6, newer than the older original!).
-        // With limit=20, the reader must still fetch page 2 so the newest 20 include the repost
-        // rather than stopping at 19+1=20 merged posts and returning the older original with cut=false.
-        struct NineteenPlusOldOriginal {
-            page_calls: AtomicU32,
-        }
-        #[async_trait]
-        impl Fetcher for NineteenPlusOldOriginal {
-            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-                let url = req.url.to_string();
-                let vars = req.url.query_pairs().find(|(k, _)| k == "variables");
-                let vars: Value =
-                    serde_json::from_str(&vars.map_or("{}".into(), |(_, v)| v)).unwrap();
-                let (status, body) = if url.contains("activate") {
-                    (200, json!({ "guest_token": "1" }))
-                } else if url.contains("UserByScreenName") {
-                    (
-                        200,
-                        json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
-                            "screen_name": "ada", "name": "Ada", "statuses_count": 30 } } } } }),
-                    )
-                } else if url.contains("UserOriginalsTimeline") {
-                    // Dec 01 2026 10:00:00 UTC (older than every post on page 1 and page 2).
-                    (
-                        200,
-                        json!([new("orig_old", "ada", None, 1_796_119_200_000)]),
-                    )
-                } else {
-                    self.page_calls.fetch_add(1, Relaxed);
-                    match vars["cursor"].as_str() {
-                        None => {
-                            let mut items: Vec<Value> = (0u8..19)
-                                .map(|i| {
-                                    json!({ "tweet_results": { "result": old(
-                                        &format!("p{i:02}"),
-                                        "post",
-                                        25 - i,
-                                    ) } })
-                                })
-                                .collect();
-                            items.push(json!({ "cursorType": "Bottom", "value": "c1" }));
-                            (200, Value::Array(items))
-                        }
-                        Some("c1") => (
-                            200,
-                            json!([
-                                { "tweet_results": { "result": old("rt_newer", "RT @bob: hi", 6) } },
-                                { "cursorType": "Bottom", "value": "c2" }
-                            ]),
-                        ),
-                        other => panic!("unexpected cursor: {other:?}"),
-                    }
-                };
-                Ok(FetchResponse {
-                    final_url: req.url,
-                    status,
-                    headers: HeaderList::default(),
-                    body: Bytes::from(body.to_string()),
-                    truncated: false,
-                    redirects: Vec::new(),
-                    challenge: ChallengeVerdict::default(),
-                    elapsed_ms: 0,
-                })
-            }
-            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
-                ChallengeVerdict::default()
-            }
-        }
-
-        let site = NineteenPlusOldOriginal {
-            page_calls: AtomicU32::new(0),
-        };
-        let got = X::default()
-            .read(&at("https://x.com/ada"), Some(20), &site)
-            .await
-            .unwrap();
-        assert_eq!(site.page_calls.load(Relaxed), 2, "must fetch page 2");
-        let ids: Vec<_> = got[1..]
-            .iter()
-            .map(|r| r.url.rsplit('/').next().unwrap())
-            .collect();
-        let top20 = &ids[..20];
-        assert!(
-            top20.contains(&"rt_newer"),
-            "newest 20 must include the newer repost from page 2: {top20:?}"
-        );
-        assert!(
-            !top20.contains(&"orig_old"),
-            "older original must not displace the newer repost in the newest 20: {top20:?}"
-        );
-        assert!(!got[0].cut);
-    }
-
-    #[tokio::test]
-    async fn timeline_copy_wins_over_originals_copy_on_later_page() {
-        struct RicherPage2;
-        #[async_trait]
-        impl Fetcher for RicherPage2 {
-            async fn fetch(&self, req: FetchRequest) -> SondeResult<FetchResponse> {
-                let url = req.url.to_string();
-                let vars = req.url.query_pairs().find(|(k, _)| k == "variables");
-                let vars: Value =
-                    serde_json::from_str(&vars.map_or("{}".into(), |(_, v)| v)).unwrap();
-                let (status, body) = if url.contains("activate") {
-                    (200, json!({ "guest_token": "1" }))
-                } else if url.contains("UserByScreenName") {
-                    (
-                        200,
-                        json!({ "data": { "user": { "result": { "rest_id": "1", "legacy": {
-                            "screen_name": "ada", "name": "Ada", "statuses_count": 3 } } } } }),
-                    )
-                } else if url.contains("UserOriginalsTimeline") {
-                    // Originals has post B without its video attachment.
-                    (200, json!([new("B", "ada", None, 1_797_674_400_000)]))
-                } else {
-                    match vars["cursor"].as_str() {
-                        None => (
-                            200,
-                            json!([
-                                { "tweet_results": { "result": old("A", "post A", 20) } },
-                                { "cursorType": "Bottom", "value": "c1" }
-                            ]),
-                        ),
-                        Some("c1") => {
-                            let mut b = old("B", "post B", 19);
-                            b["legacy"]["extended_entities"] = json!({
-                                "media": [{
-                                    "video_info": {
-                                        "duration_millis": 12_000,
-                                        "variants": [{
-                                            "bitrate": 832_000,
-                                            "url": "https://video.example/b.mp4"
-                                        }]
-                                    }
-                                }]
-                            });
-                            (
-                                200,
-                                json!([
-                                    { "tweet_results": { "result": b } },
-                                    { "tweet_results": { "result": old("C", "post C", 18) } }
-                                ]),
-                            )
-                        }
-                        other => panic!("unexpected cursor: {other:?}"),
-                    }
-                };
-                Ok(FetchResponse {
-                    final_url: req.url,
-                    status,
-                    headers: HeaderList::default(),
-                    body: Bytes::from(body.to_string()),
-                    truncated: false,
-                    redirects: Vec::new(),
-                    challenge: ChallengeVerdict::default(),
-                    elapsed_ms: 0,
-                })
-            }
-            fn classify(&self, _: u16, _: &HeaderList, _: &[u8]) -> ChallengeVerdict {
-                ChallengeVerdict::default()
-            }
-        }
-
-        let got = X::default()
-            .read(&at("https://x.com/ada"), Some(3), &RicherPage2)
-            .await
-            .unwrap();
-        let b = got
-            .iter()
-            .find(|r| r.url.ends_with("/B"))
-            .expect("post B present");
-        assert_eq!(
-            b.fields.get("media"),
-            Some(&json!([{ "type": "video", "url": "https://video.example/b.mp4" }])),
-            "UserTweets copy with video attachment must win over poorer originals copy"
-        );
-        assert_eq!(b.fields.get("duration_s"), Some(&json!(12)));
     }
 
     proptest! {

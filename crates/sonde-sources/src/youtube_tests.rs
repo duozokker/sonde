@@ -1556,7 +1556,7 @@ async fn about_counts_toward_enrichment_concurrency_limit() {
     );
 
     // Release About, then release comment requests so all 10 videos complete.
-    site.release_about.notify_waiters();
+    site.release_about.notify_one();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
         site.peak.load(SeqCst) <= AT_ONCE,

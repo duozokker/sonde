@@ -31,7 +31,7 @@ use wreq::{
 use wreq_util::{Emulation, Platform, Profile};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_IDLE_PER_HOST: usize = 128;
+const MAX_IDLE_PER_HOST: usize = 32;
 /// Maximum cached `(profile, proxy)` clients; keeps ad-hoc per-request proxies bounded.
 const MAX_CLIENT_SLOTS: usize = 128;
 /// How long a host that refused a direct request is asked through the fallback proxy.
@@ -357,11 +357,8 @@ impl WreqFetcher {
         let known = self.wall(host);
         if req.via_fallback || known.since.is_some_and(|t| t.elapsed() < WALL_MEMORY) {
             return match self.run_fallbacks(&req, known.proxy).await {
-                Err(e)
-                    if e.code != ErrorCode::RateLimited
-                        && self.budget.is_spent()
-                        && harmless(&req) =>
-                {
+                // Others used up the rest before this one was sent.
+                Err(e) if e.message == BUDGET_SPENT && harmless(&req) => {
                     self.run(req, None, None).await
                 }
                 other => other,
@@ -842,11 +839,10 @@ fn harmless(req: &FetchRequest) -> bool {
     req.only_asks || matches!(req.method, HttpMethod::Get | HttpMethod::Head)
 }
 
+const BUDGET_SPENT: &str = "daily fallback proxy budget is spent";
+
 fn budget_spent() -> SondeError {
-    SondeError::new(
-        ErrorCode::ProxyFailed,
-        "daily fallback proxy budget is spent",
-    )
+    SondeError::new(ErrorCode::ProxyFailed, BUDGET_SPENT)
 }
 
 fn method(method: HttpMethod) -> Method {
