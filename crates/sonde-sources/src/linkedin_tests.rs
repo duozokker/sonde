@@ -979,8 +979,8 @@ async fn a_search_ends_when_another_page_of_the_read_is_refused() {
     assert_eq!(got, (ErrorCode::Timeout, 0));
 }
 
-#[tokio::test]
-async fn a_picture_comes_in_its_widest_form() {
+#[test]
+fn a_picture_comes_in_its_widest_form() {
     let at = "https://media.licdn.com/dms/image/v2";
     let picture = |name: &str| {
         format!(
@@ -1013,4 +1013,72 @@ async fn a_picture_comes_in_its_widest_form() {
         format!("{at}/D4b/feedshare-shrink_800/B4Ag-/0/17?e=1&t=x")
     );
     assert_eq!(own.fields["shares"], 1314);
+}
+
+#[tokio::test]
+async fn who_passed_a_post_on_is_named_in_the_head_when_the_card_does_not() {
+    // Such a page has no data, and its card shows only the original.
+    let number = "7542574946422579201";
+    let read = async |title: &str, number: &str| {
+        let (_, card) = POST.split_once("<article").unwrap();
+        let head = format!(
+            "<meta property=\"og:title\" content=\"{title}\">\
+             <meta property=\"og:url\" content=\"https://www.linkedin.com/posts/\
+             partner_activity-{number}-aB1c\">"
+        );
+        let site = Two(passed_on(&format!("{head}<article{card}")));
+        let reader = LinkedIn::default();
+        for (design, cookie) in [(Design::Classic, "classic"), (Design::App, "app")] {
+            reader.visitors.keep(design, cookie).await;
+        }
+        let got = reader.read(&post_url(), None, &site).await;
+        got.unwrap().remove(0)
+    };
+    let title = "See Partner &amp; Sons’s activity on LinkedIn";
+    let own = read(title, number).await;
+    assert_eq!(own.title, "Partner & Sons: An invented post.");
+    assert_eq!(
+        (&own.fields["author"], &own.fields["handle"]),
+        (&json!("Partner & Sons"), &json!("partner"))
+    );
+    assert_eq!(own.fields["original_author"], "Example");
+    assert_eq!(
+        own.fields["missing"],
+        json!(["likes", "comments", "shares"])
+    );
+    // Any other title names nobody, and neither does the head of the original.
+    let empty = "See ’s activity on LinkedIn";
+    let original = "7540441598204186624";
+    for (title, number) in [
+        ("An invented post.", number),
+        (empty, number),
+        (title, original),
+    ] {
+        let own = read(title, number).await;
+        assert!(!own.fields.contains_key("author") && !own.fields.contains_key("handle"));
+        let missing = own.fields["missing"].as_array().unwrap();
+        assert!(missing.contains(&json!("author")), "{missing:?}");
+    }
+}
+
+#[test]
+fn a_link_names_the_page_behind_the_redirect() {
+    let link = |href: &str| {
+        let card = format!("<a href=\"{href}\"><div data-test-id=\"article-content\">");
+        media(&card)[0]["url"].clone()
+    };
+    let redirect = "https://www.linkedin.com/redir/redirect";
+    let to = "https%3A%2F%2Fexample%2Ecom%2Fa%3Fb%3D1";
+    assert_eq!(
+        link(&format!("{redirect}?url={to}&amp;urlhash=x&amp;trk=y")),
+        "https://example.com/a?b=1"
+    );
+    // Without a page to go to it stays what it was.
+    for query in ["url=javascript%3Aa&amp;trk=y", "trk=y"] {
+        assert_eq!(link(&format!("{redirect}?{query}")), redirect);
+    }
+    let own = "https://www.linkedin.com/pulse/tea";
+    assert_eq!(link(&format!("{own}?trk=y")), own);
+    let elsewhere = format!("https://example.com/redir/redirect?url={to}");
+    assert_eq!(link(&elsewhere), elsewhere);
 }

@@ -288,9 +288,11 @@ fn post(item: &Value) -> Option<Record> {
     let text = str_at(item, "/caption/text");
     // The account hides them, and what stands there instead is far too low.
     let flag = &item["like_and_view_counts_disabled"];
-    let hidden = !flag.is_null() && flag != false;
+    let hidden = flag == true;
+    // What another flag means nobody knows, so the counts are not given and not called hidden.
+    let unclear = !hidden && !flag.is_null() && flag != false;
     let shown = |key: &str| {
-        if hidden {
+        if hidden || unclear {
             Value::Null
         } else {
             item[key].clone()
@@ -328,12 +330,16 @@ fn post(item: &Value) -> Option<Record> {
             ("likes", shown("like_count")),
             ("comments", count(&item["comment_count"])),
             ("views", shown("play_count")),
+            ("hidden", hidden.then(|| json!(["likes", "views"])).into()),
             ("media", media.into()),
         ]),
         ..Record::default()
     };
     if unread {
         web::lacks(&mut record, &["media"]);
+    }
+    if unclear {
+        web::lacks(&mut record, &["likes", "views"]);
     }
     // Null is a post without words.
     if item.get("caption").is_none() {
@@ -1044,6 +1050,10 @@ fn embedded_post(html: &str, code: &str) -> Option<Record> {
         "comment_count": count("class=\"CaptionCommentsExpand\""),
     }))?;
     web::lacks(&mut record, &["time", "media"]);
+    // Whether the account hides them or the page has changed, it does not say.
+    if !record.fields.contains_key("likes") {
+        web::lacks(&mut record, &["likes"]);
+    }
     Some(record)
 }
 
@@ -1154,7 +1164,7 @@ mod tests {
         assert_eq!(got.fields["author"], "Example");
         assert_eq!(got.fields["likes"], 9);
         assert_eq!(got.fields["media"][1]["type"], "video");
-        assert!(!got.fields.contains_key("missing"));
+        assert!(!got.fields.contains_key("missing") && !got.fields.contains_key("hidden"));
         item["carousel_media"][0] = json!({});
         let got = post(&item).unwrap();
         assert_eq!(got.fields["media"].as_array().map(Vec::len), Some(1));
@@ -1171,9 +1181,19 @@ mod tests {
         item.as_object_mut().unwrap().remove("caption");
         let gone = json!(["media", "text"]);
         assert_eq!(post(&item).unwrap().fields["missing"], gone);
+        item["play_count"] = 7.into();
+        item["like_and_view_counts_disabled"] = false.into();
+        let got = post(&item).unwrap();
+        assert_eq!(
+            (&got.fields["likes"], &got.fields["views"]),
+            (&json!(9), &json!(7))
+        );
+        assert!(!got.fields.contains_key("hidden"));
         item["like_and_view_counts_disabled"] = true.into();
         let got = post(&item).unwrap();
         assert!(!got.fields.contains_key("likes") && got.fields["comments"] == 2);
+        assert!(!got.fields.contains_key("views"));
+        assert_eq!(got.fields["hidden"], json!(["likes", "views"]));
         assert!(post(&json!({})).is_none());
     }
 
@@ -1231,6 +1251,9 @@ mod tests {
         assert_eq!(got.fields["likes"], 60_107_923);
         assert_eq!(got.fields["comments"], 3_754_227);
         assert_eq!(got.fields["missing"], json!(["time", "media"]));
+        let got = embedded_post(&html.replace("SocialProof", "Other"), "Bs").unwrap();
+        assert_eq!(got.fields["missing"], json!(["time", "media", "likes"]));
+        assert!(!got.fields.contains_key("hidden"));
     }
 
     /// Instagram for an address whose queries are refused, all but those in `answered`.
@@ -2248,7 +2271,9 @@ mod tests {
         let mut item = a_post("DhC", "");
         item["like_count"] = 0.into();
         item["like_and_view_counts_disabled"] = "yes".into();
-        assert!(!post(&item).unwrap().fields.contains_key("likes"));
+        let got = post(&item).unwrap().fields;
+        assert!(!got.contains_key("likes") && !got.contains_key("hidden"));
+        assert_eq!(got["missing"], json!(["likes", "views"]));
         let business = |kind: Value| {
             let user = json!({ "username": "example", "account_type": kind });
             account(&user, Value::Null)

@@ -174,7 +174,7 @@ pub(crate) struct Counts {
 /// the end is a time, which can differ by a millisecond from one page to the next.
 fn picture(url: &str) -> Option<(&str, &str)> {
     let path = url.split('?').next()?;
-    let (_, path) = path.split_once("https://media.licdn.com/dms/image/v2/")?;
+    let path = path.strip_prefix("https://media.licdn.com/dms/image/v2/")?;
     let (path, _) = path.rsplit_once('/')?;
     path.split_once('/')
 }
@@ -201,7 +201,7 @@ fn pictures(state: &str) -> HashMap<String, Vec<(u64, String)>> {
         let (_, [root, forms]) = c.extract();
         let forms: Vec<Value> = serde_json::from_str(forms).ok()?;
         let forms = forms.iter().filter_map(|f| {
-            let end = f["suffixUrl"].as_str()?;
+            let end = f["suffixUrl"].as_str().filter(|end| !end.is_empty())?;
             Some((f["width"].as_u64()?, format!("{root}{end}")))
         });
         let forms: Vec<_> = forms.collect();
@@ -363,7 +363,7 @@ mod tests {
         // In pieces, as the app has it.
         let state = format!(
             r#"{STATE} = [ '{{"rootUrl":"{at}/D4a/feedshare-","imageRenditions":[{{"width":800,"height":9,"suffixUrl":"shrink_800/B4Ag-/0/17?e=1&v=b&t=x"}},{{"wid',
- 'th":1280,"height":9,"suffixUrl":"shrink_1280/B4AI-/0/16?e=1&v=b&t=y"}},{{"width":1228,"height":9,"suffixUrl":"image-high-res/B4AQ-/0/16?e=1&v=b&t=z"}}]}}' ]"#
+ 'th":1280,"height":9,"suffixUrl":"shrink_1280/B4AI-/0/16?e=1&v=b&t=y"}},{{"width":1228,"height":9,"suffixUrl":"image-high-res/B4AQ-/0/16?e=1&v=b&t=z"}},{{"width":2048,"suffixUrl":""}}]}}' ]"#
         );
         let got = counts(&state);
         let wide = format!("{at}/D4a/feedshare-shrink_1280/B4AI-/0/16?e=1&v=b&t=y");

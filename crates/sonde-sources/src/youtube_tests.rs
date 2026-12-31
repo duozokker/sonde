@@ -57,7 +57,8 @@ fn lockup_of(id: &str, age: &str) -> Value {
 fn channel_page() -> Value {
     json!({
         "header": {
-            "pageHeaderViewModel":{"title":{"imageName":"CHECK_CIRCLE_FILLED"}},
+            "pageHeaderViewModel":{"title":{"dynamicTextViewModel":{"text":{"content":"Example Channel",
+                "attachmentRuns":[{"imageName":"CHECK_CIRCLE_FILLED"}]}}}},
             "showEngagementPanelEndpoint": { "token": "about" },
         },
         "metadata": { "channelMetadataRenderer": {
@@ -1038,6 +1039,40 @@ fn exact_labels_and_counts_replace_abbreviations() {
     put(&mut video, "views", count("3K views"));
     update(&mut video, fields([("views", 3000.into())]));
     assert_eq!(video.fields["rounded"], json!(["followers"]));
+}
+
+#[test]
+fn a_channel_without_a_badge_differs_from_one_whose_badge_is_not_known() {
+    let read = |title: Value| {
+        let mut data = channel_page();
+        data["header"]["pageHeaderViewModel"]["title"] = title;
+        let got = channel(&data, &Value::Null).unwrap();
+        let verified = got.fields.get("verified").and_then(Value::as_bool);
+        assert_eq!(marked(&got, "missing", "verified"), verified.is_none());
+        verified
+    };
+    let named = |runs: Value| json!({ "dynamicTextViewModel": { "text": { "content": "Example Channel", "attachmentRuns": runs } } });
+    let icon = |name: &str| {
+        json!({ "element": { "type": { "imageType": { "image": { "sources": [
+            { "clientResource": { "imageName": name } }] } } } } })
+    };
+    for name in ["CHECK_CIRCLE_FILLED", "AUDIO_BADGE"] {
+        assert_eq!(read(named(json!([icon(name)]))), Some(true));
+        assert_eq!(read(named(json!([icon("OTHER"), icon(name)]))), Some(true));
+    }
+    assert_eq!(read(named(json!([]))), Some(false));
+    assert_eq!(read(named(Value::Null)), Some(false));
+    // An icon we do not know may be a badge, and another form of the title may hold it elsewhere.
+    assert_eq!(read(named(json!([icon("OTHER")]))), None);
+    let nameless = json!({ "dynamicTextViewModel": {} });
+    for title in [
+        json!({}),
+        json!({ "simpleText": "Example Channel" }),
+        nameless,
+        Value::Null,
+    ] {
+        assert_eq!(read(title), None);
+    }
 }
 
 #[test]
