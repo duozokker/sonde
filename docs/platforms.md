@@ -114,6 +114,9 @@ handed on: where the exact one is absent and the other could be rounded, `missin
 A caption that the page does not hold at all is `missing` as `text`, and so is a comment on
 Instagram or TikTok that came with neither words nor a picture. A post without a caption is whole.
 
+A picture on Instagram comes as it was posted, mostly 1,080 or 1,440 wide, and not in the 640 of the
+page. Only where Instagram names no whole one it is that.
+
 ## Places
 
 `sonde search "ramen" --topic place --location "Shinjuku"` first asks Google where the town is and
